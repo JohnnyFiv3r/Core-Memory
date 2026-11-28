@@ -225,9 +225,50 @@ fn recall_prints_the_text_that_holds_the_words() {
     let all: Vec<&str> = question.iter().copied().chain(["--match", "all"]).collect();
     assert_eq!(q.ok(&all)[0]["found"], "no_match");
 
+    // A search is the same search, answered with IDs alone, and as deep
+    // as it is asked for.
+    let recalled = &q.ok(&["recall", "Northwind", "renewal", "--follow", "0"])[0];
+    let searched = &q.ok(&["search", "Northwind", "renewal", "--depth", "500"])[0];
+    assert_eq!(
+        (&searched["found"], &searched["words"]),
+        (&json!("matched"), &json!("used"))
+    );
+    let ids = |beads: &Value, key: &str| -> Vec<String> {
+        beads
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bead| bead[key].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        ids(&searched["hits"], "bead_id"),
+        ids(&recalled["beads"], "bead_id")
+    );
+    assert_eq!(
+        searched["matched"].as_u64().unwrap() as usize,
+        searched["hits"].as_array().unwrap().len()
+    );
+    // No text and no event comes with a hit.
+    let hit = searched["hits"][0].as_object().unwrap();
+    let mut keys: Vec<&str> = hit.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["bead_id", "by", "rank"]);
+    let refused = q.run(&["search", "Northwind", "--depth", "2001"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr(&refused).contains("depth must be"),
+        "{}",
+        stderr(&refused)
+    );
+
     for (args, problem) in [
         (
             &["recall", "Northwind", "--scope", "elsewhere"][..],
+            "not enrolled",
+        ),
+        (
+            &["search", "Northwind", "--scope", "elsewhere"],
             "not enrolled",
         ),
         (&["recall", "Northwind", "--limit", "0"], "limit must be"),

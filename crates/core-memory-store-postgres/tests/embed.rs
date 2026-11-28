@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use common::{CONFIG, World, behind_a_migration, chat, chat_in, engine_with, tool_call};
 use core_memory_contract::{
     MatchedBy, RecallAnswer, RecallCompared, RecallFound, RecallMatch, RecallMeaning,
-    RecallRequest, RecallSearch, RecallVia, RecallWords,
+    RecallRequest, RecallSearch, RecallVia, RecallWords, SearchRequest,
 };
 use core_memory_core::embed::{EmbedReport, EmbedRound};
 use core_memory_core::model::{EmbedRequest, EmbedResponse, FnEmbedTransport, TransportError};
@@ -22,6 +22,7 @@ use core_memory_core::store::{
 };
 use core_memory_core::{
     Clock, EmbedTransport, MeaningLeg, QuestionVector, RecallQuery, ScopeGrants, Search,
+    SearchQuery,
 };
 use core_memory_store_postgres::testing::unique_name;
 use core_memory_store_postgres::{ConnectConfig, PostgresStore, QueuedReads, Reread};
@@ -1220,6 +1221,74 @@ fn a_comparison_that_runs_out_of_time_leaves_the_words_to_answer() {
         (answer.found, answer.words),
         (RecallFound::Matched, RecallWords::Used)
     );
+}
+
+#[test]
+fn a_search_by_meaning_gives_ids_with_their_distances() {
+    let mut w = embedding("");
+    if !install_vectors(&w, "public") {
+        return;
+    }
+    w.accept(&chat("1", "The subscription fee goes up in March."));
+    w.accept(&chat("2", "The rollout is on Friday, after the freeze."));
+    w.accept(&chat("3", "What we charge is under review this quarter."));
+    embed_all(&mut w);
+
+    let calls = AtomicU32::new(0);
+    let mut search = |w: &mut World, search: Option<RecallSearch>| {
+        let request = SearchRequest {
+            query: "what do we charge".into(),
+            matching: None,
+            scopes: None,
+            depth: Some(2),
+            search,
+        };
+        let query = SearchQuery::from_request(&request, &ScopeGrants::All).unwrap();
+        w.engine
+            .search(&mut w.store, Some(&counting(&calls)), query)
+            .unwrap()
+    };
+
+    // Both ways: the two nearest, each with how it was found, and how much
+    // of what was searched had a vector.
+    let both = search(&mut w, None);
+    assert_eq!(
+        (both.found, both.meaning, both.words),
+        (RecallFound::Matched, RecallMeaning::Used, RecallWords::Used)
+    );
+    assert_eq!(both.hits.len(), 2);
+    assert_eq!(both.hits[0].by, MatchedBy::Both);
+    assert!(both.hits[0].distance.is_some());
+    assert_eq!(
+        both.compared,
+        Some(RecallCompared {
+            vectors: 3,
+            beads: 3
+        })
+    );
+    // One chunk holds a word of the query.
+    assert_eq!(both.matched, Some(1));
+
+    // By meaning alone, nothing is said of the words, and the nearest
+    // comes first.
+    let meaning = search(&mut w, Some(RecallSearch::Meaning));
+    assert_eq!(
+        (meaning.words, meaning.matched),
+        (RecallWords::NotAsked, None)
+    );
+    let distances: Vec<f32> = meaning.hits.iter().filter_map(|h| h.distance).collect();
+    assert_eq!(distances.len(), 2);
+    assert!(distances[0] <= distances[1]);
+
+    // By the words alone the query is sent nowhere.
+    let sent = calls.load(Ordering::SeqCst);
+    let words = search(&mut w, Some(RecallSearch::Words));
+    assert_eq!(calls.load(Ordering::SeqCst), sent);
+    assert_eq!(
+        (words.meaning, words.compared),
+        (RecallMeaning::NotAsked, None)
+    );
+    assert_eq!(words.hits.len(), 1);
 }
 
 #[test]

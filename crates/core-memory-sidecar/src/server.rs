@@ -28,11 +28,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use core_memory_contract::schema::Contract;
 use core_memory_contract::{
-    AdmissionOutcome, BusyCause, FieldError, RecallRequest, RefusalReason, Sha256Digest,
-    SourceEvent,
+    AdmissionOutcome, BusyCause, FieldError, RecallRequest, RefusalReason, SearchRequest,
+    Sha256Digest, SourceEvent,
 };
 use core_memory_core::store::Store;
-use core_memory_core::{EmbedTransport, Engine, EngineError, RecallQuery, ScopeGrants, StoreError};
+use core_memory_core::{
+    EmbedTransport, Engine, EngineError, RecallQuery, RecallRefusal, ScopeGrants, SearchQuery,
+    StoreError,
+};
 use core_memory_store_postgres::{CheckoutError, PostgresPool, SCHEMA_VERSION};
 use schemars::JsonSchema;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -316,6 +319,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/events/batch", post(post_batch))
         .route("/v1/checkpoints", get(get_checkpoint))
         .route("/v1/recall", post(post_recall))
+        .route("/v1/search", post(post_search))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             authenticate,
@@ -807,45 +811,52 @@ async fn get_checkpoint(
     }
 }
 
-/// Answers `POST /v1/recall` from the scopes the token may recall from.
-/// The answer carries source text, so nothing of the request or the
-/// answer is logged.
-async fn post_recall(State(state): State<Arc<AppState>>, request: Request) -> Response {
+/// The body of a request to recall or to search, and the scopes its token
+/// may recall from.
+async fn asked<T: serde::de::DeserializeOwned>(
+    state: &AppState,
+    request: Request,
+    expected: &'static str,
+) -> Result<(T, ScopeGrants), Response> {
     let Some(Recalls(may)) = request.extensions().get::<Recalls>().cloned() else {
-        return internal("a request reached a handler unauthenticated");
+        return Err(internal("a request reached a handler unauthenticated"));
     };
     let (parts, body) = request.into_parts();
     let body = match state.read_body(&parts.headers, body).await {
         Ok(body) => body,
-        Err(response) => return *response,
+        Err(response) => return Err(*response),
     };
     // The parser's message is not passed on: it can quote the body, and a
     // query may be words of what a source said.
-    let Ok(asked) = serde_json::from_slice::<RecallRequest>(&body) else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "malformed",
-            "expected {\"query\": \"...\"} and, if wanted, scopes, limit, follow, \
-             include_ended and search, and nothing else",
-        );
+    match serde_json::from_slice::<T>(&body) {
+        Ok(asked) => Ok((asked, may)),
+        Err(_) => Err(error(StatusCode::BAD_REQUEST, "malformed", expected)),
+    }
+}
+
+/// Why a request to recall or to search is not answered.
+fn refused(refusal: RecallRefusal) -> Response {
+    let status = if refusal.is_forbidden() {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::BAD_REQUEST
     };
-    let query = match RecallQuery::from_request(&asked, &may) {
-        Ok(query) => query,
-        Err(refusal) => {
-            let status = if refusal.is_forbidden() {
-                StatusCode::FORBIDDEN
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            return error(status, refusal.code(), refusal.to_string());
-        }
-    };
+    error(status, refusal.code(), refusal.to_string())
+}
+
+/// Answers with one read of the store. The answer may carry source text,
+/// so nothing of the request or the answer is logged.
+async fn answered<T, F>(state: Arc<AppState>, read: F) -> Response
+where
+    T: serde::Serialize + Send + 'static,
+    F: FnOnce(&AppState, &mut dyn Store) -> Result<T, StoreError> + Send + 'static,
+{
     let st = Arc::clone(&state);
-    // The query's vector is asked for between two reads of the store, with
+    // A query's vector is asked for between two reads of the store, with
     // no store connection held while the embedder answers.
     let result = tokio::task::spawn_blocking(move || {
         let mut store = st.pool.store(CHECKOUT_WAIT);
-        Ok::<_, Failure>(st.engine.recall(&mut store, st.ask.as_deref(), query)?)
+        Ok::<_, Failure>(read(&st, &mut store)?)
     })
     .await;
     match result {
@@ -865,6 +876,43 @@ async fn post_recall(State(state): State<Arc<AppState>>, request: Request) -> Re
         Ok(Err(Failure::Internal(cause))) => internal(cause),
         Err(e) => internal(e),
     }
+}
+
+/// Answers `POST /v1/recall` from the scopes the token may recall from.
+async fn post_recall(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let expected = "expected {\"query\": \"...\"} and, if wanted, match, scopes, limit, follow, \
+                    include_ended and search, and nothing else";
+    let (asked, may) = match asked::<RecallRequest>(&state, request, expected).await {
+        Ok(asked) => asked,
+        Err(response) => return response,
+    };
+    let query = match RecallQuery::from_request(&asked, &may) {
+        Ok(query) => query,
+        Err(refusal) => return refused(refusal),
+    };
+    answered(state, move |st, store| {
+        st.engine.recall(store, st.ask.as_deref(), query)
+    })
+    .await
+}
+
+/// Answers `POST /v1/search` from the scopes the token may recall from: a
+/// recall's search alone, read deeper and answered with IDs.
+async fn post_search(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let expected = "expected {\"query\": \"...\"} and, if wanted, match, scopes, depth and \
+                    search, and nothing else";
+    let (asked, may) = match asked::<SearchRequest>(&state, request, expected).await {
+        Ok(asked) => asked,
+        Err(response) => return response,
+    };
+    let query = match SearchQuery::from_request(&asked, &may) {
+        Ok(query) => query,
+        Err(refusal) => return refused(refusal),
+    };
+    answered(state, move |st, store| {
+        st.engine.search(store, st.ask.as_deref(), query)
+    })
+    .await
 }
 
 async fn get_ready(State(state): State<Arc<AppState>>) -> Response {

@@ -6,7 +6,9 @@
 use schemars::generate::SchemaSettings;
 use serde_json::{Value, json};
 
-use core_memory_contract::{AdmissionOutcome, RecallAnswer, RecallRequest, SourceEvent};
+use core_memory_contract::{
+    AdmissionOutcome, RecallAnswer, RecallRequest, SearchAnswer, SearchRequest, SourceEvent,
+};
 
 use crate::server::{
     BatchRequest, BatchResponse, CheckpointResponse, ErrorResponse, ReadyResponse,
@@ -25,6 +27,8 @@ pub fn document() -> Value {
     let error = generator.subschema_for::<ErrorResponse>();
     let recall_request = generator.subschema_for::<RecallRequest>();
     let recall_answer = generator.subschema_for::<RecallAnswer>();
+    let search_request = generator.subschema_for::<SearchRequest>();
+    let search_answer = generator.subschema_for::<SearchAnswer>();
     let schemas = generator.take_definitions(true);
 
     let json_body = |schema: &schemars::Schema| json!({"application/json": {"schema": schema}});
@@ -137,6 +141,28 @@ pub fn document() -> Value {
                     },
                 },
             },
+            "/v1/search": {
+                "post": {
+                    "operationId": "search",
+                    "summary": "The beads that match some words or a question, as IDs, up to 2000 deep",
+                    "description": "The search a recall makes, read deeper and answered with IDs alone, for a caller that reads the store itself and joins the matches to the engine's tables in a query of its own. It searches the scopes the token may recall from, or those of them the request names. A chunk that holds any word of the query matches, and those that hold more of the words, or rarer ones, come first; `match` set to `all` requires every word. No arrow is followed, no text is returned, and a match that is no longer current is returned as any other. `matched` says how many beads hold a word in all. Where the engine has an embedder, the query is also searched for by meaning, unless `search` is `words`.",
+                    "security": [{"bearer": []}],
+                    "requestBody": {"required": true, "content": json_body(&search_request)},
+                    "responses": {
+                        "200": {"description": "What was found: `matched`, `no_match`, `no_terms` when the query holds no word to look for, or `not_searched` when no search could be made. `words` and `meaning` say why", "content": json_body(&search_answer)},
+                        "400": error_response("The body is not a search request, or a value is out of range: empty_query, query_too_long, query_control_character, bad_depth or bad_scopes"),
+                        "401": error_response("Missing or unknown bearer token. Answered before any of the body is read"),
+                        "403": error_response("The token may not recall from a scope the request names (scope_not_granted), or from any scope (recall_not_granted)"),
+                        "408": error_response("The request body did not arrive in time"),
+                        "413": error_response("The request body is over the server's limit"),
+                        "503": {
+                            "description": "The store cannot answer right now. Retry after the given delay",
+                            "headers": {"Retry-After": {"schema": {"type": "integer"}, "description": "Seconds"}},
+                            "content": json_body(&error),
+                        },
+                    },
+                },
+            },
             "/v1/ready": {
                 "get": {
                     "operationId": "readiness",
@@ -217,5 +243,8 @@ mod tests {
         assert!(schemas.contains_key("RecallRequest"));
         assert!(schemas.contains_key("RecallAnswer"));
         assert!(doc["paths"]["/v1/recall"]["post"].is_object());
+        assert!(schemas.contains_key("SearchRequest"));
+        assert!(schemas.contains_key("SearchAnswer"));
+        assert!(doc["paths"]["/v1/search"]["post"].is_object());
     }
 }

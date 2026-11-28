@@ -159,6 +159,20 @@ fn ask_all(query: &str) -> RecallQuery {
     }
 }
 
+/// A search by the words of every scope, as deep as `depth`.
+fn seek(query: &str, depth: u32) -> core_memory_core::SearchQuery {
+    core_memory_core::SearchQuery {
+        query: query.into(),
+        matching: core_memory_contract::RecallMatch::Any,
+        scopes: ScopeGrants::All,
+        depth,
+        search: core_memory_core::Search::Words,
+        meaning: core_memory_core::MeaningLeg::Without(
+            core_memory_contract::RecallMeaning::NotAsked,
+        ),
+    }
+}
+
 fn only(scopes: &[&str]) -> ScopeGrants {
     ScopeGrants::Only(scopes.iter().map(|s| (*s).to_string()).collect())
 }
@@ -353,6 +367,134 @@ fn any_word_matches_and_rarer_words_count_for_more() {
     assert_eq!(found, [early, hours, thursday]);
     narrowed.limit = 1;
     assert_eq!(w.store.recall(&narrowed).unwrap().beads.len(), 1);
+}
+
+#[test]
+fn a_search_gives_ids_deeper_than_a_recall_reads_and_says_how_many_matched() {
+    let mut w = world();
+    // More statements about the launch than one recall may return.
+    let mut launches: Vec<BeadId> = (0..60)
+        .map(|n| {
+            bead(
+                &mut w,
+                &said(&format!("l{n}"), n, &format!("Launch note {n}.")),
+            )
+        })
+        .collect();
+    bead(
+        &mut w,
+        &said("x", 70, "The export still takes three hours."),
+    );
+    let both = bead(
+        &mut w,
+        &said(
+            "b",
+            71,
+            "Launching early means launching without the export.",
+        ),
+    );
+    let elsewhere = bead(&mut w, &said_in("other", "o", 72, "Another team's launch."));
+
+    // Sixty-two beads hold the word. A search returns as many as it is
+    // asked for, best first, and says how many there were. Beads that hold
+    // the same words come newest first.
+    let answer = w.store.search(&seek("launch", 55)).unwrap();
+    assert_eq!(
+        (answer.found, answer.words, answer.matched),
+        (RecallFound::Matched, RecallWords::Used, Some(62))
+    );
+    assert_eq!(answer.hits.len(), 55);
+    launches.reverse();
+    let expected: Vec<BeadId> = [elsewhere, both]
+        .into_iter()
+        .chain(launches.iter().copied())
+        .take(55)
+        .collect();
+    let found: Vec<BeadId> = answer.hits.iter().map(|hit| hit.bead_id).collect();
+    assert_eq!(found, expected);
+    assert!(
+        answer
+            .hits
+            .iter()
+            .all(|hit| hit.by == core_memory_contract::MatchedBy::Words && hit.distance.is_none())
+    );
+    // Asked for all of them, it returns all of them.
+    assert_eq!(
+        w.store.search(&seek("launch", 2000)).unwrap().hits.len(),
+        62
+    );
+
+    // It is the search a recall makes: the same beads, in the same order,
+    // with the same ranks.
+    let mut recalled = ask("launch export");
+    recalled.follow = 0;
+    let recall = w.store.recall(&recalled).unwrap();
+    let search = w.store.search(&seek("launch export", 10)).unwrap();
+    let from_recall: Vec<(BeadId, f32)> = recall
+        .beads
+        .iter()
+        .map(|bead| match bead.via {
+            RecallVia::Match { rank, .. } => (bead.bead_id, rank),
+            _ => panic!("not a match"),
+        })
+        .collect();
+    let from_search: Vec<(BeadId, f32)> = search
+        .hits
+        .iter()
+        .map(|hit| (hit.bead_id, hit.rank))
+        .collect();
+    assert_eq!(from_search, from_recall);
+    assert_eq!(search.hits[0].bead_id, both);
+    assert_eq!(search.matched, Some(63));
+
+    // Scopes narrow it, and every word can be required.
+    let mut narrowed = seek("launch", 2000);
+    narrowed.scopes = only(&["other"]);
+    let answer = w.store.search(&narrowed).unwrap();
+    assert_eq!(
+        answer.hits.iter().map(|h| h.bead_id).collect::<Vec<_>>(),
+        [elsewhere]
+    );
+    let mut all = seek("launch export", 2000);
+    all.matching = core_memory_contract::RecallMatch::All;
+    let answer = w.store.search(&all).unwrap();
+    assert_eq!(
+        (
+            answer.hits.iter().map(|h| h.bead_id).collect::<Vec<_>>(),
+            answer.matched
+        ),
+        (vec![both], Some(1))
+    );
+
+    // Nothing found, and nothing to look for, are told apart.
+    let none = w.store.search(&seek("zeppelin", 10)).unwrap();
+    assert_eq!(
+        (none.found, none.matched, none.hits.len()),
+        (RecallFound::NoMatch, Some(0), 0)
+    );
+    let common = w.store.search(&seek("the and of", 10)).unwrap();
+    assert_eq!(
+        (common.found, common.words, common.matched),
+        (RecallFound::NoTerms, RecallWords::NoTerms, None)
+    );
+}
+
+#[test]
+fn a_search_returns_a_statement_that_was_replaced_as_any_other() {
+    let mut w = world();
+    let thursday = bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    let friday = bead(&mut w, &said("2", 5, "We moved it: Friday now."));
+    judge(&mut w, &[("Friday now", "Thursday", "repl")]);
+
+    // A recall answers with what replaced it. A search is for a caller
+    // that reads what is current for itself, so it returns the match.
+    let recall = w.store.recall(&ask("Thursday")).unwrap();
+    assert_eq!(recall.beads[0].bead_id, friday);
+    let search = w.store.search(&seek("Thursday", 10)).unwrap();
+    assert_eq!(
+        search.hits.iter().map(|h| h.bead_id).collect::<Vec<_>>(),
+        [thursday]
+    );
 }
 
 #[test]

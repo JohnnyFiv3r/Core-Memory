@@ -22,10 +22,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use core_memory_contract::{
     Arrow, BeadId, BeadKind, ChunkId, EdgeType, EventId, EventKey, MatchedBy, RECALL_MAX_LINKED,
     RECALL_MAX_TEXT_BYTES, RecallAnswer, RecallCompared, RecallFound, RecallMatch, RecallMeaning,
-    RecallVia, RecallWords, RecalledArrow, RecalledBead, RecalledChunk, RecalledEvent, TimeBasis,
-    Timestamp,
+    RecallVia, RecallWords, RecalledArrow, RecalledBead, RecalledChunk, RecalledEvent,
+    SearchAnswer, SearchHit, TimeBasis, Timestamp,
 };
-use core_memory_core::{MeaningLeg, QuestionVector, RecallQuery, Search, StoreError};
+use core_memory_core::{MeaningLeg, QuestionVector, RecallQuery, Search, SearchQuery, StoreError};
 use postgres::Transaction;
 use postgres::error::SqlState;
 use time::OffsetDateTime;
@@ -139,8 +139,9 @@ enum Near {
 
 /// What a search by the words came to.
 enum Worded {
-    /// The live beads whose text matched, best first, with their ranks.
-    Found(Vec<(Uuid, f32)>),
+    /// The live beads whose text matched, best first, with their ranks, as
+    /// many as were asked for, and how many matched in all.
+    Found(Vec<(Uuid, f32)>, u64),
     /// The query has no word to look for.
     NoTerms,
     /// The search ran past the time one search may take.
@@ -290,12 +291,13 @@ fn compared(
 /// Looks for the query's words in the text of the scopes searched.
 fn worded(
     tx: &mut Transaction<'_>,
-    query: &RecallQuery,
+    text: &str,
+    matching: RecallMatch,
     scopes: &Option<Vec<String>>,
     depth: i64,
     limits: SearchLimits,
 ) -> Result<Worded, StoreError> {
-    let found = match query.matching {
+    let found = match matching {
         RecallMatch::All => {
             // A query of common words alone asks for nothing, and
             // PostgreSQL would match nothing with it. One of words to leave
@@ -309,7 +311,7 @@ fn worded(
                         "SELECT pg_catalog.numnode(q) > 0 AND pg_catalog.querytree(q) <> 'T'
                            FROM (SELECT {QUERY} AS q) AS asked"
                     ),
-                    &[&query.query],
+                    &[&text],
                 )
                 .map_err(backend)?
                 .get(0);
@@ -317,7 +319,8 @@ fn worded(
                 return Ok(Worded::NoTerms);
             }
             let sql = format!(
-                "SELECT b.bead_id, max(pg_catalog.ts_rank_cd({SEARCHED}, {QUERY}))::float4
+                "SELECT b.bead_id, max(pg_catalog.ts_rank_cd({SEARCHED}, {QUERY}))::float4,
+                        pg_catalog.count(*) OVER ()
                    FROM core_memory.chunk_text AS t
                    JOIN core_memory.chunks AS c ON c.chunk_id = t.chunk_id
                    JOIN core_memory.beads AS b
@@ -329,13 +332,11 @@ fn worded(
                   ORDER BY 2 DESC, b.time_at DESC, b.seq DESC
                   LIMIT $3"
             );
-            within(tx, limits, |tx| {
-                tx.query(&sql, &[&query.query, scopes, &depth])
-            })?
+            within(tx, limits, |tx| tx.query(&sql, &[&text, scopes, &depth]))?
         }
         RecallMatch::Any => {
             let stems: Vec<String> = tx
-                .query_one(&format!("SELECT {STEMS}"), &[&query.query])
+                .query_one(&format!("SELECT {STEMS}"), &[&text])
                 .map_err(backend)?
                 .get(0);
             if stems.is_empty() {
@@ -380,7 +381,8 @@ fn worded(
                        JOIN weights AS w ON w.stem = h.stem
                       GROUP BY h.chunk_id
                  )
-                 SELECT b.bead_id, pg_catalog.max(r.rank)::float4
+                 SELECT b.bead_id, pg_catalog.max(r.rank)::float4,
+                        pg_catalog.count(*) OVER ()
                    FROM ranked AS r
                    JOIN core_memory.chunks AS c ON c.chunk_id = r.chunk_id
                    JOIN core_memory.beads AS b
@@ -394,7 +396,14 @@ fn worded(
         }
     };
     Ok(match found {
-        Some(rows) => Worded::Found(rows.iter().map(|r| (r.get(0), r.get(1))).collect()),
+        Some(rows) => {
+            // Every row carries the number of beads that matched in all.
+            let matched = match rows.first() {
+                Some(first) => to_u64(first.get(2), "beads matched")?,
+                None => 0,
+            };
+            Worded::Found(rows.iter().map(|r| (r.get(0), r.get(1))).collect(), matched)
+        }
         None => Worded::TooSlow,
     })
 }
@@ -454,8 +463,16 @@ impl PostgresStore {
             Some(_) => fused_depth(query.limit),
             None => i64::from(query.limit),
         };
-        let (words, worded) = match worded(&mut tx, query, &scopes, depth, limits)? {
-            Worded::Found(words) => (Some(words), RecallWords::Used),
+        let asked = worded(
+            &mut tx,
+            &query.query,
+            query.matching,
+            &scopes,
+            depth,
+            limits,
+        )?;
+        let (words, worded) = match asked {
+            Worded::Found(words, _) => (Some(words), RecallWords::Used),
             Worded::NoTerms => (None, RecallWords::NoTerms),
             Worded::TooSlow => (None, RecallWords::Unavailable),
         };
@@ -485,6 +502,108 @@ impl PostgresStore {
                 .collect(),
         };
         answer(tx, query, &scopes, hits, said)
+    }
+
+    /// What [`PostgresStore::read_recall`] searches for, read as deep as
+    /// the query asks and answered with IDs: no arrow is followed, no text
+    /// is read, and a match that is no longer current stays a match.
+    pub(crate) fn read_search(&mut self, query: &SearchQuery) -> Result<SearchAnswer, StoreError> {
+        let limits = self.search_limits();
+        let mut tx = read_transaction(self.client()?)?;
+        let scopes: Option<Vec<String>> = named(&query.scopes);
+        let depth = i64::from(query.depth);
+
+        let mut compared_with = None;
+        let (near, meaning) = match (query.search, &query.meaning) {
+            (Search::Words, _) => (None, RecallMeaning::NotAsked),
+            (_, MeaningLeg::Without(why)) => (None, *why),
+            (_, MeaningLeg::Vector(question)) => {
+                match nearest(&mut tx, question, &scopes, depth, limits)? {
+                    Near::Found(near) => {
+                        compared_with = Some(compared(&mut tx, question, &scopes)?);
+                        (Some(near), RecallMeaning::Used)
+                    }
+                    Near::NotInstalled => (None, RecallMeaning::NotInstalled),
+                    Near::TooSlow => (None, RecallMeaning::Unavailable),
+                }
+            }
+        };
+        let (words, worded, matched) = if query.search == Search::Meaning {
+            (None, RecallWords::NotAsked, None)
+        } else {
+            match worded(
+                &mut tx,
+                &query.query,
+                query.matching,
+                &scopes,
+                depth,
+                limits,
+            )? {
+                Worded::Found(words, matched) => (Some(words), RecallWords::Used, Some(matched)),
+                Worded::NoTerms => (None, RecallWords::NoTerms, None),
+                Worded::TooSlow => (None, RecallWords::Unavailable, None),
+            }
+        };
+        tx.commit().map_err(backend)?;
+
+        let depth = query.depth as usize;
+        let (found, hits): (Option<RecallFound>, Vec<Hit>) = match (words, near) {
+            (None, None) => {
+                let found = match worded {
+                    RecallWords::NoTerms => RecallFound::NoTerms,
+                    _ => RecallFound::NotSearched,
+                };
+                (Some(found), Vec::new())
+            }
+            (Some(words), Some(near)) => (None, fuse(&words, &near, depth)),
+            (None, Some(near)) if query.search == Search::Meaning => (
+                None,
+                near.iter()
+                    .map(|(bead, distance)| Hit {
+                        bead: *bead,
+                        // Nearest first, as a number that is higher for
+                        // better.
+                        rank: 1.0 - distance,
+                        by: MatchedBy::Meaning,
+                        distance: Some(*distance),
+                    })
+                    .collect(),
+            ),
+            (None, Some(near)) => (None, fuse(&[], &near, depth)),
+            (Some(words), None) => (
+                None,
+                words
+                    .iter()
+                    .map(|(bead, rank)| Hit {
+                        bead: *bead,
+                        rank: *rank,
+                        by: MatchedBy::Words,
+                        distance: None,
+                    })
+                    .collect(),
+            ),
+        };
+        let found = found.unwrap_or(if hits.is_empty() {
+            RecallFound::NoMatch
+        } else {
+            RecallFound::Matched
+        });
+        Ok(SearchAnswer {
+            found,
+            hits: hits
+                .into_iter()
+                .map(|hit| SearchHit {
+                    bead_id: BeadId(hit.bead),
+                    rank: hit.rank,
+                    by: hit.by,
+                    distance: hit.distance,
+                })
+                .collect(),
+            matched,
+            meaning,
+            words: worded,
+            compared: compared_with,
+        })
     }
 }
 

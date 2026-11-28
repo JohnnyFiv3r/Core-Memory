@@ -48,7 +48,7 @@ pub use judging::{CompiledJudge, JudgeReport, JudgeRound};
 pub use model::{BindingConfig, EmbedTransport, ModelTransport};
 pub use profile::{ProfileRegistry, SourceProfile};
 pub use reader::{CompiledReader, ReadReport, ReadRound};
-pub use recall::{MeaningLeg, QuestionVector, RecallQuery, RecallRefusal, Search};
+pub use recall::{MeaningLeg, QuestionVector, RecallQuery, RecallRefusal, Search, SearchQuery};
 pub use store::Store;
 pub use tool_reader::CompiledToolReader;
 pub use vocab::{LoadedVocabulary, TypeDef, Vocabulary};
