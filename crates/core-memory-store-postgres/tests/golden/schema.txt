@@ -480,6 +480,17 @@ view bead_text (reads as its reader)
   text text
   may: no role
 
+view links (reads as its reader)
+  workspace_id text
+  seq bigint
+  bead_id uuid
+  other_bead uuid
+  arrow text
+  edge_type text
+  says text
+  outward boolean
+  may: no role
+
 function beads_only_erase() returns trigger
   runs as its caller; search_path=pg_catalog, pg_temp
   may call: no role

@@ -38,6 +38,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "chunk_vectors",
         sql: include_str!("../sql/0004_chunk_vectors.sql"),
     },
+    Migration {
+        version: 5,
+        name: "links",
+        sql: include_str!("../sql/0005_links.sql"),
+    },
 ];
 
 /// The schema version this build reads and writes.

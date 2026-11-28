@@ -1235,7 +1235,7 @@ fn a_search_by_meaning_gives_ids_with_their_distances() {
     embed_all(&mut w);
 
     let calls = AtomicU32::new(0);
-    let mut search = |w: &mut World, search: Option<RecallSearch>| {
+    let search = |w: &mut World, search: Option<RecallSearch>| {
         let request = SearchRequest {
             query: "what do we charge".into(),
             matching: None,

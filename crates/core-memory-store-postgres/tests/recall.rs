@@ -9,7 +9,7 @@
 mod common;
 
 use common::{CONFIG, World, tool_call};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use core_memory_contract::{
     BeadId, BeadKind, ChunkId, RecallAnswer, RecallFound, RecallVia, RecallWords, RecalledBead,
@@ -978,6 +978,168 @@ fn an_erased_statement_leaves_the_views_and_what_it_replaced_stays_ended() {
             .unwrap()
             .get(0);
     assert_eq!(left, 0);
+}
+
+/// The links view as the owner reads it: this bead, the other, what the
+/// link says from this bead, and its arrow.
+fn links(w: &World) -> BTreeSet<(Uuid, Uuid, String, String)> {
+    w.db.connect()
+        .query(
+            "SELECT bead_id, other_bead, says, arrow FROM core_memory.links",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+        .collect()
+}
+
+#[test]
+fn links_read_each_relationship_from_both_of_its_ends() {
+    let mut w = world();
+    let thursday = bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    let friday = bead(&mut w, &said("2", 5, "We moved it: Friday now."));
+    let (doubt_event, doubt_chunks) = w.accept(&said("3", 9, "I heard it slipped to June."));
+    let doubt = BeadId(doubt_chunks[0].0);
+    judge(
+        &mut w,
+        &[
+            ("Friday now", "launch is on", "repl"),
+            ("slipped to June", "Friday now", "!contradicts"),
+        ],
+    );
+    let link = |a: BeadId, b: BeadId, says: &str, arrow: &str| {
+        (a.0, b.0, says.to_string(), arrow.to_string())
+    };
+
+    // An edge is stored once, from the later statement to the one it
+    // replaces. The view has it for each of the two, worded as it reads
+    // from that one. An arrow without a direction reads the same from
+    // both.
+    assert_eq!(
+        links(&w),
+        BTreeSet::from([
+            link(friday, thursday, "replaces", "repl"),
+            link(thursday, friday, "is replaced by", "repl"),
+            link(doubt, friday, "contradicts", "!contradicts"),
+            link(friday, doubt, "contradicts", "!contradicts"),
+        ])
+    );
+    // Each edge is two rows with its own place in the workspace's order,
+    // one for the bead the arrow is said of and one for the other, and
+    // each says the arrow's type.
+    let rows =
+        w.db.connect()
+            .query(
+                "SELECT count(*), count(DISTINCT seq), count(*) FILTER (WHERE outward),
+                    count(*) FILTER (WHERE edge_type = 'leadsto')
+               FROM core_memory.links",
+                &[],
+            )
+            .unwrap();
+    let counts: (i64, i64, i64, i64) = (
+        rows[0].get(0),
+        rows[0].get(1),
+        rows[0].get(2),
+        rows[0].get(3),
+    );
+    assert_eq!(counts, (4, 2, 2, 2));
+
+    // A link is shown while both of its beads are live. The edge of an
+    // erased bead stays, so what it said of another still holds, but no
+    // link leads to it.
+    w.db.connect()
+        .execute(
+            "SELECT core_memory.erase_event($1, 'user_request', 'test')",
+            &[&doubt_event.0],
+        )
+        .unwrap();
+    assert_eq!(
+        links(&w),
+        BTreeSet::from([
+            link(friday, thursday, "replaces", "repl"),
+            link(thursday, friday, "is replaced by", "repl"),
+        ])
+    );
+}
+
+#[test]
+fn a_reader_of_links_is_not_told_of_a_bead_it_may_not_read() {
+    let mut w = world();
+    let mine = bead(&mut w, &said_in("acme", "1", 0, "The demo is at 3pm."));
+    let theirs = bead(
+        &mut w,
+        &said_in("other", "2", 5, "I heard the demo is at 4pm."),
+    );
+    judge(&mut w, &[("4pm", "3pm", "!contradicts")]);
+    assert_eq!(links(&w).len(), 2, "the owner sees the link from both ends");
+
+    let role = unique_name("cm_t_links_reader");
+    let mut admin = w.db.connect();
+    admin
+        .batch_execute(&format!(
+            "CREATE ROLE {role} NOLOGIN;
+             GRANT USAGE ON SCHEMA core_memory TO {role};
+             GRANT SELECT ON core_memory.links, core_memory.edges, core_memory.arrows,
+                             core_memory.beads
+                TO {role};"
+        ))
+        .unwrap();
+    let seen = |admin: &mut postgres::Client| -> Vec<(Uuid, Uuid)> {
+        let mut tx = admin.transaction().unwrap();
+        tx.batch_execute(&format!("SET LOCAL ROLE {role}")).unwrap();
+        let rows = tx
+            .query(
+                "SELECT bead_id, other_bead FROM core_memory.links ORDER BY outward DESC",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        tx.rollback().unwrap();
+        rows
+    };
+
+    // A grant without a policy shows nothing: the view reads as its
+    // reader, and row security is on for every table underneath.
+    assert!(seen(&mut admin).is_empty());
+
+    // It may read every edge and the directory, and the beads of one
+    // scope. The link joins a bead it may read to one it may not, so it
+    // is not shown from either end: the reader is not told the other
+    // bead exists.
+    admin
+        .batch_execute(&format!(
+            "CREATE POLICY t_reader ON core_memory.edges FOR SELECT TO {role} USING (true);
+             CREATE POLICY t_reader ON core_memory.arrows FOR SELECT TO {role} USING (true);
+             CREATE POLICY t_reader ON core_memory.beads FOR SELECT TO {role}
+                 USING (scope = 'acme');"
+        ))
+        .unwrap();
+    assert!(seen(&mut admin).is_empty());
+
+    // Allowed both scopes, it sees the link from both ends.
+    admin
+        .batch_execute(&format!(
+            "DROP POLICY t_reader ON core_memory.beads;
+             CREATE POLICY t_reader ON core_memory.beads FOR SELECT TO {role}
+                 USING (scope IN ('acme', 'other'));"
+        ))
+        .unwrap();
+    let both = seen(&mut admin);
+    assert_eq!(both.len(), 2);
+    assert!(both.contains(&(mine.0, theirs.0)) && both.contains(&(theirs.0, mine.0)));
+
+    admin
+        .batch_execute(&format!(
+            "DROP POLICY t_reader ON core_memory.beads;
+             DROP POLICY t_reader ON core_memory.edges;
+             DROP POLICY t_reader ON core_memory.arrows;
+             DROP OWNED BY {role};
+             DROP ROLE {role};"
+        ))
+        .unwrap();
 }
 
 #[test]

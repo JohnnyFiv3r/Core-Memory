@@ -817,20 +817,26 @@ async fn asked<T: serde::de::DeserializeOwned>(
     state: &AppState,
     request: Request,
     expected: &'static str,
-) -> Result<(T, ScopeGrants), Response> {
+) -> Result<(T, ScopeGrants), Box<Response>> {
     let Some(Recalls(may)) = request.extensions().get::<Recalls>().cloned() else {
-        return Err(internal("a request reached a handler unauthenticated"));
+        return Err(Box::new(internal(
+            "a request reached a handler unauthenticated",
+        )));
     };
     let (parts, body) = request.into_parts();
     let body = match state.read_body(&parts.headers, body).await {
         Ok(body) => body,
-        Err(response) => return Err(*response),
+        Err(response) => return Err(response),
     };
     // The parser's message is not passed on: it can quote the body, and a
     // query may be words of what a source said.
     match serde_json::from_slice::<T>(&body) {
         Ok(asked) => Ok((asked, may)),
-        Err(_) => Err(error(StatusCode::BAD_REQUEST, "malformed", expected)),
+        Err(_) => Err(Box::new(error(
+            StatusCode::BAD_REQUEST,
+            "malformed",
+            expected,
+        ))),
     }
 }
 
@@ -884,7 +890,7 @@ async fn post_recall(State(state): State<Arc<AppState>>, request: Request) -> Re
                     include_ended and search, and nothing else";
     let (asked, may) = match asked::<RecallRequest>(&state, request, expected).await {
         Ok(asked) => asked,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let query = match RecallQuery::from_request(&asked, &may) {
         Ok(query) => query,
@@ -903,7 +909,7 @@ async fn post_search(State(state): State<Arc<AppState>>, request: Request) -> Re
                     search, and nothing else";
     let (asked, may) = match asked::<SearchRequest>(&state, request, expected).await {
         Ok(asked) => asked,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let query = match SearchQuery::from_request(&asked, &may) {
         Ok(query) => query,
