@@ -895,6 +895,59 @@ views are the engine's own, under its own names, tokens and grants, and
 they work the same whether the engine runs alone or inside a host's
 database.
 
+### What memory held by a date
+
+`time_at` is when a source says something was said. It does not say when
+this store came to hold it: a note about Monday's meeting may arrive on
+Friday. The engine keeps its own clock's time for that, on tables the
+views already read:
+
+| Column | What it is |
+|---|---|
+| `core_memory.beads.created_at` | When the engine stored the bead. For a message, that is when it admitted the event. |
+| `core_memory.edges.created_at` | When the engine stored a relationship a judge gave. |
+
+Both are set once and never change. What the store held by a time, and had
+not yet ended by then:
+
+```sql
+-- $1: the time asked about
+SELECT s.bead_id, s.time_at, b.created_at AS stored_at, t.text
+  FROM core_memory.bead_state AS s
+  JOIN core_memory.beads AS b USING (bead_id)
+  JOIN core_memory.bead_text AS t USING (bead_id)
+  LEFT JOIN core_memory.edges AS e
+    ON e.to_bead = s.bead_id AND e.from_bead = s.ended_by AND e.arrow = s.ended_with
+ WHERE b.created_at <= $1                             -- stored by then
+   AND (e.created_at IS NULL OR e.created_at > $1);   -- and not ended by then
+```
+
+The edge that ended a bead is the one from `ended_by` to it with the arrow
+`ended_with`. The view names both, so the query repeats none of the
+engine's rules.
+
+Three things to know before relying on it:
+
+- **It is good to the day, not to the instant.** Each time is taken just
+  before its transaction commits, so a row can become readable a moment
+  after the time it carries.
+- **It is this store's own knowledge.** A store filled from an archive
+  held everything from the day it was filled, whatever dates the archive
+  covers. If a source knows when its own system first held an event, send
+  that as an attribute. The engine keeps attributes as given, and a role
+  with `SELECT` on `core_memory.events` and a policy on it reads them:
+
+  ```sql
+  SELECT b.bead_id, e.info -> 'attributes' ->> 'archive_captured_at' AS archive_captured_at
+    FROM core_memory.beads AS b
+    JOIN core_memory.events AS e ON e.event_id = b.event_id;
+  ```
+
+  The engine does not check an attribute or vouch for it. Which one to
+  trust is the reader's decision.
+- **It shows what is still stored.** The views list live beads, so what
+  has been erased since is not shown as having been held.
+
 ## Connecting to the database
 
 The URL is read from `CORE_MEMORY_DATABASE_URL`, or from the variable named
