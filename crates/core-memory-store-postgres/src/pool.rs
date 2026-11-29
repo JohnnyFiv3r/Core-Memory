@@ -9,7 +9,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use core_memory_contract::{
-    Checkpoint, EventId, RecallAnswer, SearchAnswer, Sha256Digest, Timestamp,
+    Checkpoint, ChunkId, EventId, RecallAnswer, SearchAnswer, Sha256Digest, Timestamp,
 };
 use core_memory_core::store::{
     AdmissionCommit, AdmissionWrite, CallFinish, CallFinished, Change, CheckpointAdvance,
@@ -254,11 +254,12 @@ impl Store for PoolStore<'_> {
     fn meaning_ready(
         &mut self,
         scopes: &ScopeGrants,
+        chunks: Option<&[ChunkId]>,
         destination: &str,
         embedder_rev: &Sha256Digest,
     ) -> Result<MeaningReady, StoreError> {
         self.checkout()?
-            .meaning_ready(scopes, destination, embedder_rev)
+            .meaning_ready(scopes, chunks, destination, embedder_rev)
     }
 
     fn settle_judgment(&mut self, settle: &JudgeSettle<'_>) -> Result<(), StoreError> {

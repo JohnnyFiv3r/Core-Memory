@@ -8,10 +8,10 @@
 use std::collections::BTreeSet;
 
 use core_memory_contract::{
-    RECALL_DEFAULT_FOLLOW, RECALL_DEFAULT_LIMIT, RECALL_MAX_FOLLOW, RECALL_MAX_LIMIT,
+    ChunkId, RECALL_DEFAULT_FOLLOW, RECALL_DEFAULT_LIMIT, RECALL_MAX_FOLLOW, RECALL_MAX_LIMIT,
     RECALL_MAX_QUERY_BYTES, RECALL_MAX_SCOPES, RecallAnswer, RecallMatch, RecallMeaning,
-    RecallRequest, RecallSearch, SEARCH_DEFAULT_DEPTH, SEARCH_MAX_DEPTH, SearchAnswer,
-    SearchRequest, Sha256Digest,
+    RecallRequest, RecallSearch, SEARCH_DEFAULT_DEPTH, SEARCH_MAX_CHUNKS, SEARCH_MAX_DEPTH,
+    SearchAnswer, SearchRequest, Sha256Digest,
 };
 
 use crate::engine::{Engine, ScopeGrants};
@@ -57,6 +57,10 @@ pub struct SearchQuery {
     /// Most matches to return.
     pub depth: u32,
     pub search: Search,
+    /// The only chunks searched, each once, if the caller named any. They
+    /// narrow the scopes and never add to them: a chunk of a scope that is
+    /// not searched is not searched either.
+    pub chunks: Option<Vec<ChunkId>>,
     /// As in a [`RecallQuery`]: [`Engine::search`] has the engine's
     /// embedder make it.
     pub meaning: MeaningLeg,
@@ -111,6 +115,8 @@ pub enum RecallRefusal {
     Follow,
     #[error("depth must be between 1 and {SEARCH_MAX_DEPTH}")]
     Depth,
+    #[error("chunks must name between 1 and {SEARCH_MAX_CHUNKS} chunks")]
+    Chunks,
     #[error(
         "scopes must name between 1 and {RECALL_MAX_SCOPES} scopes, each of at most \
          {MAX_SCOPE_BYTES} bytes and without control characters"
@@ -132,6 +138,7 @@ impl RecallRefusal {
             RecallRefusal::Limit => "bad_limit",
             RecallRefusal::Follow => "bad_follow",
             RecallRefusal::Depth => "bad_depth",
+            RecallRefusal::Chunks => "bad_chunks",
             RecallRefusal::Scopes => "bad_scopes",
             RecallRefusal::ScopeNotGranted => "scope_not_granted",
             RecallRefusal::NothingGranted => "recall_not_granted",
@@ -247,6 +254,23 @@ impl SearchQuery {
         if depth == 0 || depth > SEARCH_MAX_DEPTH {
             return Err(RecallRefusal::Depth);
         }
+        // An empty list could be read as "search nothing" or as "no list",
+        // which searches everything. It is refused, as an empty list of
+        // scopes is.
+        let chunks = match &request.chunks {
+            None => None,
+            Some(named) if named.is_empty() || named.len() > SEARCH_MAX_CHUNKS => {
+                return Err(RecallRefusal::Chunks);
+            }
+            Some(named) => Some(
+                named
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            ),
+        };
         let scopes = scopes_of(&request.scopes, may)?;
         let (search, meaning) = ways(request.search);
         Ok(Self {
@@ -255,6 +279,7 @@ impl SearchQuery {
             scopes,
             depth,
             search,
+            chunks,
             meaning,
         })
     }
@@ -280,7 +305,7 @@ impl Engine {
         mut query: RecallQuery,
     ) -> Result<RecallAnswer, StoreError> {
         if query.search != Search::Words {
-            query.meaning = self.meaning_leg(store, ask, &query.scopes, &query.query)?;
+            query.meaning = self.meaning_leg(store, ask, &query.scopes, None, &query.query)?;
         }
         store.recall(&query)
     }
@@ -295,18 +320,27 @@ impl Engine {
         mut query: SearchQuery,
     ) -> Result<SearchAnswer, StoreError> {
         if query.search != Search::Words {
-            query.meaning = self.meaning_leg(store, ask, &query.scopes, &query.query)?;
+            query.meaning = self.meaning_leg(
+                store,
+                ask,
+                &query.scopes,
+                query.chunks.as_deref(),
+                &query.query,
+            )?;
         }
         store.search(&query)
     }
 
     /// The search by meaning a query gets from this engine: the query as
-    /// its embedder's vector, or why there is none.
+    /// its embedder's vector, or why there is none. A query confined to
+    /// `chunks` is sent to the embedder only if one of them has a vector
+    /// to compare it with.
     fn meaning_leg(
         &self,
         store: &mut dyn Store,
         ask: Option<&dyn EmbedTransport>,
         scopes: &ScopeGrants,
+        chunks: Option<&[ChunkId]>,
         text: &str,
     ) -> Result<MeaningLeg, StoreError> {
         let (Some(embedder), Some(ask)) = (&self.embedder, ask) else {
@@ -314,6 +348,7 @@ impl Engine {
         };
         let ready = store.meaning_ready(
             scopes,
+            chunks,
             &embedder.destination,
             &embedder.embedder_ref.binding_rev,
         )?;
@@ -428,6 +463,7 @@ mod tests {
             scopes: None,
             depth,
             search: Some(RecallSearch::Words),
+            chunks: None,
         };
         let q = SearchQuery::from_request(&search(None), &only(&["acme"])).unwrap();
         assert_eq!(
@@ -458,6 +494,50 @@ mod tests {
         );
         assert_eq!(
             SearchQuery::from_request(&search(None), &only(&[])).unwrap_err(),
+            RecallRefusal::NothingGranted
+        );
+    }
+
+    #[test]
+    fn a_search_may_be_confined_to_chunks_and_an_empty_list_is_refused() {
+        let chunk = |n: u128| format!("{n:032x}").parse::<ChunkId>().unwrap();
+        let confined = |chunks: Vec<ChunkId>| SearchRequest {
+            query: "launch date".into(),
+            matching: None,
+            scopes: None,
+            depth: None,
+            search: None,
+            chunks: Some(chunks),
+        };
+        let unconfined = SearchRequest {
+            chunks: None,
+            ..confined(vec![])
+        };
+        let q = SearchQuery::from_request(&unconfined, &ScopeGrants::All).unwrap();
+        assert_eq!(q.chunks, None);
+        // Each chunk is searched once, however often it was named.
+        let q = SearchQuery::from_request(
+            &confined(vec![chunk(2), chunk(1), chunk(2)]),
+            &ScopeGrants::All,
+        )
+        .unwrap();
+        assert_eq!(q.chunks, Some(vec![chunk(1), chunk(2)]));
+        let most: Vec<ChunkId> = (0..SEARCH_MAX_CHUNKS as u128).map(chunk).collect();
+        let q = SearchQuery::from_request(&confined(most.clone()), &ScopeGrants::All).unwrap();
+        assert_eq!(q.chunks.map(|c| c.len()), Some(SEARCH_MAX_CHUNKS));
+        // No chunks could mean nothing or everything, and one too many is
+        // more than a search returns.
+        let mut too_many = most;
+        too_many.push(chunk(u128::MAX));
+        for chunks in [vec![], too_many] {
+            let refused = SearchQuery::from_request(&confined(chunks), &ScopeGrants::All);
+            assert_eq!(refused.unwrap_err(), RecallRefusal::Chunks);
+        }
+        assert_eq!(RecallRefusal::Chunks.code(), "bad_chunks");
+        assert!(!RecallRefusal::Chunks.is_forbidden());
+        // Naming chunks does not stand in for the right to a scope.
+        assert_eq!(
+            SearchQuery::from_request(&confined(vec![chunk(1)]), &only(&[])).unwrap_err(),
             RecallRefusal::NothingGranted
         );
     }

@@ -269,6 +269,7 @@ impl PostgresStore {
     pub(crate) fn read_meaning_ready(
         &mut self,
         scopes: &ScopeGrants,
+        chunks: Option<&[ChunkId]>,
         destination: &str,
         embedder_rev: &Sha256Digest,
     ) -> Result<MeaningReady, StoreError> {
@@ -286,13 +287,15 @@ impl PostgresStore {
                                 ON d.scope = c.scope AND d.destination = $2
                                AND d.state = 'granted'
                              WHERE c.embedder_rev = $1
-                               AND ($3::text[] IS NULL OR c.scope = ANY ($3)))
+                               AND ($3::text[] IS NULL OR c.scope = ANY ($3))
+                               AND ($4::uuid[] IS NULL OR c.chunk_id = ANY ($4)))
                FROM (SELECT max(m.version) AS version
                        FROM core_memory.schema_migrations AS m) AS v",
             &[
                 &embedder_rev.as_bytes().as_slice(),
                 &destination,
                 &named(scopes),
+                &chosen(chunks),
             ],
         )?;
         Ok(match (row.get::<_, bool>(1), row.get::<_, bool>(2)) {
@@ -301,6 +304,12 @@ impl PostgresStore {
             (true, true) => MeaningReady::Ready,
         })
     }
+}
+
+/// The chunks a search is confined to, as a query parameter: `None` where
+/// it is confined to none, which searches every chunk of its scopes.
+pub(crate) fn chosen(chunks: Option<&[ChunkId]>) -> Option<Vec<Uuid>> {
+    chunks.map(|chunks| chunks.iter().map(|c| c.0).collect())
 }
 
 /// The length of a vector as the store counts it.

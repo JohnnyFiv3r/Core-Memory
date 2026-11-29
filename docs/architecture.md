@@ -1585,6 +1585,26 @@ limit for each search. It follows no arrows and reads no text. A match
 that is no longer current is returned as any other, where a recall would
 answer with what replaced it: the caller reads `bead_state` for that.
 
+A search may be confined to chunks the caller names, up to 2,000 of them.
+A host that lets a reader see part of a scope has no other way to have that
+part searched: its own query cannot use the index, and a search of the
+whole scope would rank and count what the reader may not see, then cut the
+answer before the host could take those out. So the confinement comes
+first. Which chunks match, each word's weight, the count of matches and the
+cut are all made from the chunks named, and so is the comparison of
+vectors: the answer is the one a store holding only those chunks would
+give, and it says nothing of any other. The chunks narrow the scopes a
+token may search and never add to them, and one that is outside them,
+erased or unknown is passed over without a word, so the answer does not say
+which IDs exist. They are chunk IDs because that is what is searched, and
+because a reader may be let see one chunk of a tool call and not the rest.
+
+Confined, the words are not looked up in the index, which would say which
+of all the chunks hold each word. Each chunk named is broken into its words
+once instead, so the cost follows the chunks named and not the store or the
+number of words asked for. A chunk holds a word in the one reading exactly
+when it does in the other.
+
 It is the engine process that searches, not a function in the database.
 The search by meaning needs the query's vector, which only the engine can
 ask its embedder for. The search by the words needs the index, and

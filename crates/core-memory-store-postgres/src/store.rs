@@ -954,10 +954,11 @@ impl Store for PostgresStore {
     fn meaning_ready(
         &mut self,
         scopes: &ScopeGrants,
+        chunks: Option<&[ChunkId]>,
         destination: &str,
         embedder_rev: &Sha256Digest,
     ) -> Result<MeaningReady, StoreError> {
-        let ready = self.read_meaning_ready(scopes, destination, embedder_rev);
+        let ready = self.read_meaning_ready(scopes, chunks, destination, embedder_rev);
         self.settled(ready)
     }
 
