@@ -54,8 +54,14 @@ memoriesQL is the priority host. No change here may break what it reads or
 calls. It is not the only way to use the engine: every surface (the
 command, the HTTP service, the read views) works with no host at all,
 under the engine's own names, tokens and grants. What a host needs is
-built so that anyone running the engine alone can use it too, and nothing
-here takes a host's name, schema or rules.
+built so that anyone running the engine alone can use it too, and no
+surface needs a host to be there.
+
+The contract's shapes were chosen to match memoriesQL's, so that it maps
+to them without translating: an event's fields, the source types, the
+entity kinds, the patterns for names and attribute keys, the precisions of
+a source's time and the format of a content hash. Comments in
+`core-memory-contract` and `core-memory-core` say where.
 
 ---
 
