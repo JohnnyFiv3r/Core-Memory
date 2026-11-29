@@ -567,6 +567,45 @@ needs `recall` for it as for a recall. What differs:
   withdrawn is returned as any other. `core_memory.bead_state` says what
   is current, and `core_memory.links` what a judge related.
 
+**Searching some chunks only.** A caller that may read only part of a
+scope, or that wants to search again within what an earlier search found,
+names the chunks to search, up to 2000:
+
+```bash
+core-memory search when is the launch \
+    --chunk 0f2ad611-… --chunk 5c1e09aa-…
+```
+
+```bash
+curl -s localhost:7600/v1/search -H "Authorization: Bearer $TOKEN" \
+    -d '{"query": "when is the launch", "chunks": ["0f2ad611-…", "5c1e09aa-…"]}'
+```
+
+- **It is the search of those chunks alone.** Which of them match, how much
+  each word counts, how many matched and where `depth` cuts are all worked
+  out from the chunks named, by words and by meaning. A better match
+  outside them changes nothing in the answer, and `matched` and `compared`
+  count nothing outside them. A store that held only those chunks would
+  answer the same.
+- **It only narrows.** A token's scopes still apply. A chunk of a scope the
+  token may not search, one that was erased and one that never existed are
+  all left out, and the answer does not say which.
+- **IDs are chunk IDs.** A message's chunk has its bead's ID, so the
+  `bead_id` of a hit that is a message can be passed back as it is. A tool
+  call is one bead with several chunks; `core_memory.bead_text` lists
+  them. Naming some of a call's chunks searches those, and the call is
+  found by what they hold.
+- **The query is sent to the embedder only if a chunk named has a vector**
+  to compare it with.
+- The list may not be empty: without `chunks`, every chunk of the scopes
+  is searched, and an empty list could be read as either.
+
+It costs what the chunks named cost and not what the store does, because
+each chunk named is read once. Where measured, in a table of 300,000
+chunks of 60 words each, the search by words took about 13 milliseconds
+confined to 256 of them and 90 confined to 2000. Confined to 2000 chunks
+of a real store, of about 1,300 bytes each, it took about 0.3 seconds.
+
 [Selecting over memory](#selecting-over-memory) shows the IDs joined to the
 store in one query.
 

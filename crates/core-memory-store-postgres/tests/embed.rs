@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use common::{CONFIG, World, behind_a_migration, chat, chat_in, engine_with, tool_call};
 use core_memory_contract::{
-    MatchedBy, RecallAnswer, RecallCompared, RecallFound, RecallMatch, RecallMeaning,
-    RecallRequest, RecallSearch, RecallVia, RecallWords, SearchRequest,
+    BeadId, ChunkId, MatchedBy, RecallAnswer, RecallCompared, RecallFound, RecallMatch,
+    RecallMeaning, RecallRequest, RecallSearch, RecallVia, RecallWords, SearchRequest,
 };
 use core_memory_core::embed::{EmbedReport, EmbedRound};
 use core_memory_core::model::{EmbedRequest, EmbedResponse, FnEmbedTransport, TransportError};
@@ -798,6 +798,7 @@ fn every_embedding_call_waits_for_a_migration_holding_nothing_else() {
     let ready = behind_a_migration(db, "meaning_ready", || {
         store.meaning_ready(
             &ScopeGrants::All,
+            None,
             DESTINATION,
             &embedder.embedder_ref.binding_rev,
         )
@@ -821,6 +822,7 @@ fn without_the_vector_type_vectors_are_stored_and_recall_answers_from_the_words(
         w.store
             .meaning_ready(
                 &ScopeGrants::All,
+                None,
                 DESTINATION,
                 &w.engine.embedder().unwrap().embedder_ref.binding_rev
             )
@@ -1242,6 +1244,7 @@ fn a_search_by_meaning_gives_ids_with_their_distances() {
             scopes: None,
             depth: Some(2),
             search,
+            chunks: None,
         };
         let query = SearchQuery::from_request(&request, &ScopeGrants::All).unwrap();
         w.engine
@@ -1289,6 +1292,104 @@ fn a_search_by_meaning_gives_ids_with_their_distances() {
         (RecallMeaning::NotAsked, None)
     );
     assert_eq!(words.hits.len(), 1);
+}
+
+#[test]
+fn a_search_confined_to_chunks_compares_their_vectors_alone() {
+    let mut w = embedding("");
+    if !install_vectors(&w, "public") {
+        return;
+    }
+    let (_, fee) = w.accept(&chat("1", "The subscription fee goes up in March."));
+    let (_, rollout) = w.accept(&chat("2", "The rollout is on Friday, after the freeze."));
+    let (_, charge) = w.accept(&chat("3", "What we charge is under review this quarter."));
+    embed_all(&mut w);
+    // Text that came after the vectors were made has none.
+    let (_, late) = w.accept(&chat("4", "Pricing questions go to the billing channel."));
+
+    let calls = AtomicU32::new(0);
+    let search = |w: &mut World, chunks: &[ChunkId], search: Option<RecallSearch>| {
+        let request = SearchRequest {
+            query: "what do we charge".into(),
+            matching: None,
+            scopes: None,
+            depth: None,
+            search,
+            chunks: Some(chunks.to_vec()),
+        };
+        let query = SearchQuery::from_request(&request, &ScopeGrants::All).unwrap();
+        w.engine
+            .search(&mut w.store, Some(&counting(&calls)), query)
+            .unwrap()
+    };
+
+    // Unconfined, the nearest is the statement about what is charged.
+    let whole = w
+        .engine
+        .search(
+            &mut w.store,
+            Some(&counting(&calls)),
+            SearchQuery::from_request(
+                &SearchRequest {
+                    query: "what do we charge".into(),
+                    matching: None,
+                    scopes: None,
+                    depth: None,
+                    search: Some(RecallSearch::Meaning),
+                    chunks: None,
+                },
+                &ScopeGrants::All,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(whole.hits[0].bead_id, BeadId(charge[0].0));
+
+    // Confined to the other two, it is neither found nor counted: two
+    // vectors were compared, of two beads, and the nearest of those two
+    // comes first.
+    let chosen = [fee[0], rollout[0]];
+    let confined = search(&mut w, &chosen, Some(RecallSearch::Meaning));
+    assert_eq!(confined.meaning, RecallMeaning::Used);
+    assert_eq!(
+        confined.compared,
+        Some(RecallCompared {
+            vectors: 2,
+            beads: 2
+        })
+    );
+    let found: Vec<BeadId> = confined.hits.iter().map(|hit| hit.bead_id).collect();
+    assert_eq!(found, [BeadId(fee[0].0), BeadId(rollout[0].0)]);
+
+    // Both ways, the words are looked for in those chunks alone too: the
+    // one statement that holds a word of the query is outside them.
+    let both = search(&mut w, &chosen, None);
+    assert_eq!(
+        (both.meaning, both.words, both.matched),
+        (RecallMeaning::Used, RecallWords::Used, Some(0))
+    );
+    assert!(both.hits.iter().all(|hit| hit.by == MatchedBy::Meaning));
+
+    // A chunk that has no vector is counted as a bead that could not be
+    // compared.
+    let with_late = search(&mut w, &[fee[0], late[0]], Some(RecallSearch::Meaning));
+    assert_eq!(
+        with_late.compared,
+        Some(RecallCompared {
+            vectors: 1,
+            beads: 2
+        })
+    );
+
+    // Confined to chunks that have no vector, there is nothing to compare
+    // the query with, so it is sent nowhere.
+    let sent = calls.load(Ordering::SeqCst);
+    let nothing = search(&mut w, &late, Some(RecallSearch::Meaning));
+    assert_eq!(calls.load(Ordering::SeqCst), sent);
+    assert_eq!(
+        (nothing.found, nothing.meaning, nothing.compared),
+        (RecallFound::NotSearched, RecallMeaning::NoVectors, None)
+    );
 }
 
 #[test]

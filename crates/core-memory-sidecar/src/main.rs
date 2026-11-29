@@ -10,7 +10,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use core_memory_contract::schema::Contract;
 use core_memory_contract::{
-    AdmissionOutcome, BusyCause, EventId, EventKey, FieldError, RECALL_DEFAULT_FOLLOW,
+    AdmissionOutcome, BusyCause, ChunkId, EventId, EventKey, FieldError, RECALL_DEFAULT_FOLLOW,
     RECALL_DEFAULT_LIMIT, RecallMatch, RecallRequest, RecallSearch, Record, RecordKind,
     RefusalReason, SEARCH_DEFAULT_DEPTH, SearchRequest, Sha256Digest,
 };
@@ -181,6 +181,11 @@ enum Command {
         /// `meaning`.
         #[arg(long, value_enum)]
         search: Option<SearchArg>,
+        /// Search this chunk only, by its ID. Repeat it for more, up to
+        /// 2000. Nothing outside the chunks named is searched, counted or
+        /// weighed. Without it, every chunk of the scopes searched.
+        #[arg(long = "chunk")]
+        chunks: Vec<ChunkId>,
     },
     /// Erase whole messages. Their text and metadata are removed for good;
     /// their IDs stay and refuse the same messages if they are offered again.
@@ -437,6 +442,7 @@ fn main() -> ExitCode {
             scopes,
             depth,
             search,
+            chunks,
         } => search_ids(
             config,
             SearchRequest {
@@ -451,6 +457,7 @@ fn main() -> ExitCode {
                     SearchArg::Words => RecallSearch::Words,
                     SearchArg::Meaning => RecallSearch::Meaning,
                 }),
+                chunks: (!chunks.is_empty()).then_some(chunks),
             },
         ),
         Command::Erase {

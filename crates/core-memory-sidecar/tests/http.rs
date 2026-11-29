@@ -1494,6 +1494,53 @@ fn a_search_answers_with_ids_on_a_recalls_terms() {
         recalled
     );
 
+    // Confined to one of the two chunks, it is a search of that chunk
+    // alone: one hit, and one counted. A message's chunk has its bead's ID.
+    let launch = &hits[0]["bead_id"];
+    let reply = search(
+        READER,
+        json!({"query": "launch export", "chunks": [launch]}),
+    );
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        (&reply.body["found"], &reply.body["matched"]),
+        (&json!("matched"), &json!(1))
+    );
+    let confined: Vec<&Value> = reply.body["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| &hit["bead_id"])
+        .collect();
+    assert_eq!(confined, [launch]);
+    // A chunk that is not there finds nothing, and is not said to be
+    // missing.
+    let reply = search(
+        READER,
+        json!({"query": "launch export", "chunks": ["00000000-0000-0000-0000-000000000001"]}),
+    );
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        (&reply.body["found"], &reply.body["matched"]),
+        (&json!("no_match"), &json!(0))
+    );
+    // No chunks, too many, and what is not an ID are refused.
+    assert_eq!(
+        search(READER, json!({"query": "launch", "chunks": []})).outcome(),
+        (StatusCode::BAD_REQUEST, "bad_chunks")
+    );
+    let many: Vec<String> = (0..2001)
+        .map(|n| format!("00000000-0000-0000-0000-{n:012x}"))
+        .collect();
+    assert_eq!(
+        search(READER, json!({"query": "launch", "chunks": many})).outcome(),
+        (StatusCode::BAD_REQUEST, "bad_chunks")
+    );
+    assert_eq!(
+        search(READER, json!({"query": "launch", "chunks": ["acme"]})).outcome(),
+        (StatusCode::BAD_REQUEST, "malformed")
+    );
+
     // What is refused, and for whom, is as for a recall.
     assert_eq!(
         search(READER, json!({"query": "launch", "depth": 2001})).outcome(),

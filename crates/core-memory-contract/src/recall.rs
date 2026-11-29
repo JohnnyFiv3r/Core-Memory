@@ -39,6 +39,8 @@ pub const RECALL_MAX_TEXT_BYTES: u64 = 1 << 20;
 pub const SEARCH_DEFAULT_DEPTH: u32 = 200;
 /// Most matches one search returns.
 pub const SEARCH_MAX_DEPTH: u32 = 2_000;
+/// Most chunks one search may be confined to: as many as a search returns.
+pub const SEARCH_MAX_CHUNKS: usize = 2_000;
 
 /// What to recall.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -243,6 +245,17 @@ pub struct SearchRequest {
     /// are searched where they can be. `words` sends the query nowhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<RecallSearch>,
+    /// The chunks to search, at most 2000. Without it, every chunk of the
+    /// scopes searched.
+    ///
+    /// With it, nothing outside these chunks is searched, counted or
+    /// weighed: the answer is what it would be if the store held no other
+    /// chunk. It only narrows. A chunk outside the scopes searched, one
+    /// that was erased and one that never existed are all left out without
+    /// a word, so the answer never says which IDs exist. A message's chunk
+    /// has its bead's ID; `bead_text` lists the chunks of a tool call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunks: Option<Vec<ChunkId>>,
 }
 
 /// An answer to a [`SearchRequest`].
@@ -494,6 +507,24 @@ mod tests {
         assert_eq!(
             (request.depth, request.matching, request.search),
             (Some(500), Some(RecallMatch::All), Some(RecallSearch::Words))
+        );
+        assert_eq!(request.chunks, None);
+        assert!(
+            serde_json::to_value(&request)
+                .unwrap()
+                .get("chunks")
+                .is_none()
+        );
+        // The chunks to search are IDs, and anything else is refused.
+        let confined: SearchRequest = serde_json::from_value(json!({
+            "query": "launch date",
+            "chunks": ["00000000-0000-0000-0000-000000000000"]
+        }))
+        .unwrap();
+        assert_eq!(confined.chunks, Some(vec![ChunkId(uuid::Uuid::nil())]));
+        assert!(
+            serde_json::from_value::<SearchRequest>(json!({"query": "x", "chunks": ["acme"]}))
+                .is_err()
         );
         // A search follows no arrows and asks for no ended matches: those
         // are a recall's to ask for.

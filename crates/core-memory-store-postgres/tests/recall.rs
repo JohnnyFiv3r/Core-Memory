@@ -167,9 +167,18 @@ fn seek(query: &str, depth: u32) -> core_memory_core::SearchQuery {
         scopes: ScopeGrants::All,
         depth,
         search: core_memory_core::Search::Words,
+        chunks: None,
         meaning: core_memory_core::MeaningLeg::Without(
             core_memory_contract::RecallMeaning::NotAsked,
         ),
+    }
+}
+
+/// The same search, of `chunks` alone.
+fn seek_in(query: &str, depth: u32, chunks: &[ChunkId]) -> core_memory_core::SearchQuery {
+    core_memory_core::SearchQuery {
+        chunks: Some(chunks.to_vec()),
+        ..seek(query, depth)
     }
 }
 
@@ -992,6 +1001,198 @@ fn links(w: &World) -> BTreeSet<(Uuid, Uuid, String, String)> {
         .iter()
         .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
         .collect()
+}
+
+#[test]
+fn a_search_confined_to_chunks_is_the_search_of_a_store_that_holds_no_others() {
+    // What the caller may search.
+    let chosen = [
+        said("a", 0, "The launch date is set."),
+        said("b", 1, "A launch needs a date and a venue."),
+        said("c", 2, "The date slipped."),
+    ];
+    // What it may not: statements that hold the same words, so that each
+    // word is rarer or commoner in the whole store than among the three.
+    let others = [
+        said("m", 3, "Launch checklist."),
+        said("n", 4, "Launch rehearsal on Tuesday."),
+        said("o", 5, "The venue is booked."),
+        said_in("other", "p", 6, "Their launch date and venue are public."),
+    ];
+    let mut w = world();
+    let mut ids: Vec<ChunkId> = Vec::new();
+    for (mine, theirs) in chosen.iter().zip(&others) {
+        bead(&mut w, theirs);
+        ids.push(ChunkId(bead(&mut w, mine).0));
+    }
+    bead(&mut w, &others[3]);
+    let confined = w
+        .store
+        .search(&seek_in("launch date venue", 10, &ids))
+        .unwrap();
+    assert_eq!(
+        (confined.found, confined.matched, confined.hits.len()),
+        (RecallFound::Matched, Some(3), 3)
+    );
+
+    // A store that holds the three alone gives the same answer: the same
+    // beads, in the same order, with the same ranks and the same count.
+    let mut alone = world();
+    for mine in &chosen {
+        bead(&mut alone, mine);
+    }
+    assert_eq!(
+        alone.store.search(&seek("launch date venue", 10)).unwrap(),
+        confined
+    );
+    // The whole store ranks them otherwise, so the test would notice a
+    // weight taken from outside the three.
+    let whole = w.store.search(&seek("launch date venue", 10)).unwrap();
+    assert_eq!(whole.matched, Some(7));
+    let rank_in = |answer: &core_memory_contract::SearchAnswer, id: ChunkId| {
+        answer
+            .hits
+            .iter()
+            .find(|hit| hit.bead_id.0 == id.0)
+            .map(|hit| hit.rank)
+    };
+    assert_ne!(rank_in(&whole, ids[2]), rank_in(&confined, ids[2]));
+
+    // A better match than any of the three, stored outside them, changes
+    // nothing: not the hits, their order, their ranks or the count.
+    let better = bead(
+        &mut w,
+        &said("z", 9, "Launch date and venue: launch, date, venue."),
+    );
+    assert_eq!(
+        w.store.search(&seek("launch date venue", 10)).unwrap().hits[0].bead_id,
+        better
+    );
+    assert_eq!(
+        w.store
+            .search(&seek_in("launch date venue", 10, &ids))
+            .unwrap(),
+        confined
+    );
+
+    // The cut falls among the three, and the count is still of the three.
+    let first = w
+        .store
+        .search(&seek_in("launch date venue", 1, &ids))
+        .unwrap();
+    assert_eq!(first.hits, confined.hits[..1]);
+    assert_eq!(first.matched, Some(3));
+
+    // Asked for every word, it is the same: of the statements that hold
+    // "launch" and "date", the two among the three.
+    let mut every = seek_in("launch date", 10, &ids);
+    every.matching = core_memory_contract::RecallMatch::All;
+    let found: BTreeSet<Uuid> = w
+        .store
+        .search(&every)
+        .unwrap()
+        .hits
+        .iter()
+        .map(|hit| hit.bead_id.0)
+        .collect();
+    assert_eq!(found, BTreeSet::from([ids[0].0, ids[1].0]));
+}
+
+#[test]
+fn naming_a_chunk_never_widens_a_search_or_says_that_the_chunk_exists() {
+    let mut w = world();
+    let mine = ChunkId(bead(&mut w, &said("a", 0, "The launch date is set.")).0);
+    let theirs = ChunkId(
+        bead(
+            &mut w,
+            &said_in("other", "p", 1, "Their launch date is public."),
+        )
+        .0,
+    );
+    let (gone_event, gone_chunks) = w.accept(&said("g", 2, "The launch date was a secret."));
+    let never = "00000000-0000-0000-0000-000000000001"
+        .parse::<ChunkId>()
+        .unwrap();
+    w.db.connect()
+        .execute(
+            "SELECT core_memory.erase_event($1, 'user_request', 'test')",
+            &[&gone_event.0],
+        )
+        .unwrap();
+
+    // A caller that may search `acme` names a chunk of its own, one of
+    // another scope, one that was erased and one that never was. It is
+    // answered as if it had named its own alone.
+    let named = [mine, theirs, gone_chunks[0], never];
+    let mut asked = seek_in("launch date", 10, &named);
+    asked.scopes = only(&["acme"]);
+    let mut own = seek_in("launch date", 10, &[mine]);
+    own.scopes = only(&["acme"]);
+    let answer = w.store.search(&asked).unwrap();
+    assert_eq!(answer, w.store.search(&own).unwrap());
+    let found: Vec<Uuid> = answer.hits.iter().map(|hit| hit.bead_id.0).collect();
+    assert_eq!(found, [mine.0]);
+    assert_eq!(answer.matched, Some(1));
+
+    // Chunks that are all outside what it may search find nothing, and
+    // that is all the answer says.
+    let mut none = seek_in("launch date", 10, &[theirs, gone_chunks[0], never]);
+    none.scopes = only(&["acme"]);
+    let answer = w.store.search(&none).unwrap();
+    assert_eq!(
+        (answer.found, answer.matched, answer.hits.len()),
+        (RecallFound::NoMatch, Some(0), 0)
+    );
+}
+
+#[test]
+fn a_tool_call_is_found_by_the_chunks_of_it_that_are_searched() {
+    let mut w = world();
+    // A call whose output is cut into more than one chunk: one word near
+    // its start and another near its end.
+    let output = format!(
+        "zebra crossing report.\n\n{}\n\nwalrus count at the end.",
+        "Nothing else was found in this section of the survey.\n\n".repeat(400)
+    );
+    let (event_id, chunks) = w.accept(&tool_call(
+        "call-1",
+        "survey",
+        json!({"area": "north"}),
+        &output,
+        None,
+    ));
+    assert!(chunks.len() > 1, "the call is one chunk");
+    let holding = |word: &str| -> ChunkId {
+        let rows =
+            w.db.connect()
+                .query(
+                    "SELECT chunk_id FROM core_memory.bead_text WHERE text LIKE '%' || $1 || '%'",
+                    &[&word],
+                )
+                .unwrap();
+        assert_eq!(rows.len(), 1, "{word}");
+        ChunkId(rows[0].get(0))
+    };
+    let (first, last) = (holding("zebra"), holding("walrus"));
+    assert_ne!(first, last);
+
+    // The call is one bead. Searched whole, either word finds it.
+    let mut found = |query: core_memory_core::SearchQuery| -> Vec<Uuid> {
+        w.store
+            .search(&query)
+            .unwrap()
+            .hits
+            .iter()
+            .map(|hit| hit.bead_id.0)
+            .collect()
+    };
+    assert_eq!(found(seek("zebra", 10)), [event_id.0]);
+    assert_eq!(found(seek("walrus", 10)), [event_id.0]);
+    // Confined to one of its chunks, only the words of that chunk do.
+    assert_eq!(found(seek_in("zebra", 10, &[first])), [event_id.0]);
+    assert!(found(seek_in("walrus", 10, &[first])).is_empty());
+    assert_eq!(found(seek_in("walrus", 10, &[last])), [event_id.0]);
+    assert!(found(seek_in("zebra", 10, &[last])).is_empty());
 }
 
 #[test]

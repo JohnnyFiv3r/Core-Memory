@@ -254,6 +254,12 @@ fn recall_prints_the_text_that_holds_the_words() {
     let mut keys: Vec<&str> = hit.keys().map(String::as_str).collect();
     keys.sort_unstable();
     assert_eq!(keys, ["bead_id", "by", "rank"]);
+    // Confined to one chunk, it is a search of that chunk alone. A
+    // message's chunk has its bead's ID.
+    let one = ids(&searched["hits"], "bead_id")[0].clone();
+    let confined = &q.ok(&["search", "Northwind", "renewal", "--chunk", &one])[0];
+    assert_eq!(ids(&confined["hits"], "bead_id"), [one]);
+    assert_eq!(confined["matched"], 1);
     let refused = q.run(&["search", "Northwind", "--depth", "2001"]);
     assert_eq!(refused.status.code(), Some(1));
     assert!(

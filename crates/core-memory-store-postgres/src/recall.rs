@@ -32,7 +32,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::connect::SearchLimits;
-use crate::embed::{dimensions, named, vector_schema};
+use crate::embed::{chosen, dimensions, named, vector_schema};
 use crate::error::{backend, corrupt};
 use crate::store::{PostgresStore, read_transaction, to_u32, to_u64};
 
@@ -199,15 +199,17 @@ fn within<T>(
 
 /// Compares the query's vector with the stored ones.
 ///
-/// Every vector of the scopes searched is compared: the search is exact,
-/// and its cost grows with what is stored. Only vectors the query's own
-/// embedder made are compared, and only those of scopes that allow the
-/// embedder's destination now: a scope that has taken its consent back is
-/// no longer searched this way.
+/// Every vector of the scopes searched is compared, or of `chunks` alone
+/// where the search is confined to some: the search is exact, and its cost
+/// grows with what is searched. Only vectors the query's own embedder made
+/// are compared, and only those of scopes that allow the embedder's
+/// destination now: a scope that has taken its consent back is no longer
+/// searched this way.
 fn nearest(
     tx: &mut Transaction<'_>,
     question: &QuestionVector,
     scopes: &Option<Vec<String>>,
+    chunks: &Option<Vec<Uuid>>,
     depth: i64,
     limits: SearchLimits,
 ) -> Result<Near, StoreError> {
@@ -224,6 +226,7 @@ fn nearest(
                            FROM core_memory.chunk_vectors AS v
                           WHERE v.embedder_rev = $2 AND v.dimensions = $3
                             AND ($4::text[] IS NULL OR v.scope = ANY ($4))
+                            AND ($8::uuid[] IS NULL OR v.chunk_id = ANY ($8))
                             AND EXISTS (SELECT 1 FROM core_memory.scope_destinations AS d
                                          WHERE d.scope = v.scope AND d.destination = $5
                                            AND d.state = 'granted')) AS near
@@ -244,6 +247,7 @@ fn nearest(
                 &question.destination,
                 &question.max_distance.map(f64::from),
                 &depth,
+                chunks,
             ],
         )
     })?;
@@ -255,11 +259,13 @@ fn nearest(
 
 /// How much of what is searched a search by meaning reaches: the vectors
 /// [`nearest`] compares, and the beads of messages and tool calls in the
-/// scopes searched.
+/// scopes searched. Where the search is confined to `chunks`, those are
+/// the beads that hold one of them.
 fn compared(
     tx: &mut Transaction<'_>,
     question: &QuestionVector,
     scopes: &Option<Vec<String>>,
+    chunks: &Option<Vec<Uuid>>,
 ) -> Result<RecallCompared, StoreError> {
     let row = tx
         .query_one(
@@ -267,18 +273,30 @@ fn compared(
                        FROM core_memory.chunk_vectors AS v
                       WHERE v.embedder_rev = $1 AND v.dimensions = $2
                         AND ($3::text[] IS NULL OR v.scope = ANY ($3))
+                        AND ($5::uuid[] IS NULL OR v.chunk_id = ANY ($5))
                         AND EXISTS (SELECT 1 FROM core_memory.scope_destinations AS d
                                      WHERE d.scope = v.scope AND d.destination = $4
                                        AND d.state = 'granted')),
-                    (SELECT pg_catalog.count(*)
-                       FROM core_memory.beads AS b
-                      WHERE b.kind IN ('chunk', 'tool') AND b.state = 'live'
-                        AND ($3::text[] IS NULL OR b.scope = ANY ($3)))",
+                    CASE WHEN $5::uuid[] IS NULL THEN
+                        (SELECT pg_catalog.count(*)
+                           FROM core_memory.beads AS b
+                          WHERE b.kind IN ('chunk', 'tool') AND b.state = 'live'
+                            AND ($3::text[] IS NULL OR b.scope = ANY ($3)))
+                    ELSE
+                        (SELECT pg_catalog.count(DISTINCT b.bead_id)
+                           FROM core_memory.chunks AS c
+                           JOIN core_memory.beads AS b
+                             ON b.bead_id = ANY (ARRAY[c.chunk_id, c.event_id])
+                            AND b.kind IN ('chunk', 'tool') AND b.state = 'live'
+                          WHERE c.chunk_id = ANY ($5)
+                            AND ($3::text[] IS NULL OR b.scope = ANY ($3)))
+                    END",
             &[
                 &question.embedder_rev.as_bytes().as_slice(),
                 &dimensions(&question.vector)?,
                 scopes,
                 &question.destination,
+                chunks,
             ],
         )
         .map_err(backend)?;
@@ -288,12 +306,20 @@ fn compared(
     })
 }
 
-/// Looks for the query's words in the text of the scopes searched.
+/// Looks for the query's words in the text of the scopes searched, or of
+/// `chunks` alone where the search is confined to some.
+///
+/// A search confined to chunks is the search of a store that holds no
+/// others: which chunks match, how much each word counts, how many
+/// matched and where the cut falls are all worked out from those chunks.
+/// So nothing outside them changes the answer, and the answer says
+/// nothing of what is outside them.
 fn worded(
     tx: &mut Transaction<'_>,
     text: &str,
     matching: RecallMatch,
     scopes: &Option<Vec<String>>,
+    chunks: &Option<Vec<Uuid>>,
     depth: i64,
     limits: SearchLimits,
 ) -> Result<Worded, StoreError> {
@@ -328,11 +354,14 @@ fn worded(
                     AND b.kind IN ('chunk', 'tool') AND b.state = 'live'
                   WHERE {SEARCHED} @@ {QUERY}
                     AND ($2::text[] IS NULL OR t.scope = ANY ($2))
+                    AND ($4::uuid[] IS NULL OR t.chunk_id = ANY ($4))
                   GROUP BY b.bead_id, b.time_at, b.seq
                   ORDER BY 2 DESC, b.time_at DESC, b.seq DESC
                   LIMIT $3"
             );
-            within(tx, limits, |tx| tx.query(&sql, &[&text, scopes, &depth]))?
+            within(tx, limits, |tx| {
+                tx.query(&sql, &[&text, scopes, &depth, chunks])
+            })?
         }
         RecallMatch::Any => {
             let stems: Vec<String> = tx
@@ -356,9 +385,17 @@ fn worded(
             // that holds every word has the highest rank there is. Chunks
             // of one rank come newest first. A tool call's rank is its
             // best chunk's.
-            let sql = format!(
-                "WITH held AS MATERIALIZED (
-                     SELECT w.stem, h.chunk_id
+            //
+            // Confined to chunks, the index is the wrong way in: it says
+            // which of all the chunks hold a word, and most of them are
+            // not searched. There each chunk searched is broken into its
+            // words once, whatever the number of words asked for, so the
+            // cost is that of the chunks named and not of the store. A
+            // chunk holds a word in the one reading exactly when it does
+            // in the other, and everything after is the same.
+            let held = match chunks {
+                None => format!(
+                    "SELECT w.stem, h.chunk_id
                        FROM pg_catalog.unnest($1::text[]) AS w (stem)
                        CROSS JOIN LATERAL (
                            SELECT t.chunk_id
@@ -366,7 +403,22 @@ fn worded(
                             WHERE {SEARCHED} @@ pg_catalog.array_to_tsvector(
                                       ARRAY[w.stem])::text::pg_catalog.tsquery
                               AND ($2::text[] IS NULL OR t.scope = ANY ($2))
-                       ) AS h
+                              AND $4::uuid[] IS NULL
+                       ) AS h"
+                ),
+                Some(_) => format!(
+                    "SELECT s.stem, t.chunk_id
+                       FROM core_memory.chunk_text AS t
+                       CROSS JOIN LATERAL pg_catalog.unnest(
+                           pg_catalog.tsvector_to_array({SEARCHED})) AS s (stem)
+                      WHERE t.chunk_id = ANY ($4::uuid[])
+                        AND ($2::text[] IS NULL OR t.scope = ANY ($2))
+                        AND s.stem = ANY ($1::text[])"
+                ),
+            };
+            let sql = format!(
+                "WITH held AS MATERIALIZED (
+                     {held}
                  ), weights AS (
                      SELECT h.stem,
                             pg_catalog.ln(1 + n.chunks::float8 / pg_catalog.count(*)) AS weight
@@ -392,7 +444,9 @@ fn worded(
                   ORDER BY 2 DESC, b.time_at DESC, b.seq DESC
                   LIMIT $3"
             );
-            within(tx, limits, |tx| tx.query(&sql, &[&stems, scopes, &depth]))?
+            within(tx, limits, |tx| {
+                tx.query(&sql, &[&stems, scopes, &depth, chunks])
+            })?
         }
     };
     Ok(match found {
@@ -424,9 +478,9 @@ impl PostgresStore {
                     Search::Meaning => i64::from(query.limit),
                     Search::Both | Search::Words => fused_depth(query.limit),
                 };
-                match nearest(&mut tx, question, &scopes, depth, limits)? {
+                match nearest(&mut tx, question, &scopes, &None, depth, limits)? {
                     Near::Found(near) => {
-                        reached = Some(compared(&mut tx, question, &scopes)?);
+                        reached = Some(compared(&mut tx, question, &scopes, &None)?);
                         (Some(near), RecallMeaning::Used)
                     }
                     Near::NotInstalled => (None, RecallMeaning::NotInstalled),
@@ -468,6 +522,7 @@ impl PostgresStore {
             &query.query,
             query.matching,
             &scopes,
+            &None,
             depth,
             limits,
         )?;
@@ -511,6 +566,7 @@ impl PostgresStore {
         let limits = self.search_limits();
         let mut tx = read_transaction(self.client()?)?;
         let scopes: Option<Vec<String>> = named(&query.scopes);
+        let chunks: Option<Vec<Uuid>> = chosen(query.chunks.as_deref());
         let depth = i64::from(query.depth);
 
         let mut compared_with = None;
@@ -518,9 +574,9 @@ impl PostgresStore {
             (Search::Words, _) => (None, RecallMeaning::NotAsked),
             (_, MeaningLeg::Without(why)) => (None, *why),
             (_, MeaningLeg::Vector(question)) => {
-                match nearest(&mut tx, question, &scopes, depth, limits)? {
+                match nearest(&mut tx, question, &scopes, &chunks, depth, limits)? {
                     Near::Found(near) => {
-                        compared_with = Some(compared(&mut tx, question, &scopes)?);
+                        compared_with = Some(compared(&mut tx, question, &scopes, &chunks)?);
                         (Some(near), RecallMeaning::Used)
                     }
                     Near::NotInstalled => (None, RecallMeaning::NotInstalled),
@@ -536,6 +592,7 @@ impl PostgresStore {
                 &query.query,
                 query.matching,
                 &scopes,
+                &chunks,
                 depth,
                 limits,
             )? {
