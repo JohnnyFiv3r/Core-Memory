@@ -387,8 +387,8 @@ and carry no scope.
 A host that shares the database reads the engine's rows where they are and
 keeps no copy. A correction or an erasure reaches it as the engine commits
 it, with nothing to deliver or reconcile, which is why the engine has no
-delivery step. Migration 3 adds two views so that a host does not repeat
-rules the engine owns:
+delivery step. Migrations 3 and 5 add three views so that a reader does not
+repeat rules the engine owns:
 
 - `bead_state`: every live bead, whether it is current, the bead and arrow
   that ended it, whether it is in dispute, and the type its chunk was last
@@ -398,13 +398,22 @@ rules the engine owns:
   another live, current bead.
 - `bead_text`: the stored text of every live bead of source content, chunk
   by chunk; a tool call's bead has every chunk of its event.
+- `links`: every edge, once for each of its two beads, with the bead at the
+  other end and the relationship worded as it reads from this one. An edge
+  is stored once and its arrow points the way its name reads, which is not
+  the way time runs: "A replaces B" points from the later statement to the
+  earlier. So a reader that starts from a bead would have to look at both
+  ends of every edge and know each arrow's two names; the view does that
+  once. A link is shown while both of its beads are live.
 
-Both are `security_invoker` views: they run with the rights of the role that
+All are `security_invoker` views: they run with the rights of the role that
 reads them, so that role's own grants and policies on `beads`, `edges`,
-`chunk_reads`, `chunks` and `chunk_text` decide every row it sees, and a
-view shows nothing its tables would not. Nothing is granted on them. A
-policy that hides an edge hides what it says about currency and disputes
-too. The views name the arrows that end and dispute, as the engine's
+`chunk_reads`, `chunks`, `chunk_text` and `arrows` decide every row it
+sees, and a view shows nothing its tables would not. Nothing is granted on
+them. A policy that hides an edge hides what it says about currency and
+disputes too, and a link whose other bead a reader may not read is not
+shown from either end, so `links` never tells a reader that a bead it
+cannot read exists. The views name the arrows that end and dispute, as the engine's
 indexes do; a test checks them against the directory's flags, and the
 migration that changes the directory replaces the views.
 
@@ -524,6 +533,9 @@ reads each of those tables once.
 Migration 3 adds two views for a host that reads the engine's tables in
 place, `bead_state` and `bead_text`; [Reading in place](#reading-in-place)
 says what they hold. It changes no table.
+
+Migration 5 adds a third, `links`. It changes no table either, and reads
+nothing a database at version 4 lacks.
 
 Migration 2 builds the [recall](#recall) index over the text of every
 chunk stored. Admissions wait while it is built, as they wait for any
@@ -1553,6 +1565,44 @@ whose text would take it past that comes without it, marked
 
 The answer, and the query, may hold what sources said. Neither is logged,
 and a refused request is answered without repeating it.
+
+### The search alone
+
+A recall answers a question, and is sized for one: at most 50 matches,
+with text. A caller that reads the store itself, and puts a question as a
+query over it, wants the search without the rest. On a real store a
+question matched between a fifth and two thirds of all chunks, so 50
+matches are a small window, and an answer that is a list, a count or a
+span of time needs the matches as rows to filter and count, not as text to
+read.
+
+`core-memory search` and `POST /v1/search` make the search a recall makes
+and answer with IDs: each match's bead, its rank and which search found
+it, best first, up to 2,000 of them, and how many beads matched in all. It
+runs on a recall's terms throughout: the same words and ranking, the same
+use of the embedder, the same scopes for the same token, the same time
+limit for each search. It follows no arrows and reads no text. A match
+that is no longer current is returned as any other, where a recall would
+answer with what replaced it: the caller reads `bead_state` for that.
+
+It is the engine process that searches, not a function in the database.
+The search by meaning needs the query's vector, which only the engine can
+ask its embedder for. The search by the words needs the index, and
+PostgreSQL will not use an index for a text match under a row policy that
+filters rows, because it cannot trust the match to keep hidden rows hidden.
+The engine's role reads every row and applies the scopes itself, so its
+search uses the index; a reader's own query would read every chunk it may
+read.
+
+### Standing alone
+
+Recall, search and the three views are the engine's own, under its own
+names, tokens and grants. They work the same whether the engine runs by
+itself, beside an application, or inside a host's database, and a host's
+needs are met by surfaces anyone running the engine can use. A search
+answer's IDs join to the views in one query of plain SQL, with no host in
+between. What a host adds is its own: who may read what, a language for
+questions, and interpretation over long ranges.
 
 ### Who may recall
 

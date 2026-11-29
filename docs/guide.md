@@ -121,6 +121,7 @@ back unless it is given `recall`.
 | `POST /v1/events/batch` | `{"events": [...]}`. One outcome per event, in order. Read each one. |
 | `GET /v1/checkpoints?scope=&key=` | A reader's stored position. |
 | `POST /v1/recall` | `{"query": "..."}`. The stored text that holds the words, with what a judge said of it. See [Recalling](#recalling). |
+| `POST /v1/search` | `{"query": "...", "depth": 500}`. The beads that match, as IDs, up to 2000 deep. See [Searching for IDs](#searching-for-ids). |
 | `GET /v1/ready` | 503 with the kind of problem: `store_unavailable`, `store_refused` (the database will not let the engine in as it is configured) or `schema_mismatch`. |
 | `GET /v1/health` | 200 while the process is up. |
 | `GET /v1/openapi.json` | OpenAPI 3.1, generated from the contract types. |
@@ -531,6 +532,44 @@ its text, marked `text_omitted`.
 Recall reads paused and revoked scopes too: they stop capture, not reading.
 Erasing a message removes it from recall in the same transaction.
 
+### Searching for IDs
+
+A recall answers a question: at most 50 matches, each with its text and
+what a judge related to it. A program that reads the store itself wants
+the search alone: far more matches, as IDs, to join to the tables in a
+query of its own. A question typically matches a large part of a store, so
+50 is a small window on it.
+
+```bash
+core-memory search when is the launch --depth 500
+```
+
+```bash
+curl -s localhost:7600/v1/search -H "Authorization: Bearer $TOKEN" \
+    -d '{"query": "when is the launch", "depth": 500}'
+```
+
+```json
+{"found": "matched", "matched": 841, "meaning": "not_configured", "words": "used",
+ "hits": [{"bead_id": "0f2ad611-…", "rank": 7.4, "by": "words"}, …]}
+```
+
+It is the search a recall makes, with the same `match`, `search` and
+`scopes`, the same use of an embedder and the same time limit, and a token
+needs `recall` for it as for a recall. What differs:
+
+- **Depth.** `hits` holds at most `depth` matches, best first: 200 unless
+  asked, at most 2000. `matched` says how many beads hold a word of the
+  query in all.
+- **IDs only.** Each hit is a bead's ID, its rank, which search found it
+  and, by meaning, its distance. No text comes with it.
+- **No arrows, and nothing answered for.** A match that was replaced or
+  withdrawn is returned as any other. `core_memory.bead_state` says what
+  is current, and `core_memory.links` what a judge related.
+
+[Selecting over memory](#selecting-over-memory) shows the IDs joined to the
+store in one query.
+
 ### Recalling by meaning
 
 Words find a chunk only if the chunk holds them. "What do we charge" does
@@ -749,13 +788,14 @@ commit in `seq` order, so a reader that pages by
 A system that shares the engine's database reads what the engine stored
 where it is, and keeps no copy of it. A correction or an erasure is
 therefore visible to it the moment the engine commits it, and there is
-nothing to deliver, replay or reconcile. Two views save it from repeating
+nothing to deliver, replay or reconcile. Three views save it from repeating
 rules the engine owns:
 
 | View | One row for | Columns |
 |---|---|---|
 | `core_memory.bead_state` | each live bead | `workspace_id`, `seq`, `bead_id`, `scope`, `kind`, `event_id`, `chunk_id`, `created_by`, `time_at`, `time_basis`; `current`; `ended_by` and `ended_with`, the bead whose arrow ended it and that arrow (`repl` or `withdraws`); `disputed`; `type_key`, the type its chunk was last read as |
 | `core_memory.bead_text` | each chunk of a live bead's text | `workspace_id`, `bead_id`, `scope`, `ordinal`, `chunk_id`, `text` |
+| `core_memory.links` | each end of each relationship a judge wrote | `workspace_id`, `seq`, `bead_id`; `other_bead`, the bead at the other end; `says`, the relationship as it reads from this bead (`replaces`, `is replaced by`); `arrow` and `edge_type`; `outward`, whether the arrow is said of this bead |
 
 They apply recall's rules. A bead is current while no `repl` or `withdraws`
 arrow points at it. A current bead is disputed while a `!contradicts` arrow
@@ -763,16 +803,22 @@ joins it to another live, current bead. To answer with what holds now,
 follow `ended_by` from an ended bead until a current one: a chain never
 branches, so it has one end.
 
-Both views run with the rights of the role that reads them, so that role's
+`links` has every relationship twice, once for each of its two beads, so
+"what is related to this bead" is one lookup by `bead_id` whichever way
+the arrow points. An arrow points the way its name reads, which is not
+the way time runs: "A replaces B" points from the later statement to the
+earlier. A link is shown while both of its beads are live.
+
+The views run with the rights of the role that reads them, so that role's
 own grants and policies decide every row, and no view shows more than its
 tables would. Nothing is granted on them. Grant a reading role the view and
 the tables under it, and give it a policy on each table:
 
 ```sql
 GRANT USAGE ON SCHEMA core_memory TO app_reader;
-GRANT SELECT ON core_memory.bead_state, core_memory.bead_text,
+GRANT SELECT ON core_memory.bead_state, core_memory.bead_text, core_memory.links,
                 core_memory.beads, core_memory.edges, core_memory.chunk_reads,
-                core_memory.chunks, core_memory.chunk_text
+                core_memory.chunks, core_memory.chunk_text, core_memory.arrows
    TO app_reader;
 -- What the role may read, decided by your own records of who may read what.
 CREATE POLICY app_reader ON core_memory.beads FOR SELECT TO app_reader
@@ -785,13 +831,15 @@ CREATE POLICY app_reader ON core_memory.chunks FOR SELECT TO app_reader
     USING (true);   -- IDs, ranges and ordinals; the text is in chunk_text
 CREATE POLICY app_reader ON core_memory.edges FOR SELECT TO app_reader
     USING (true);   -- IDs and a word from the arrows directory
+CREATE POLICY app_reader ON core_memory.arrows FOR SELECT TO app_reader
+    USING (true);   -- the directory of arrows and their names
 ```
 
 With policies like these, a role sees the beads and text of the scopes it
 may read, and nothing of the others. A dispute with a bead it may not see
-is not shown as one. A policy that hides an edge hides what the edge says
-too: a bead counts as ended only if the reader may see the edge that ended
-it.
+is not shown as one, and a link to a bead it may not see is not shown from
+either end. A policy that hides an edge hides what the edge says too: a
+bead counts as ended only if the reader may see the edge that ended it.
 
 Revoking or pausing a scope stops what the engine takes in from it, not
 what may be read of what it already holds. Who may read that is decided by
@@ -801,6 +849,51 @@ everyone, erase it.
 Govern from the same transactions that change your own records: revoke a
 scope with `core_memory.set_scope_state`, erase with `core_memory.erase_*`,
 and your change and the engine's commit together.
+
+### Selecting over memory
+
+A search gives IDs and the views give everything else, so a question whose
+answer is a list, a count or a span of time is one query. Pass a search
+answer's `hits` as a JSON parameter and join it:
+
+```sql
+-- $1: the "hits" array of a search answer
+WITH hits AS (
+    SELECT (h.hit->>'bead_id')::uuid AS bead_id, h.pos
+      FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS h (hit, pos)
+)
+SELECT hits.pos, s.time_at, s.current, l.says, l.other_bead, left(t.text, 300) AS text
+  FROM hits
+  JOIN core_memory.bead_state AS s USING (bead_id)
+  JOIN core_memory.bead_text AS t USING (bead_id)
+  LEFT JOIN core_memory.links AS l
+    ON l.bead_id = hits.bead_id AND l.edge_type = 'leadsto'
+ WHERE s.time_at >= now() - interval '30 days'
+ ORDER BY hits.pos
+ LIMIT 20;
+```
+
+The `LEFT JOIN` matters: most beads have no relationship, and a plain join
+would drop them.
+
+Where the answer does not depend on a ranking, the views alone answer it.
+How many statements mention a name, and when the first was said:
+
+```sql
+SELECT count(*), min(s.time_at)
+  FROM core_memory.bead_state AS s
+  JOIN core_memory.bead_text AS t USING (bead_id)
+ WHERE t.text ILIKE '%factory-floor%';
+```
+
+A filter like this reads every chunk the role may read, so its cost grows
+with the store: about 10 microseconds a chunk where measured. Narrow it by
+time or by a search first on a large store.
+
+None of this needs another system. The command, the HTTP service and the
+views are the engine's own, under its own names, tokens and grants, and
+they work the same whether the engine runs alone or inside a host's
+database.
 
 ## Connecting to the database
 
@@ -853,7 +946,8 @@ schema.
 
 2.0.0 released migrations 1 and 2, 2.1.0 migration 3 and 2.2.0 migration 4,
 and a released migration never changes. 2.3.0 added none, so it runs on a
-2.2.0 database as it is. A database created by a build from
+2.2.0 database as it is. Migration 5 adds the `links` view and changes no
+table. A database created by a build from
 before 2.0.0 must be recreated, not migrated.
 
 The migration that adds vectors (4) needs no extension and changes nothing

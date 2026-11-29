@@ -10,7 +10,8 @@ use std::collections::BTreeSet;
 use core_memory_contract::{
     RECALL_DEFAULT_FOLLOW, RECALL_DEFAULT_LIMIT, RECALL_MAX_FOLLOW, RECALL_MAX_LIMIT,
     RECALL_MAX_QUERY_BYTES, RECALL_MAX_SCOPES, RecallAnswer, RecallMatch, RecallMeaning,
-    RecallRequest, RecallSearch, Sha256Digest,
+    RecallRequest, RecallSearch, SEARCH_DEFAULT_DEPTH, SEARCH_MAX_DEPTH, SearchAnswer,
+    SearchRequest, Sha256Digest,
 };
 
 use crate::engine::{Engine, ScopeGrants};
@@ -40,6 +41,24 @@ pub struct RecallQuery {
     /// The query as a vector to search by meaning with, or why there is
     /// none. A request never carries one: [`Engine::recall`] has the
     /// engine's embedder make it.
+    pub meaning: MeaningLeg,
+}
+
+/// A search that may be answered: a recall's search alone, read as deep
+/// as `depth`, with no arrows followed and no text returned.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchQuery {
+    /// The words, trimmed.
+    pub query: String,
+    pub matching: RecallMatch,
+    /// The scopes searched, and the only scopes whose beads the answer may
+    /// name.
+    pub scopes: ScopeGrants,
+    /// Most matches to return.
+    pub depth: u32,
+    pub search: Search,
+    /// As in a [`RecallQuery`]: [`Engine::search`] has the engine's
+    /// embedder make it.
     pub meaning: MeaningLeg,
 }
 
@@ -90,6 +109,8 @@ pub enum RecallRefusal {
     Limit,
     #[error("follow must be between 0 and {RECALL_MAX_FOLLOW}")]
     Follow,
+    #[error("depth must be between 1 and {SEARCH_MAX_DEPTH}")]
+    Depth,
     #[error(
         "scopes must name between 1 and {RECALL_MAX_SCOPES} scopes, each of at most \
          {MAX_SCOPE_BYTES} bytes and without control characters"
@@ -110,6 +131,7 @@ impl RecallRefusal {
             RecallRefusal::QueryControl => "query_control_character",
             RecallRefusal::Limit => "bad_limit",
             RecallRefusal::Follow => "bad_follow",
+            RecallRefusal::Depth => "bad_depth",
             RecallRefusal::Scopes => "bad_scopes",
             RecallRefusal::ScopeNotGranted => "scope_not_granted",
             RecallRefusal::NothingGranted => "recall_not_granted",
@@ -130,21 +152,69 @@ fn has_control(text: &str) -> bool {
         .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
 }
 
+/// The words a request asks for, trimmed, or why they are refused.
+fn words(query: &str) -> Result<&str, RecallRefusal> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(RecallRefusal::EmptyQuery);
+    }
+    if query.len() > RECALL_MAX_QUERY_BYTES {
+        return Err(RecallRefusal::QueryTooLong);
+    }
+    if has_control(query) {
+        return Err(RecallRefusal::QueryControl);
+    }
+    Ok(query)
+}
+
+/// The scopes a request searches: those it names, if the caller may
+/// recall from each, or every scope the caller may recall from.
+fn scopes_of(named: &Option<Vec<String>>, may: &ScopeGrants) -> Result<ScopeGrants, RecallRefusal> {
+    match named {
+        None => match may {
+            ScopeGrants::Only(none) if none.is_empty() => Err(RecallRefusal::NothingGranted),
+            granted => Ok(granted.clone()),
+        },
+        Some(named) => {
+            if named.is_empty()
+                || named.len() > RECALL_MAX_SCOPES
+                || named.iter().any(|s| {
+                    s.is_empty() || s.len() > MAX_SCOPE_BYTES || s.chars().any(char::is_control)
+                })
+            {
+                return Err(RecallRefusal::Scopes);
+            }
+            if !named.iter().all(|s| may.allows(s)) {
+                return Err(RecallRefusal::ScopeNotGranted);
+            }
+            Ok(ScopeGrants::Only(
+                named.iter().cloned().collect::<BTreeSet<_>>(),
+            ))
+        }
+    }
+}
+
+/// The ways a request asks to be searched, and the search by meaning it
+/// has until an engine with an embedder says otherwise.
+fn ways(search: Option<RecallSearch>) -> (Search, MeaningLeg) {
+    let search = match search {
+        None => Search::Both,
+        Some(RecallSearch::Words) => Search::Words,
+        Some(RecallSearch::Meaning) => Search::Meaning,
+    };
+    let meaning = MeaningLeg::Without(match search {
+        Search::Words => RecallMeaning::NotAsked,
+        Search::Both | Search::Meaning => RecallMeaning::NotConfigured,
+    });
+    (search, meaning)
+}
+
 impl RecallQuery {
     /// The query a caller who may recall from `may` asked for, or why it
     /// is refused. Without scopes named, every scope it may recall from is
     /// searched.
     pub fn from_request(request: &RecallRequest, may: &ScopeGrants) -> Result<Self, RecallRefusal> {
-        let query = request.query.trim();
-        if query.is_empty() {
-            return Err(RecallRefusal::EmptyQuery);
-        }
-        if query.len() > RECALL_MAX_QUERY_BYTES {
-            return Err(RecallRefusal::QueryTooLong);
-        }
-        if has_control(query) {
-            return Err(RecallRefusal::QueryControl);
-        }
+        let query = words(&request.query)?;
         let limit = request.limit.unwrap_or(RECALL_DEFAULT_LIMIT);
         if limit == 0 || limit > RECALL_MAX_LIMIT {
             return Err(RecallRefusal::Limit);
@@ -153,33 +223,8 @@ impl RecallQuery {
         if follow > RECALL_MAX_FOLLOW {
             return Err(RecallRefusal::Follow);
         }
-        let scopes = match &request.scopes {
-            None => match may {
-                ScopeGrants::Only(none) if none.is_empty() => {
-                    return Err(RecallRefusal::NothingGranted);
-                }
-                granted => granted.clone(),
-            },
-            Some(named) => {
-                if named.is_empty()
-                    || named.len() > RECALL_MAX_SCOPES
-                    || named.iter().any(|s| {
-                        s.is_empty() || s.len() > MAX_SCOPE_BYTES || s.chars().any(char::is_control)
-                    })
-                {
-                    return Err(RecallRefusal::Scopes);
-                }
-                if !named.iter().all(|s| may.allows(s)) {
-                    return Err(RecallRefusal::ScopeNotGranted);
-                }
-                ScopeGrants::Only(named.iter().cloned().collect::<BTreeSet<_>>())
-            }
-        };
-        let search = match request.search {
-            None => Search::Both,
-            Some(RecallSearch::Words) => Search::Words,
-            Some(RecallSearch::Meaning) => Search::Meaning,
-        };
+        let scopes = scopes_of(&request.scopes, may)?;
+        let (search, meaning) = ways(request.search);
         Ok(Self {
             query: query.to_string(),
             matching: request.matching.unwrap_or_default(),
@@ -188,11 +233,29 @@ impl RecallQuery {
             follow,
             include_ended: request.include_ended,
             search,
-            // Until an engine with an embedder says otherwise.
-            meaning: MeaningLeg::Without(match search {
-                Search::Words => RecallMeaning::NotAsked,
-                Search::Both | Search::Meaning => RecallMeaning::NotConfigured,
-            }),
+            meaning,
+        })
+    }
+}
+
+impl SearchQuery {
+    /// The search a caller who may recall from `may` asked for, or why it
+    /// is refused. Its rules are a recall's.
+    pub fn from_request(request: &SearchRequest, may: &ScopeGrants) -> Result<Self, RecallRefusal> {
+        let query = words(&request.query)?;
+        let depth = request.depth.unwrap_or(SEARCH_DEFAULT_DEPTH);
+        if depth == 0 || depth > SEARCH_MAX_DEPTH {
+            return Err(RecallRefusal::Depth);
+        }
+        let scopes = scopes_of(&request.scopes, may)?;
+        let (search, meaning) = ways(request.search);
+        Ok(Self {
+            query: query.to_string(),
+            matching: request.matching.unwrap_or_default(),
+            scopes,
+            depth,
+            search,
+            meaning,
         })
     }
 }
@@ -217,33 +280,56 @@ impl Engine {
         mut query: RecallQuery,
     ) -> Result<RecallAnswer, StoreError> {
         if query.search != Search::Words {
-            query.meaning = match (&self.embedder, ask) {
-                (Some(embedder), Some(ask)) => {
-                    let ready = store.meaning_ready(
-                        &query.scopes,
-                        &embedder.destination,
-                        &embedder.embedder_ref.binding_rev,
-                    )?;
-                    match ready {
-                        MeaningReady::NoVectorType => {
-                            MeaningLeg::Without(RecallMeaning::NotInstalled)
-                        }
-                        MeaningReady::NoVectors => MeaningLeg::Without(RecallMeaning::NoVectors),
-                        MeaningReady::Ready => match embedder.question(ask, &query.query) {
-                            Some(vector) => MeaningLeg::Vector(QuestionVector {
-                                vector,
-                                embedder_rev: embedder.embedder_ref.binding_rev,
-                                destination: embedder.destination.clone(),
-                                max_distance: embedder.settings.max_distance,
-                            }),
-                            None => MeaningLeg::Without(RecallMeaning::Unavailable),
-                        },
-                    }
-                }
-                _ => MeaningLeg::Without(RecallMeaning::NotConfigured),
-            };
+            query.meaning = self.meaning_leg(store, ask, &query.scopes, &query.query)?;
         }
         store.recall(&query)
+    }
+
+    /// Answers a search: a recall's search alone, on a recall's terms for
+    /// the query and the embedder, read as deep as the query asks and
+    /// answered with IDs.
+    pub fn search(
+        &self,
+        store: &mut dyn Store,
+        ask: Option<&dyn EmbedTransport>,
+        mut query: SearchQuery,
+    ) -> Result<SearchAnswer, StoreError> {
+        if query.search != Search::Words {
+            query.meaning = self.meaning_leg(store, ask, &query.scopes, &query.query)?;
+        }
+        store.search(&query)
+    }
+
+    /// The search by meaning a query gets from this engine: the query as
+    /// its embedder's vector, or why there is none.
+    fn meaning_leg(
+        &self,
+        store: &mut dyn Store,
+        ask: Option<&dyn EmbedTransport>,
+        scopes: &ScopeGrants,
+        text: &str,
+    ) -> Result<MeaningLeg, StoreError> {
+        let (Some(embedder), Some(ask)) = (&self.embedder, ask) else {
+            return Ok(MeaningLeg::Without(RecallMeaning::NotConfigured));
+        };
+        let ready = store.meaning_ready(
+            scopes,
+            &embedder.destination,
+            &embedder.embedder_ref.binding_rev,
+        )?;
+        Ok(match ready {
+            MeaningReady::NoVectorType => MeaningLeg::Without(RecallMeaning::NotInstalled),
+            MeaningReady::NoVectors => MeaningLeg::Without(RecallMeaning::NoVectors),
+            MeaningReady::Ready => match embedder.question(ask, text) {
+                Some(vector) => MeaningLeg::Vector(QuestionVector {
+                    vector,
+                    embedder_rev: embedder.embedder_ref.binding_rev,
+                    destination: embedder.destination.clone(),
+                    max_distance: embedder.settings.max_distance,
+                }),
+                None => MeaningLeg::Without(RecallMeaning::Unavailable),
+            },
+        })
     }
 }
 
@@ -330,6 +416,48 @@ mod tests {
         assert!(!refusal.to_string().contains("secret"));
         assert_eq!(
             refused(&request("launch"), &only(&[])),
+            RecallRefusal::NothingGranted
+        );
+    }
+
+    #[test]
+    fn a_search_is_asked_on_a_recalls_terms_and_as_deep_as_two_thousand() {
+        let search = |depth: Option<u32>| SearchRequest {
+            query: " launch date ".into(),
+            matching: None,
+            scopes: None,
+            depth,
+            search: Some(RecallSearch::Words),
+        };
+        let q = SearchQuery::from_request(&search(None), &only(&["acme"])).unwrap();
+        assert_eq!(
+            (q.query.as_str(), q.depth, q.matching, q.search),
+            (
+                "launch date",
+                SEARCH_DEFAULT_DEPTH,
+                RecallMatch::Any,
+                Search::Words
+            )
+        );
+        assert_eq!(q.scopes, only(&["acme"]));
+        let deep = SearchQuery::from_request(&search(Some(SEARCH_MAX_DEPTH)), &ScopeGrants::All);
+        assert_eq!(deep.unwrap().depth, SEARCH_MAX_DEPTH);
+        for depth in [0, SEARCH_MAX_DEPTH + 1] {
+            let refused = SearchQuery::from_request(&search(Some(depth)), &ScopeGrants::All);
+            assert_eq!(refused.unwrap_err(), RecallRefusal::Depth);
+        }
+        assert_eq!(RecallRefusal::Depth.code(), "bad_depth");
+        // The same scopes rule as a recall.
+        let elsewhere = SearchRequest {
+            scopes: Some(vec!["secret-scope".into()]),
+            ..search(None)
+        };
+        assert_eq!(
+            SearchQuery::from_request(&elsewhere, &only(&["acme"])).unwrap_err(),
+            RecallRefusal::ScopeNotGranted
+        );
+        assert_eq!(
+            SearchQuery::from_request(&search(None), &only(&[])).unwrap_err(),
             RecallRefusal::NothingGranted
         );
     }

@@ -12,11 +12,11 @@ use core_memory_contract::schema::Contract;
 use core_memory_contract::{
     AdmissionOutcome, BusyCause, EventId, EventKey, FieldError, RECALL_DEFAULT_FOLLOW,
     RECALL_DEFAULT_LIMIT, RecallMatch, RecallRequest, RecallSearch, Record, RecordKind,
-    RefusalReason, Sha256Digest,
+    RefusalReason, SEARCH_DEFAULT_DEPTH, SearchRequest, Sha256Digest,
 };
 use core_memory_core::store::{Change, Purpose, ScopeState, Store};
 use core_memory_core::{
-    Clock, EngineError, RecallQuery, ScopeGrants, Search, StoreError, SystemClock,
+    Clock, EngineError, RecallQuery, ScopeGrants, Search, SearchQuery, StoreError, SystemClock,
 };
 use core_memory_sidecar::config::Loaded;
 use core_memory_sidecar::login;
@@ -154,6 +154,31 @@ enum Command {
         /// Search one way only: `words`, which sends the query nowhere, or
         /// `meaning`. Without it both are searched where an [embedder] is
         /// configured, and the answer says which were.
+        #[arg(long, value_enum)]
+        search: Option<SearchArg>,
+    },
+    /// Find the beads that match some words, as IDs: the search a recall
+    /// makes, read up to 2000 matches deep. Prints one JSON answer with
+    /// each match's bead ID, rank and which search found it, best first,
+    /// and how many matched in all. It follows no arrows and prints no
+    /// text: join the IDs to `core_memory.bead_state`, `bead_text` and
+    /// `links` in a query of your own.
+    Search {
+        /// The words to look for, or a question in plain language. Put
+        /// `--` before a query that starts with `-`.
+        #[arg(required = true, num_args = 1..)]
+        query: Vec<String>,
+        /// How the words match: `any` of them, or `all`, as for recall.
+        #[arg(long = "match", value_enum, default_value_t = MatchArg::Any)]
+        matching: MatchArg,
+        /// Only this scope. Repeat it for more. Without it, every scope.
+        #[arg(long = "scope", allow_hyphen_values = true)]
+        scopes: Vec<String>,
+        /// Most matches, from 1 to 2000.
+        #[arg(long, default_value_t = SEARCH_DEFAULT_DEPTH)]
+        depth: u32,
+        /// Search one way only: `words`, which sends the query nowhere, or
+        /// `meaning`.
         #[arg(long, value_enum)]
         search: Option<SearchArg>,
     },
@@ -400,6 +425,28 @@ fn main() -> ExitCode {
                 limit: Some(limit),
                 follow: Some(follow),
                 include_ended,
+                search: search.map(|search| match search {
+                    SearchArg::Words => RecallSearch::Words,
+                    SearchArg::Meaning => RecallSearch::Meaning,
+                }),
+            },
+        ),
+        Command::Search {
+            query,
+            matching,
+            scopes,
+            depth,
+            search,
+        } => search_ids(
+            config,
+            SearchRequest {
+                query: query.join(" "),
+                matching: Some(match matching {
+                    MatchArg::Any => RecallMatch::Any,
+                    MatchArg::All => RecallMatch::All,
+                }),
+                scopes: (!scopes.is_empty()).then_some(scopes),
+                depth: Some(depth),
                 search: search.map(|search| match search {
                     SearchArg::Words => RecallSearch::Words,
                     SearchArg::Meaning => RecallSearch::Meaning,
@@ -840,16 +887,25 @@ fn export(
     Ok(ExitCode::SUCCESS)
 }
 
-fn recall(config_path: &Path, request: RecallRequest) -> Result<ExitCode, Stop> {
-    // The command runs with the store's own login, which may read every
-    // scope: what narrows it is what it is asked.
-    let query = RecallQuery::from_request(&request, &ScopeGrants::All)
-        .map_err(|refusal| Stop::Failed(refusal.to_string()))?;
+/// What a command that reads the store by a query runs with: the engine,
+/// the way to its embedder if the query is to be searched by meaning, and
+/// the store, checked, with every scope the request names enrolled.
+type Reading = (
+    core_memory_core::Engine,
+    Option<Box<dyn core_memory_core::EmbedTransport>>,
+    core_memory_store_postgres::PostgresStore,
+);
+
+fn reading(
+    config_path: &Path,
+    search: Search,
+    scopes: &Option<Vec<String>>,
+) -> Result<Reading, Stop> {
     let loaded = Loaded::read(config_path)?;
     let engine = build_engine(&loaded)?;
     // A search by the words alone opens no way to the embedder, and needs
     // no key for it.
-    let ask = match query.search {
+    let ask = match search {
         Search::Words => None,
         Search::Both | Search::Meaning => open_question_transport(&loaded, &engine)
             // Most often the embedder's key is not in this shell's
@@ -863,13 +919,40 @@ fn recall(config_path: &Path, request: RecallRequest) -> Result<ExitCode, Stop> 
     };
     let mut store = open_store(&loaded)?;
     store.check()?;
-    if let Some(scopes) = &request.scopes {
+    if let Some(scopes) = scopes {
         for scope in scopes {
             if store.scope(scope)?.is_none() {
                 return Err(Stop::Failed(format!("scope `{scope}` is not enrolled")));
             }
         }
     }
+    Ok((engine, ask, store))
+}
+
+fn search_ids(config_path: &Path, request: SearchRequest) -> Result<ExitCode, Stop> {
+    // As for recall: the command runs with the store's own login, and what
+    // narrows it is what it is asked.
+    let query = SearchQuery::from_request(&request, &ScopeGrants::All)
+        .map_err(|refusal| Stop::Failed(refusal.to_string()))?;
+    let (engine, ask, mut store) = reading(config_path, query.search, &request.scopes)?;
+    let answer = engine.search(&mut store, ask.as_deref(), query)?;
+    let line = serde_json::to_string(&answer).map_err(|e| e.to_string())?;
+    report::print(line)?;
+    report::log(json!({"searched": {
+        "found": answer.found,
+        "meaning": answer.meaning,
+        "hits": answer.hits.len(),
+        "matched": answer.matched,
+    }}));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn recall(config_path: &Path, request: RecallRequest) -> Result<ExitCode, Stop> {
+    // The command runs with the store's own login, which may read every
+    // scope: what narrows it is what it is asked.
+    let query = RecallQuery::from_request(&request, &ScopeGrants::All)
+        .map_err(|refusal| Stop::Failed(refusal.to_string()))?;
+    let (engine, ask, mut store) = reading(config_path, query.search, &request.scopes)?;
     let answer = engine.recall(&mut store, ask.as_deref(), query)?;
     let line = serde_json::to_string(&answer).map_err(|e| e.to_string())?;
     report::print(line)?;

@@ -1450,6 +1450,75 @@ fn an_answer_says_whether_it_was_searched_for_by_meaning() {
 }
 
 #[test]
+fn a_search_answers_with_ids_on_a_recalls_terms() {
+    let s = Server::new();
+    for (id, text) in [
+        ("1", "The launch is on Thursday."),
+        ("2", "The export still takes three hours."),
+    ] {
+        assert_eq!(s.post(WRITER, event(id, text)).status, StatusCode::OK);
+    }
+    let search = |token: &str, body: Value| s.call("POST", "/v1/search", Some(token), Some(body));
+
+    let reply = search(READER, json!({"query": "launch export", "depth": 2000}));
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        (
+            &reply.body["found"],
+            &reply.body["words"],
+            &reply.body["matched"]
+        ),
+        (&json!("matched"), &json!("used"), &json!(2))
+    );
+    let hits = reply.body["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(
+        hits.iter()
+            .all(|hit| hit["bead_id"].is_string() && hit.get("chunks").is_none())
+    );
+    // The same beads a recall returns, in the same order.
+    let recalled = s.call(
+        "POST",
+        "/v1/recall",
+        Some(READER),
+        Some(json!({"query": "launch export", "follow": 0})),
+    );
+    let recalled: Vec<&Value> = recalled.body["beads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|bead| &bead["bead_id"])
+        .collect();
+    assert_eq!(
+        hits.iter().map(|hit| &hit["bead_id"]).collect::<Vec<_>>(),
+        recalled
+    );
+
+    // What is refused, and for whom, is as for a recall.
+    assert_eq!(
+        search(READER, json!({"query": "launch", "depth": 2001})).outcome(),
+        (StatusCode::BAD_REQUEST, "bad_depth")
+    );
+    assert_eq!(
+        search(READER, json!({"query": "launch", "follow": 1})).outcome(),
+        (StatusCode::BAD_REQUEST, "malformed")
+    );
+    assert_eq!(
+        search(READER, json!({"query": "launch", "scopes": ["elsewhere"]})).outcome(),
+        (StatusCode::FORBIDDEN, "scope_not_granted")
+    );
+    assert_eq!(
+        search(WRITER, json!({"query": "launch"})).outcome(),
+        (StatusCode::FORBIDDEN, "recall_not_granted")
+    );
+    assert_eq!(
+        s.call("POST", "/v1/search", None, Some(json!({"query": "launch"})))
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[test]
 fn a_question_matches_any_of_its_words_unless_all_are_asked_for() {
     let s = Server::new();
     assert_eq!(

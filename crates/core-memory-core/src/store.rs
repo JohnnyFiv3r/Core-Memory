@@ -14,15 +14,15 @@ use core_memory_contract::{
     Arrow, BeadId, BeadRecord, CallId, CatalogRef, Checkpoint, CheckpointReceipt, ChunkFacets,
     ChunkId, ChunkReadRecord, ChunkRecord, ChunkerRef, CompressorRef, Direction, EdgeRecord,
     ErasureRecord, EventDetails, EventId, EventKey, EventRecord, IdKey, NameLinkRecord,
-    PairColumns, ProfileRef, ReadDecision, ReadSpan, ReaderRef, RecallAnswer, Sha256Digest,
-    TimeBasis, Timestamp, ToolCallDetails, ToolOutcomeRecord, ToolStatus, Verdict, VerdictNote,
-    VerdictRecord,
+    PairColumns, ProfileRef, ReadDecision, ReadSpan, ReaderRef, RecallAnswer, SearchAnswer,
+    Sha256Digest, TimeBasis, Timestamp, ToolCallDetails, ToolOutcomeRecord, ToolStatus, Verdict,
+    VerdictNote, VerdictRecord,
 };
 
 use crate::engine::ScopeGrants;
 use crate::error::StoreError;
 use crate::model::{BudgetConfig, Usage};
-use crate::recall::RecallQuery;
+use crate::recall::{RecallQuery, SearchQuery};
 
 /// Whether a scope takes new events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1021,6 +1021,13 @@ pub trait Store {
     /// arrows between all of them. One read, on one snapshot. It writes
     /// nothing.
     fn recall(&mut self, query: &RecallQuery) -> Result<RecallAnswer, StoreError>;
+
+    /// The live beads of the query's scopes that match it, best first, as
+    /// IDs: what [`Store::recall`] searches for, read as deep as the query
+    /// asks. A match that is no longer current is returned as any other,
+    /// no arrow is followed and no text is read. One read, on one
+    /// snapshot. It writes nothing.
+    fn search(&mut self, query: &SearchQuery) -> Result<SearchAnswer, StoreError>;
 
     // ---- model calls ----
 

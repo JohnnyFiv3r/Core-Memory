@@ -35,6 +35,11 @@ pub const RECALL_MAX_LINKED: u32 = 100;
 /// past this comes without its text, marked.
 pub const RECALL_MAX_TEXT_BYTES: u64 = 1 << 20;
 
+/// Matches a search returns when a request does not say how many.
+pub const SEARCH_DEFAULT_DEPTH: u32 = 200;
+/// Most matches one search returns.
+pub const SEARCH_MAX_DEPTH: u32 = 2_000;
+
 /// What to recall.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -209,6 +214,71 @@ pub struct RecallAnswer {
     /// searched that search could reach.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compared: Option<RecallCompared>,
+}
+
+/// What to search for: the same search recall makes, read far deeper and
+/// answered with IDs alone.
+///
+/// A search is for a caller that reads the store itself, such as a host
+/// that joins the matches to the engine's tables in a query of its own. It
+/// follows no arrows and returns no text, and a match that is no longer
+/// current is returned as any other: `bead_state` says what is current.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchRequest {
+    /// The words to look for, or a question in plain language, as in a
+    /// [`RecallRequest`].
+    pub query: String,
+    /// How the words are matched. `any` if not given.
+    #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
+    pub matching: Option<RecallMatch>,
+    /// The scopes to search. Without it, every scope the caller may recall
+    /// from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+    /// Most matches to return, from 1 to 2000. 200 if not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u32>,
+    /// Search one way only: by the words, or by meaning. Without it both
+    /// are searched where they can be. `words` sends the query nowhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<RecallSearch>,
+}
+
+/// An answer to a [`SearchRequest`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SearchAnswer {
+    pub found: RecallFound,
+    /// The matches, best first.
+    pub hits: Vec<SearchHit>,
+    /// How many beads hold a word of the query in all, when the words were
+    /// searched. `hits` holds at most `depth` of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched: Option<u64>,
+    /// Whether the query was searched for by meaning.
+    #[serde(default)]
+    pub meaning: RecallMeaning,
+    /// Whether the query was searched for by its words.
+    #[serde(default)]
+    pub words: RecallWords,
+    /// When the query was searched for by meaning, how much of what was
+    /// searched that search could reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compared: Option<RecallCompared>,
+}
+
+/// One match of a search: a live bead of a message or a tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SearchHit {
+    pub bead_id: BeadId,
+    /// Orders the matches of one answer, and means nothing across answers.
+    pub rank: f32,
+    /// Which search found it.
+    pub by: MatchedBy,
+    /// The cosine distance between its vector and the query's, when it was
+    /// found by meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f32>,
 }
 
 /// How a bead came into an answer.
@@ -412,6 +482,49 @@ mod tests {
                 .unwrap()
                 .get("compared")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn a_search_request_and_its_answer_are_ids_and_ranks_alone() {
+        let request: SearchRequest = serde_json::from_value(
+            json!({"query": "launch date", "depth": 500, "match": "all", "search": "words"}),
+        )
+        .unwrap();
+        assert_eq!(
+            (request.depth, request.matching, request.search),
+            (Some(500), Some(RecallMatch::All), Some(RecallSearch::Words))
+        );
+        // A search follows no arrows and asks for no ended matches: those
+        // are a recall's to ask for.
+        for not_a_search in ["follow", "include_ended", "limit"] {
+            assert!(
+                serde_json::from_value::<SearchRequest>(json!({"query": "x", not_a_search: 1}))
+                    .is_err(),
+                "{not_a_search}"
+            );
+        }
+        let answer = SearchAnswer {
+            found: RecallFound::Matched,
+            hits: vec![SearchHit {
+                bead_id: BeadId(uuid::Uuid::nil()),
+                rank: 2.5,
+                by: MatchedBy::Words,
+                distance: None,
+            }],
+            matched: Some(841),
+            meaning: RecallMeaning::NotAsked,
+            words: RecallWords::Used,
+            compared: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&answer).unwrap(),
+            json!({
+                "found": "matched",
+                "hits": [{"bead_id": "00000000-0000-0000-0000-000000000000",
+                          "rank": 2.5, "by": "words"}],
+                "matched": 841, "meaning": "not_asked", "words": "used",
+            })
         );
     }
 

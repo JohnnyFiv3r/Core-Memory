@@ -31,7 +31,7 @@ pub use recall::{
     RECALL_MAX_LINKED, RECALL_MAX_QUERY_BYTES, RECALL_MAX_SCOPES, RECALL_MAX_TEXT_BYTES,
     RecallAnswer, RecallCompared, RecallFound, RecallMatch, RecallMeaning, RecallRequest,
     RecallSearch, RecallVia, RecallWords, RecalledArrow, RecalledBead, RecalledChunk,
-    RecalledEvent,
+    RecalledEvent, SEARCH_DEFAULT_DEPTH, SEARCH_MAX_DEPTH, SearchAnswer, SearchHit, SearchRequest,
 };
 pub use record::{
     CatalogRef, ChunkFacets, ChunkReadRecord, ChunkRecord, ChunkerRef, CompressorRef, EntityKind,

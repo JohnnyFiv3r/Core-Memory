@@ -39,7 +39,8 @@ tables and keeps nothing of its own. With an embedder it also finds text by
 meaning: the query is given a vector and compared with the chunks' vectors,
 and the answer says which search found each match. A vector finds a chunk.
 It is never evidence, and what is returned is always the chunk's stored
-text.
+text. A search is a recall's search alone, read up to 2,000 matches deep
+and answered with IDs, for a caller that reads the store itself.
 
 PostgreSQL is the only store and the system of record. The engine owns the
 `core_memory` schema. A host such as memoriesQL runs the engine against its
@@ -48,7 +49,11 @@ Interpretation that evolves over long ranges happens in the host and reaches
 the store through the engine as new rows. Nothing rewrites source.
 
 memoriesQL is the priority host. No change here may break what it reads or
-calls.
+calls. It is not the only way to use the engine: every surface (the
+command, the HTTP service, the read views) works with no host at all,
+under the engine's own names, tokens and grants. What a host needs is
+built so that anyone running the engine alone can use it too, and nothing
+here takes a host's name, schema or rules.
 
 ---
 
@@ -149,8 +154,9 @@ are, and the judge decides how they relate.
 - Stored rows are immutable. Only erasing changes them.
 - Only the engine writes the `core_memory` data tables. Hosts govern through
   the SQL functions and read through grants and policies of their own, on
-  the tables or on the read views, which run with the reader's rights. Row
-  security stays on for every table and nothing is granted to `PUBLIC`.
+  the tables or on the read views (`bead_state`, `bead_text`, `links`),
+  which run with the reader's rights. Row security stays on for every
+  table and nothing is granted to `PUBLIC`.
 - The engine's database role can read and insert. It cannot change or delete
   what it stored, a vector included, change a scope's state, give model
   consent, or erase. The queue of its own work (`work`) is the one table it

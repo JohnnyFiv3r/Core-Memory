@@ -9,7 +9,7 @@
 mod common;
 
 use common::{CONFIG, World, tool_call};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use core_memory_contract::{
     BeadId, BeadKind, ChunkId, RecallAnswer, RecallFound, RecallVia, RecallWords, RecalledBead,
@@ -156,6 +156,20 @@ fn ask_all(query: &str) -> RecallQuery {
     RecallQuery {
         matching: core_memory_contract::RecallMatch::All,
         ..ask(query)
+    }
+}
+
+/// A search by the words of every scope, as deep as `depth`.
+fn seek(query: &str, depth: u32) -> core_memory_core::SearchQuery {
+    core_memory_core::SearchQuery {
+        query: query.into(),
+        matching: core_memory_contract::RecallMatch::Any,
+        scopes: ScopeGrants::All,
+        depth,
+        search: core_memory_core::Search::Words,
+        meaning: core_memory_core::MeaningLeg::Without(
+            core_memory_contract::RecallMeaning::NotAsked,
+        ),
     }
 }
 
@@ -353,6 +367,134 @@ fn any_word_matches_and_rarer_words_count_for_more() {
     assert_eq!(found, [early, hours, thursday]);
     narrowed.limit = 1;
     assert_eq!(w.store.recall(&narrowed).unwrap().beads.len(), 1);
+}
+
+#[test]
+fn a_search_gives_ids_deeper_than_a_recall_reads_and_says_how_many_matched() {
+    let mut w = world();
+    // More statements about the launch than one recall may return.
+    let mut launches: Vec<BeadId> = (0..60)
+        .map(|n| {
+            bead(
+                &mut w,
+                &said(&format!("l{n}"), n, &format!("Launch note {n}.")),
+            )
+        })
+        .collect();
+    bead(
+        &mut w,
+        &said("x", 70, "The export still takes three hours."),
+    );
+    let both = bead(
+        &mut w,
+        &said(
+            "b",
+            71,
+            "Launching early means launching without the export.",
+        ),
+    );
+    let elsewhere = bead(&mut w, &said_in("other", "o", 72, "Another team's launch."));
+
+    // Sixty-two beads hold the word. A search returns as many as it is
+    // asked for, best first, and says how many there were. Beads that hold
+    // the same words come newest first.
+    let answer = w.store.search(&seek("launch", 55)).unwrap();
+    assert_eq!(
+        (answer.found, answer.words, answer.matched),
+        (RecallFound::Matched, RecallWords::Used, Some(62))
+    );
+    assert_eq!(answer.hits.len(), 55);
+    launches.reverse();
+    let expected: Vec<BeadId> = [elsewhere, both]
+        .into_iter()
+        .chain(launches.iter().copied())
+        .take(55)
+        .collect();
+    let found: Vec<BeadId> = answer.hits.iter().map(|hit| hit.bead_id).collect();
+    assert_eq!(found, expected);
+    assert!(
+        answer
+            .hits
+            .iter()
+            .all(|hit| hit.by == core_memory_contract::MatchedBy::Words && hit.distance.is_none())
+    );
+    // Asked for all of them, it returns all of them.
+    assert_eq!(
+        w.store.search(&seek("launch", 2000)).unwrap().hits.len(),
+        62
+    );
+
+    // It is the search a recall makes: the same beads, in the same order,
+    // with the same ranks.
+    let mut recalled = ask("launch export");
+    recalled.follow = 0;
+    let recall = w.store.recall(&recalled).unwrap();
+    let search = w.store.search(&seek("launch export", 10)).unwrap();
+    let from_recall: Vec<(BeadId, f32)> = recall
+        .beads
+        .iter()
+        .map(|bead| match bead.via {
+            RecallVia::Match { rank, .. } => (bead.bead_id, rank),
+            _ => panic!("not a match"),
+        })
+        .collect();
+    let from_search: Vec<(BeadId, f32)> = search
+        .hits
+        .iter()
+        .map(|hit| (hit.bead_id, hit.rank))
+        .collect();
+    assert_eq!(from_search, from_recall);
+    assert_eq!(search.hits[0].bead_id, both);
+    assert_eq!(search.matched, Some(63));
+
+    // Scopes narrow it, and every word can be required.
+    let mut narrowed = seek("launch", 2000);
+    narrowed.scopes = only(&["other"]);
+    let answer = w.store.search(&narrowed).unwrap();
+    assert_eq!(
+        answer.hits.iter().map(|h| h.bead_id).collect::<Vec<_>>(),
+        [elsewhere]
+    );
+    let mut all = seek("launch export", 2000);
+    all.matching = core_memory_contract::RecallMatch::All;
+    let answer = w.store.search(&all).unwrap();
+    assert_eq!(
+        (
+            answer.hits.iter().map(|h| h.bead_id).collect::<Vec<_>>(),
+            answer.matched
+        ),
+        (vec![both], Some(1))
+    );
+
+    // Nothing found, and nothing to look for, are told apart.
+    let none = w.store.search(&seek("zeppelin", 10)).unwrap();
+    assert_eq!(
+        (none.found, none.matched, none.hits.len()),
+        (RecallFound::NoMatch, Some(0), 0)
+    );
+    let common = w.store.search(&seek("the and of", 10)).unwrap();
+    assert_eq!(
+        (common.found, common.words, common.matched),
+        (RecallFound::NoTerms, RecallWords::NoTerms, None)
+    );
+}
+
+#[test]
+fn a_search_returns_a_statement_that_was_replaced_as_any_other() {
+    let mut w = world();
+    let thursday = bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    let friday = bead(&mut w, &said("2", 5, "We moved it: Friday now."));
+    judge(&mut w, &[("Friday now", "Thursday", "repl")]);
+
+    // A recall answers with what replaced it. A search is for a caller
+    // that reads what is current for itself, so it returns the match.
+    let recall = w.store.recall(&ask("Thursday")).unwrap();
+    assert_eq!(recall.beads[0].bead_id, friday);
+    let search = w.store.search(&seek("Thursday", 10)).unwrap();
+    assert_eq!(
+        search.hits.iter().map(|h| h.bead_id).collect::<Vec<_>>(),
+        [thursday]
+    );
 }
 
 #[test]
@@ -836,6 +978,168 @@ fn an_erased_statement_leaves_the_views_and_what_it_replaced_stays_ended() {
             .unwrap()
             .get(0);
     assert_eq!(left, 0);
+}
+
+/// The links view as the owner reads it: this bead, the other, what the
+/// link says from this bead, and its arrow.
+fn links(w: &World) -> BTreeSet<(Uuid, Uuid, String, String)> {
+    w.db.connect()
+        .query(
+            "SELECT bead_id, other_bead, says, arrow FROM core_memory.links",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+        .collect()
+}
+
+#[test]
+fn links_read_each_relationship_from_both_of_its_ends() {
+    let mut w = world();
+    let thursday = bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    let friday = bead(&mut w, &said("2", 5, "We moved it: Friday now."));
+    let (doubt_event, doubt_chunks) = w.accept(&said("3", 9, "I heard it slipped to June."));
+    let doubt = BeadId(doubt_chunks[0].0);
+    judge(
+        &mut w,
+        &[
+            ("Friday now", "launch is on", "repl"),
+            ("slipped to June", "Friday now", "!contradicts"),
+        ],
+    );
+    let link = |a: BeadId, b: BeadId, says: &str, arrow: &str| {
+        (a.0, b.0, says.to_string(), arrow.to_string())
+    };
+
+    // An edge is stored once, from the later statement to the one it
+    // replaces. The view has it for each of the two, worded as it reads
+    // from that one. An arrow without a direction reads the same from
+    // both.
+    assert_eq!(
+        links(&w),
+        BTreeSet::from([
+            link(friday, thursday, "replaces", "repl"),
+            link(thursday, friday, "is replaced by", "repl"),
+            link(doubt, friday, "contradicts", "!contradicts"),
+            link(friday, doubt, "contradicts", "!contradicts"),
+        ])
+    );
+    // Each edge is two rows with its own place in the workspace's order,
+    // one for the bead the arrow is said of and one for the other, and
+    // each says the arrow's type.
+    let rows =
+        w.db.connect()
+            .query(
+                "SELECT count(*), count(DISTINCT seq), count(*) FILTER (WHERE outward),
+                    count(*) FILTER (WHERE edge_type = 'leadsto')
+               FROM core_memory.links",
+                &[],
+            )
+            .unwrap();
+    let counts: (i64, i64, i64, i64) = (
+        rows[0].get(0),
+        rows[0].get(1),
+        rows[0].get(2),
+        rows[0].get(3),
+    );
+    assert_eq!(counts, (4, 2, 2, 2));
+
+    // A link is shown while both of its beads are live. The edge of an
+    // erased bead stays, so what it said of another still holds, but no
+    // link leads to it.
+    w.db.connect()
+        .execute(
+            "SELECT core_memory.erase_event($1, 'user_request', 'test')",
+            &[&doubt_event.0],
+        )
+        .unwrap();
+    assert_eq!(
+        links(&w),
+        BTreeSet::from([
+            link(friday, thursday, "replaces", "repl"),
+            link(thursday, friday, "is replaced by", "repl"),
+        ])
+    );
+}
+
+#[test]
+fn a_reader_of_links_is_not_told_of_a_bead_it_may_not_read() {
+    let mut w = world();
+    let mine = bead(&mut w, &said_in("acme", "1", 0, "The demo is at 3pm."));
+    let theirs = bead(
+        &mut w,
+        &said_in("other", "2", 5, "I heard the demo is at 4pm."),
+    );
+    judge(&mut w, &[("4pm", "3pm", "!contradicts")]);
+    assert_eq!(links(&w).len(), 2, "the owner sees the link from both ends");
+
+    let role = unique_name("cm_t_links_reader");
+    let mut admin = w.db.connect();
+    admin
+        .batch_execute(&format!(
+            "CREATE ROLE {role} NOLOGIN;
+             GRANT USAGE ON SCHEMA core_memory TO {role};
+             GRANT SELECT ON core_memory.links, core_memory.edges, core_memory.arrows,
+                             core_memory.beads
+                TO {role};"
+        ))
+        .unwrap();
+    let seen = |admin: &mut postgres::Client| -> Vec<(Uuid, Uuid)> {
+        let mut tx = admin.transaction().unwrap();
+        tx.batch_execute(&format!("SET LOCAL ROLE {role}")).unwrap();
+        let rows = tx
+            .query(
+                "SELECT bead_id, other_bead FROM core_memory.links ORDER BY outward DESC",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        tx.rollback().unwrap();
+        rows
+    };
+
+    // A grant without a policy shows nothing: the view reads as its
+    // reader, and row security is on for every table underneath.
+    assert!(seen(&mut admin).is_empty());
+
+    // It may read every edge and the directory, and the beads of one
+    // scope. The link joins a bead it may read to one it may not, so it
+    // is not shown from either end: the reader is not told the other
+    // bead exists.
+    admin
+        .batch_execute(&format!(
+            "CREATE POLICY t_reader ON core_memory.edges FOR SELECT TO {role} USING (true);
+             CREATE POLICY t_reader ON core_memory.arrows FOR SELECT TO {role} USING (true);
+             CREATE POLICY t_reader ON core_memory.beads FOR SELECT TO {role}
+                 USING (scope = 'acme');"
+        ))
+        .unwrap();
+    assert!(seen(&mut admin).is_empty());
+
+    // Allowed both scopes, it sees the link from both ends.
+    admin
+        .batch_execute(&format!(
+            "DROP POLICY t_reader ON core_memory.beads;
+             CREATE POLICY t_reader ON core_memory.beads FOR SELECT TO {role}
+                 USING (scope IN ('acme', 'other'));"
+        ))
+        .unwrap();
+    let both = seen(&mut admin);
+    assert_eq!(both.len(), 2);
+    assert!(both.contains(&(mine.0, theirs.0)) && both.contains(&(theirs.0, mine.0)));
+
+    admin
+        .batch_execute(&format!(
+            "DROP POLICY t_reader ON core_memory.beads;
+             DROP POLICY t_reader ON core_memory.edges;
+             DROP POLICY t_reader ON core_memory.arrows;
+             DROP OWNED BY {role};
+             DROP ROLE {role};"
+        ))
+        .unwrap();
 }
 
 #[test]
