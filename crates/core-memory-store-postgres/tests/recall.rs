@@ -1063,6 +1063,94 @@ fn links_read_each_relationship_from_both_of_its_ends() {
     );
 }
 
+/// What memory held at `at` and had not yet ended then, by the engine's own
+/// clock, as the guide's query reads it: the bead's stored time, and the
+/// stored time of the edge the view names as its ending.
+fn held_at(w: &World, at_unix_millis: i64) -> BTreeSet<Uuid> {
+    w.db.connect()
+        .query(
+            "SELECT s.bead_id
+               FROM core_memory.bead_state AS s
+               JOIN core_memory.beads AS b USING (bead_id)
+               LEFT JOIN core_memory.edges AS e
+                 ON e.to_bead = s.bead_id AND e.from_bead = s.ended_by
+                AND e.arrow = s.ended_with
+              WHERE b.created_at <= to_timestamp($1::float8 / 1000)
+                AND (e.created_at IS NULL OR e.created_at > to_timestamp($1::float8 / 1000))",
+            &[&(at_unix_millis as f64)],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect()
+}
+
+#[test]
+fn the_stored_times_say_what_memory_held_by_a_date() {
+    const DAY: i64 = 86_400_000;
+    let mut w = world();
+    // Said five minutes apart. Stored a day apart, and judged a day after
+    // that: the source's time says none of this.
+    let thursday = bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    w.clock.advance_millis(DAY);
+    let mut moved = said("2", 5, "We moved it: Friday now.");
+    moved
+        .attributes
+        .insert("archive_captured_at".into(), "2026-10-20T08:00:00Z".into());
+    let friday = bead(&mut w, &moved);
+    w.clock.advance_millis(DAY);
+    judge(&mut w, &[("Friday now", "launch is on", "repl")]);
+
+    // A bead carries the engine's clock at its admission, and an edge the
+    // clock when the judge's answer was stored.
+    let millis =
+        |sql: &str, id: &Uuid| -> i64 { w.db.connect().query_one(sql, &[id]).unwrap().get(0) };
+    let stored = "SELECT (extract(epoch FROM created_at) * 1000)::bigint
+                    FROM core_memory.beads WHERE bead_id = $1";
+    assert_eq!(millis(stored, &thursday.0), common::T0);
+    assert_eq!(millis(stored, &friday.0), common::T0 + DAY);
+    assert_eq!(
+        millis(
+            "SELECT (extract(epoch FROM created_at) * 1000)::bigint
+               FROM core_memory.edges WHERE to_bead = $1 AND arrow = 'repl'",
+            &thursday.0
+        ),
+        common::T0 + 2 * DAY
+    );
+
+    // Half a day in, only the first was held. A day later both were, and
+    // the first had not been replaced yet. After the judge, it had.
+    assert_eq!(
+        held_at(&w, common::T0 + DAY / 2),
+        BTreeSet::from([thursday.0])
+    );
+    assert_eq!(
+        held_at(&w, common::T0 + DAY + DAY / 2),
+        BTreeSet::from([thursday.0, friday.0])
+    );
+    assert_eq!(
+        held_at(&w, common::T0 + 3 * DAY),
+        BTreeSet::from([friday.0])
+    );
+
+    // What a source said of when its own system held an event is kept as
+    // it was given, with the event, for a reader to take or leave.
+    let given: Vec<Option<String>> =
+        w.db.connect()
+            .query(
+                "SELECT e.info -> 'attributes' ->> 'archive_captured_at'
+                   FROM core_memory.beads AS b
+                   JOIN core_memory.events AS e ON e.event_id = b.event_id
+                  ORDER BY b.seq",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+    assert_eq!(given, vec![None, Some("2026-10-20T08:00:00Z".to_string())]);
+}
+
 #[test]
 fn a_reader_of_links_is_not_told_of_a_bead_it_may_not_read() {
     let mut w = world();
