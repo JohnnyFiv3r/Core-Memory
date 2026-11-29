@@ -520,8 +520,8 @@ A migration never changes once released. The runner records a checksum of
 each one it applies and refuses a database whose history differs.
 
 2.0.0 released migrations 1 and 2, 2.1.0 migration 3, 2.2.0 migration 4 and
-2.3.0 migration 5, and they no longer change. A database created by a build
-from before 2.0.0 must be recreated, not migrated.
+2.3.0 migration 5, and they no longer change. 2.4.0 added none. A database
+created by a build from before 2.0.0 must be recreated, not migrated.
 
 Migration 4 adds `chunk_vectors` and lets the queue and the receipts hold
 embedding work (see [Finding the meaning](#finding-the-meaning)). It needs
