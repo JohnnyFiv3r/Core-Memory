@@ -844,6 +844,16 @@ max_output_tokens = 2000
         }
         // A call may take 200 s, and a rejected reply is repaired once.
         assert!(refused(r#"binding = "careful""#, "timeout_ms = 200000").contains("lease_ms"));
+        // With nothing set, a call has two minutes: a read's reply can
+        // take most of that. Two such calls and a margin fit the default
+        // lease, and a lease set shorter than they need is refused.
+        assert_eq!(judge.binding.timeout_ms, 120_000);
+        assert_eq!(judge.settings.lease_ms, 300_000);
+        assert!(engine("binding = \"careful\"\nlease_ms = 250000", "").is_ok());
+        assert!(
+            refused("binding = \"careful\"\nlease_ms = 249999", "")
+                .contains("judge.lease_ms must be at least 250000")
+        );
         // A setting it does not have is refused, not ignored.
         assert!(refused("binding = \"careful\"\nbatch_size = 4", "").contains("unknown field"));
         // What is put where the binding's id belongs is not repeated

@@ -1181,6 +1181,14 @@ break a rule of the store:
 - a name link joins beads that were not compared, or a tool call, which
   has no text to copy a name from.
 
+The judge is asked to answer each pair of new beads in the entry of the
+later one. A reply that answers it in the earlier one's entry says the same
+thing, with the arrow named from the other side, and is read as that
+(judge validator revision 5): which entry holds a pair changes nothing of
+what was judged, and rejecting such a reply cost a second call for one read
+in three where measured. A pair answered in both entries is one answer if
+the two agree, and a pair answered twice if they do not.
+
 A name is looked for in its bead's text as a reader's quote is in a
 chunk's, loosely and by the same rules (judge validator revision 4), and
 its range is of the text as the source wrote it. A name that is not found,
