@@ -566,6 +566,79 @@ fn a_statement_that_was_replaced_is_answered_by_what_replaced_it() {
     assert!(!answer.beads[1].current);
 }
 
+/// A message whose source says it is a new version of the message `of`.
+fn revising(id: &str, minutes: u32, text: &str, of: &str) -> SourceEvent {
+    let mut event = said(id, minutes, text);
+    event.structure.revision_of = Some(core_memory_contract::ObjectRef {
+        source_ns: None,
+        external_id: of.into(),
+        revision: None,
+    });
+    event
+}
+
+#[test]
+fn a_chain_runs_through_a_judges_arrows_and_a_sources_revisions_alike() {
+    let mut w = world();
+    let thursday = bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    bead(&mut w, &said("2", 5, "We moved it: Friday now."));
+    judge(&mut w, &[("Friday now", "Thursday", "repl")]);
+    // The source then sends a new version of the second message.
+    let monday = bead(&mut w, &revising("3", 9, "We moved it again: Monday.", "2"));
+
+    // A judge's arrow leads from the first to the second, and the source's
+    // revision from the second to the third.
+    let answer = w.store.recall(&ask("Thursday")).unwrap();
+    assert_eq!(
+        told(&answer),
+        [pair("We moved it again: Monday.", "successor")]
+    );
+    assert_eq!(answer.beads[0].bead_id, monday);
+    assert_eq!(answer.beads[0].via, RecallVia::Successor { of: thursday });
+
+    // The judge is still shown what the source names, and may say the same
+    // thing of it. Its arrow is written as any other, and the answer does
+    // not change.
+    judge(&mut w, &[("Monday", "Friday now", "repl")]);
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.edges WHERE arrow = 'repl'"),
+        2
+    );
+    let mut asked = ask("moved");
+    asked.include_ended = true;
+    let answer = w.store.recall(&asked).unwrap();
+    let friday = find(&answer, "Friday now");
+    assert!(!friday.current && friday.revised);
+    assert_eq!(friday.ended_by, Some(monday));
+    let last = find(&answer, "Monday");
+    assert!(last.current && !last.revised);
+    assert_eq!(
+        w.store.recall(&ask("Thursday")).unwrap().beads[0].bead_id,
+        monday
+    );
+}
+
+#[test]
+fn a_dispute_with_a_version_its_source_replaced_is_not_open() {
+    let mut w = world();
+    bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    bead(&mut w, &said("2", 5, "No, the launch is on Friday."));
+    judge(&mut w, &[("Friday", "Thursday", "!contradicts")]);
+    let answer = w.store.recall(&ask("launch")).unwrap();
+    assert!(answer.beads.iter().all(|b| b.current && b.disputed));
+
+    // The source replaces one side. The other has nothing in force to
+    // disagree with.
+    bead(&mut w, &revising("3", 9, "The launch is on Saturday.", "2"));
+    let mut asked = ask("launch");
+    asked.include_ended = true;
+    let answer = w.store.recall(&asked).unwrap();
+    let thursday = find(&answer, "Thursday");
+    assert!(thursday.current && !thursday.disputed);
+    let friday = find(&answer, "Friday");
+    assert!(!friday.current && friday.revised && !friday.disputed);
+}
+
 #[test]
 fn a_dispute_is_open_while_both_sides_are_current() {
     let mut w = world();

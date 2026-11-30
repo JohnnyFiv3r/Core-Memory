@@ -6,8 +6,8 @@ use core_memory_contract::{
     Abstention, BeadId, CallId, CatalogRef, Checkpoint, CheckpointReceipt, ChunkFacets, ChunkId,
     ChunkReadRecord, ChunkRecord, ChunkerRef, CompressorRef, ErasureRecord, EventDetails, EventId,
     EventKey, EventRecord, IdKey, ProfileRef, ReadDecision, ReadSpan, ReaderRef, RecallAnswer,
-    SearchAnswer, Sha256Digest, SpanKind, TimeBasis, Timestamp, ToolCallDetails, ToolOutcomeRecord,
-    ToolStatus, TypeRef,
+    RevisionRecord, SearchAnswer, Sha256Digest, SpanKind, TimeBasis, Timestamp, ToolCallDetails,
+    ToolOutcomeRecord, ToolStatus, TypeRef,
 };
 use core_memory_core::store::{
     AdmissionCommit, AdmissionWrite, BeadsOf, CallFinish, CallFinished, Change, CheckpointAdvance,
@@ -647,6 +647,80 @@ pub(crate) fn begin_write<C: GenericClient>(
     .transpose()
 }
 
+/// Records what the source of a new event says the event replaces: the live
+/// events of its scope that it names and that nothing has revised yet. An
+/// edit of an editable record replaces the versions before it. An event
+/// whose `revision_of` names an object replaces every revision of that
+/// object, or the one revision it names.
+///
+/// It is the source's own statement, read from the fields the source
+/// filled in. Nothing is read from the text and no model is asked, so this
+/// is not a relationship: a judge still says how two memories relate. An
+/// event is revised at most once, and one that names something not stored
+/// revises nothing, now or when that arrives.
+///
+/// The caller holds the workspace, and the new event is already written.
+fn write_revisions(tx: &mut Transaction<'_>, w: &AdmissionWrite<'_>) -> Result<(), StoreError> {
+    let named = w.details.structure.revision_of.as_ref();
+    let edit = w.revises.is_some();
+    if !edit && named.is_none() {
+        return Ok(());
+    }
+    let scope = w.key.scope.as_str();
+    let named_ns = named.map(|n| n.source_ns.as_deref().unwrap_or(&w.key.source_ns));
+    let replaced: Vec<Uuid> = tx
+        .query(
+            "SELECT o.event_id
+               FROM core_memory.events AS o
+              WHERE o.scope = $1 AND o.state = 'live' AND o.event_id <> $2
+                AND (($3 AND o.source_ns = $4 AND o.external_id = $5)
+                     OR ($6::text IS NOT NULL AND o.source_ns = $6 AND o.external_id = $7
+                         AND ($8::text IS NULL OR o.revision = $8)))
+                AND NOT EXISTS (SELECT 1 FROM core_memory.revisions AS r
+                                 WHERE r.revises = o.event_id)
+              ORDER BY o.seq",
+            &[
+                &scope,
+                &w.event_id.0,
+                &edit,
+                &w.key.source_ns,
+                &w.key.external_id,
+                &named_ns,
+                &named.map(|n| n.external_id.as_str()),
+                &named.and_then(|n| n.revision.as_deref()),
+            ],
+        )
+        .map_err(backend)?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    // One number for each row, after the event's and its beads'.
+    let count =
+        i32::try_from(replaced.len()).map_err(|_| corrupt("an event revises too many events"))?;
+    let first_seq = begin_write(tx, scope, Some(count))?
+        .and_then(|writing| writing.first_seq)
+        .ok_or_else(|| corrupt("an active scope's workspace gave no change number"))?;
+    tx.execute(
+        "INSERT INTO core_memory.revisions
+             (workspace_id, seq, scope, event_id, revises, created_at)
+         SELECT $1, $2 + n - 1, $3, $4, o, $5
+           FROM UNNEST($6::uuid[]) WITH ORDINALITY AS u (o, n)",
+        &[
+            &w.workspace,
+            &first_seq,
+            &scope,
+            &w.event_id.0,
+            &w.captured_at.0,
+            &replaced,
+        ],
+    )
+    .map_err(backend)?;
+    Ok(())
+}
+
 /// A transaction that writes. The workspace lock and the schema check both
 /// rely on each statement seeing what committed before it, whatever the
 /// database's default isolation level is.
@@ -1269,6 +1343,8 @@ impl PostgresStore {
             }
         }
 
+        write_revisions(&mut tx, w)?;
+
         let checkpoint = match w.checkpoint {
             None => None,
             Some(offered) => match advance(&mut tx, scope, offered, w.captured_at)? {
@@ -1404,6 +1480,10 @@ impl PostgresStore {
                          SELECT j.seq FROM core_memory.erasures AS j
                           WHERE j.workspace_id = $1 AND j.seq > $2
                             AND ($3::text IS NULL OR j.scope = $3)
+                         UNION ALL
+                         SELECT v.seq FROM core_memory.revisions AS v
+                          WHERE v.workspace_id = $1 AND v.seq > $2
+                            AND ($3::text IS NULL OR v.scope = $3)
                          {judged}
                      ) AS changes
                      ORDER BY seq
@@ -1680,6 +1760,35 @@ impl PostgresStore {
                 Change::Erasure {
                     scope: row.get(2),
                     erasure,
+                },
+            );
+        }
+
+        // ---- what a source revised ----
+        // IDs only, so a row is exported whatever has become of its events.
+        let rows = tx
+            .query(
+                "SELECT seq, scope, event_id, revises, created_at
+                   FROM core_memory.revisions
+                  WHERE workspace_id = $1 AND seq > $2 AND seq <= $3
+                    AND ($4::text IS NULL OR scope = $4)
+                  ORDER BY seq",
+                &[&workspace, &after, &last, &scope],
+            )
+            .map_err(backend)?;
+        for row in &rows {
+            let revision = RevisionRecord {
+                event_id: EventId(row.get::<_, Uuid>(2)),
+                revises: EventId(row.get::<_, Uuid>(3)),
+                workspace: workspace.to_string(),
+                seq: to_u64(row.get(0), "change number")?,
+                created_at: Timestamp(row.get::<_, OffsetDateTime>(4)),
+            };
+            changes.insert(
+                revision.seq,
+                Change::Revision {
+                    scope: row.get(1),
+                    revision,
                 },
             );
         }

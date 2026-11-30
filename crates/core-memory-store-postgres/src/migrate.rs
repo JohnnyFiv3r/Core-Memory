@@ -43,6 +43,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "links",
         sql: include_str!("../sql/0005_links.sql"),
     },
+    Migration {
+        version: 6,
+        name: "revisions",
+        sql: include_str!("../sql/0006_revisions.sql"),
+    },
 ];
 
 /// The schema version this build reads and writes.
@@ -97,6 +102,16 @@ pub fn migrations_digest() -> String {
 /// Brings the database to [`SCHEMA_VERSION`]. It changes the session's
 /// limits, so the connection should not be used for admissions afterwards.
 pub fn migrate(client: &mut Client) -> Result<MigrationReport, StoreError> {
+    migrate_through(client, SCHEMA_VERSION)
+}
+
+/// Brings the database to `through` and no further: the store as an earlier
+/// version of the engine left it. For tests of a migration that reads what
+/// was stored before it.
+pub(crate) fn migrate_through(
+    client: &mut Client,
+    through: u32,
+) -> Result<MigrationReport, StoreError> {
     client.batch_execute(SESSION).map_err(backend)?;
     let encoding: String = client
         .query_one("SHOW server_encoding", &[])
@@ -110,7 +125,7 @@ pub fn migrate(client: &mut Client) -> Result<MigrationReport, StoreError> {
     client
         .execute("SELECT pg_advisory_lock($1)", &[&MIGRATION_LOCK])
         .map_err(backend)?;
-    let result = apply_pending(client);
+    let result = apply_pending(client, through);
     // Dropping the connection would release the lock too.
     let _ = client.execute("SELECT pg_advisory_unlock($1)", &[&MIGRATION_LOCK]);
     result
@@ -146,14 +161,17 @@ fn require_ownership(client: &mut Client) -> Result<(), StoreError> {
     )))
 }
 
-fn apply_pending(client: &mut Client) -> Result<MigrationReport, StoreError> {
+fn apply_pending(client: &mut Client, through: u32) -> Result<MigrationReport, StoreError> {
     client.batch_execute(BOOTSTRAP).map_err(backend)?;
     require_ownership(client)?;
     let from = verified_version(client)?;
     if from > SCHEMA_VERSION {
         return Err(newer_store(from));
     }
-    for migration in MIGRATIONS.iter().filter(|m| m.version > from) {
+    for migration in MIGRATIONS
+        .iter()
+        .filter(|m| m.version > from && m.version <= through)
+    {
         let context = |e: StoreError| match e {
             StoreError::Backend(why) => StoreError::Backend(format!(
                 "migration {} ({}): {why}",
@@ -187,7 +205,7 @@ fn apply_pending(client: &mut Client) -> Result<MigrationReport, StoreError> {
     }
     Ok(MigrationReport {
         from,
-        to: SCHEMA_VERSION,
+        to: through.max(from),
     })
 }
 

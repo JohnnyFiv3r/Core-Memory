@@ -382,6 +382,7 @@ fn exported_records_match_the_golden_file() {
             Change::Verdict(verdict) => vec![Record::verdict(*verdict)],
             Change::NameLink(link) => vec![Record::name_link(*link)],
             Change::Erasure { scope, erasure } => vec![Record::erasure(scope, erasure)],
+            Change::Revision { scope, revision } => vec![Record::revision(scope, revision)],
         };
         for mut record in records {
             // The two values the database gives are not pinned.
@@ -395,7 +396,7 @@ fn exported_records_match_the_golden_file() {
                 RecordBody::Edge(edge) => edge.call_id = no_call(),
                 RecordBody::Verdict(verdict) => verdict.call_id = no_call(),
                 RecordBody::NameLink(link) => link.call_id = no_call(),
-                RecordBody::Event(_) | RecordBody::Chunk(_) => {}
+                RecordBody::Event(_) | RecordBody::Chunk(_) | RecordBody::Revision(_) => {}
             }
             lines.push(serde_json::to_string(&record).unwrap());
         }

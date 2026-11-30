@@ -55,6 +55,32 @@ const ENDING: &str = "(SELECT a.arrow FROM core_memory.arrows AS a WHERE a.ends_
 /// Arrows that say two beads cannot both hold.
 const DISPUTING: &str = "(SELECT a.arrow FROM core_memory.arrows AS a WHERE a.disputes)";
 
+/// The bead that ended the bead aliased `bead`, as an expression: the bead
+/// whose arrow replaced or withdrew it, or else the bead that stands in its
+/// place in the version its source replaced its event with. NULL while the
+/// bead is current.
+///
+/// A source's revision ends every bead of the event it replaces. What
+/// stands in the place of one of them is the new version's chunk of the
+/// same number, or its first bead where it has no such chunk. A judge's
+/// arrow names the very statement, so it is taken first where both hold.
+fn ender_of(bead: &str) -> String {
+    format!(
+        "coalesce(
+             (SELECT x.from_bead FROM core_memory.edges AS x
+               WHERE x.to_bead = {bead}.bead_id AND x.arrow IN {ENDING}),
+             (SELECT n.bead_id
+                FROM core_memory.revisions AS rv
+                JOIN core_memory.beads AS n
+                  ON n.event_id = rv.event_id AND n.kind IN ('chunk', 'tool')
+                LEFT JOIN core_memory.chunks AS nc ON nc.chunk_id = n.chunk_id
+                LEFT JOIN core_memory.chunks AS oc ON oc.chunk_id = {bead}.chunk_id
+               WHERE rv.revises = {bead}.event_id
+               ORDER BY (nc.ordinal IS NOT DISTINCT FROM oc.ordinal) DESC, n.seq
+               LIMIT 1))"
+    )
+}
+
 /// The constant of reciprocal rank fusion: a bead's score is the sum, over
 /// the searches that found it, of one over this plus its place in that
 /// search. With 60, the usual value, a bead both searches put among their
@@ -699,12 +725,16 @@ fn answer(
     let matched = hits;
     let ids: Vec<Uuid> = matched.iter().map(|hit| hit.bead).collect();
 
-    // The bead whose arrow ended each match that is no longer current.
+    // The bead that ended each match that is no longer current: by a
+    // judge's arrow, or in the version its source replaced it with.
     let enders: BTreeMap<Uuid, Uuid> = tx
         .query(
             &format!(
-                "SELECT e.to_bead, e.from_bead FROM core_memory.edges AS e
-                      WHERE e.to_bead = ANY ($1) AND e.arrow IN {ENDING}"
+                "SELECT b.bead_id, e.bead
+                   FROM core_memory.beads AS b
+                   CROSS JOIN LATERAL (SELECT {ender} AS bead) AS e
+                  WHERE b.bead_id = ANY ($1) AND e.bead IS NOT NULL",
+                ender = ender_of("b")
             ),
             &[&ids],
         )
@@ -869,7 +899,9 @@ fn to_i32_steps(follow: u32) -> i32 {
 
 /// For each ended bead, the current end of the chain that ended it, when
 /// that bead is live and in a scope the caller may recall from. A chain
-/// never branches, so it has one end.
+/// never branches, so it has one end. A step of it is a judge's arrow or a
+/// source's revision: a version replaced three times over leads to the
+/// fourth.
 fn successors(
     tx: &mut Transaction<'_>,
     ended: &[Uuid],
@@ -884,11 +916,11 @@ fn successors(
                 "WITH RECURSIVE chain (start, bead, depth) AS (
                      SELECT s, s, 0 FROM pg_catalog.unnest($1::uuid[]) AS s
                    UNION ALL
-                     SELECT chain.start, e.from_bead, chain.depth + 1
+                     SELECT chain.start, e.bead, chain.depth + 1
                        FROM chain
-                       JOIN core_memory.edges AS e
-                         ON e.to_bead = chain.bead AND e.arrow IN {ENDING}
-                      WHERE chain.depth < 100000
+                       JOIN core_memory.beads AS c ON c.bead_id = chain.bead
+                       CROSS JOIN LATERAL (SELECT {ender} AS bead) AS e
+                      WHERE e.bead IS NOT NULL AND chain.depth < 100000
                  ),
                  ends AS (
                      SELECT DISTINCT ON (chain.start) chain.start, chain.bead
@@ -899,7 +931,8 @@ fn successors(
                    FROM ends
                    JOIN core_memory.beads AS b ON b.bead_id = ends.bead
                   WHERE b.state = 'live' AND ends.bead <> ends.start
-                    AND ($2::text[] IS NULL OR b.scope = ANY ($2))"
+                    AND ($2::text[] IS NULL OR b.scope = ANY ($2))",
+                ender = ender_of("c")
             ),
             &[&ended, scopes],
         )
@@ -914,6 +947,8 @@ struct Detail {
     time_at: Timestamp,
     time_basis: TimeBasis,
     ended_by: Option<(Uuid, bool)>,
+    /// Its source sent a later version of its event.
+    revised: bool,
     disputed: bool,
     type_key: Option<String>,
     text_bytes: u64,
@@ -933,18 +968,16 @@ fn describe(
                 "SELECT b.bead_id, b.kind, b.time_at, b.time_basis, b.event_id,
                         ev.scope, ev.source_ns, ev.external_id, ev.revision,
                         ev.info -> 'actor',
-                        ender.from_bead,
+                        ender.bead,
                         ($2::text[] IS NULL OR eb.scope = ANY ($2)),
-                        ender.from_bead IS NULL AND EXISTS (
+                        ender.bead IS NULL AND EXISTS (
                             SELECT 1 FROM core_memory.edges AS d
                               JOIN core_memory.beads AS o
                                 ON o.bead_id = CASE WHEN d.from_bead = b.bead_id
                                                     THEN d.to_bead ELSE d.from_bead END
                              WHERE (d.from_bead = b.bead_id OR d.to_bead = b.bead_id)
                                AND d.arrow IN {DISPUTING} AND o.state = 'live'
-                               AND NOT EXISTS (
-                                   SELECT 1 FROM core_memory.edges AS oe
-                                    WHERE oe.to_bead = o.bead_id AND oe.arrow IN {ENDING})),
+                               AND {other_ender} IS NULL),
                         (SELECT r.type_key FROM core_memory.chunk_reads AS r
                           WHERE b.kind = 'chunk' AND r.chunk_id = b.chunk_id
                           ORDER BY r.seq DESC LIMIT 1),
@@ -952,13 +985,16 @@ fn describe(
                                     FROM core_memory.chunks AS c
                                     JOIN core_memory.chunk_text AS t ON t.chunk_id = c.chunk_id
                                    WHERE (b.kind = 'chunk' AND c.chunk_id = b.chunk_id)
-                                      OR (b.kind = 'tool' AND c.event_id = b.event_id)), 0)
+                                      OR (b.kind = 'tool' AND c.event_id = b.event_id)), 0),
+                        EXISTS (SELECT 1 FROM core_memory.revisions AS rv
+                                 WHERE rv.revises = b.event_id)
                    FROM core_memory.beads AS b
                    LEFT JOIN core_memory.events AS ev ON ev.event_id = b.event_id
-                   LEFT JOIN core_memory.edges AS ender
-                     ON ender.to_bead = b.bead_id AND ender.arrow IN {ENDING}
-                   LEFT JOIN core_memory.beads AS eb ON eb.bead_id = ender.from_bead
-                  WHERE b.bead_id = ANY ($1)"
+                   CROSS JOIN LATERAL (SELECT {ender} AS bead) AS ender
+                   LEFT JOIN core_memory.beads AS eb ON eb.bead_id = ender.bead
+                  WHERE b.bead_id = ANY ($1)",
+                ender = ender_of("b"),
+                other_ender = ender_of("o")
             ),
             &[&ids, scopes],
         )
@@ -1008,6 +1044,7 @@ fn describe(
                 ended_by: row
                     .get::<_, Option<Uuid>>(10)
                     .map(|ender| (ender, row.get::<_, Option<bool>>(11).unwrap_or(false))),
+                revised: row.get(15),
                 disputed: row.get::<_, Option<bool>>(12).unwrap_or(false),
                 type_key: row.get(13),
                 text_bytes: to_u64(row.get(14), "text length")?,
@@ -1082,6 +1119,7 @@ fn describe(
             ended_by: detail
                 .ended_by
                 .and_then(|(ender, readable)| readable.then_some(BeadId(ender))),
+            revised: detail.revised,
             disputed: detail.disputed,
             type_key: detail.type_key,
             chunks,

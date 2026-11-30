@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use postgres::{Client, NoTls};
 
 use crate::connect::ConnectConfig;
-use crate::migrate::{migrate, migrations_digest};
+use crate::migrate::{migrate, migrate_through, migrations_digest};
 use crate::store::PostgresStore;
 
 /// The environment variable that names the server tests may create
@@ -188,6 +188,20 @@ impl TestDb {
             admin_url,
             name,
         }
+    }
+
+    /// A database at schema version `version`: the store as an earlier
+    /// engine left it, for a test of what a later migration does with it.
+    /// [`TestDb::migrate`] brings it up to date.
+    pub fn create_at(version: u32) -> Self {
+        let db = Self::create_empty();
+        migrate_through(&mut db.connect(), version).unwrap();
+        db
+    }
+
+    /// Applies the migrations this database has not had yet.
+    pub fn migrate(&self) {
+        migrate(&mut self.connect()).unwrap();
     }
 
     pub fn config(&self) -> ConnectConfig {
