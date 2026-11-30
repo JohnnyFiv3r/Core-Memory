@@ -28,7 +28,7 @@ silicon), so no Rust toolchain is needed:
 
 ```bash
 uv tool install core-memory     # or: pipx install core-memory
-core-memory --version           # core-memory 2.4.0
+core-memory --version           # core-memory 2.5.0
 ```
 
 The engine needs PostgreSQL 15 or newer. The package holds only the command:
@@ -1064,9 +1064,9 @@ schema.
 2.0.0 released migrations 1 and 2, 2.1.0 migration 3, 2.2.0 migration 4 and
 2.3.0 migration 5, and a released migration never changes. Migration 5 adds
 the `links` view and changes no table, so it takes a moment on a store of
-any size. 2.4.0 added none, so it runs on a 2.3.0 database as it is. A
-database created by a build from before 2.0.0 must be recreated, not
-migrated.
+any size. 2.4.0 and 2.5.0 added none, so each runs on a 2.3.0 database as
+it is. A database created by a build from before 2.0.0 must be recreated,
+not migrated.
 
 The migration that adds vectors (4) needs no extension and changes nothing
 for an engine with no `[embedder]`. To compare vectors, install pgvector
