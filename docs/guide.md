@@ -584,8 +584,9 @@ It is the search a recall makes, with the same `match`, `search` and
 needs `recall` for it as for a recall. What differs:
 
 - **Depth.** `hits` holds at most `depth` matches, best first: 200 unless
-  asked, at most 2000. `matched` says how many beads hold a word of the
-  query in all.
+  asked, at most 2000. They come in the order a recall gives its matches,
+  so a deeper search starts with what a shallower one returned. `matched`
+  says how many beads hold a word of the query in all.
 - **IDs only.** Each hit is a bead's ID, its rank, which search found it
   and, by meaning, its distance. No text comes with it.
 - **No arrows, and nothing answered for.** A match that was replaced or
@@ -709,8 +710,11 @@ needs none.
   scopes searched is embedded, or those scopes no longer allow the
   embedder's destination), `unavailable` (the embedder did not answer).
 - `by` says which search found a match: `words`, `meaning` or `both`. What
-  both found comes first. `distance` is how far a match's vector is from
-  the query's, from 0 for the same direction to 2 for the opposite.
+  both found near the top comes first. `distance` is how far a match's
+  vector is from the query's, from 0 for the same direction to 2 for the
+  opposite.
+- The matches have one order whatever `limit` is: an answer of 20 starts
+  with the matches an answer of 10 holds.
 - Asked for `meaning` only, `found` is `not_searched` when that could not
   be done. It is never `no_match` for a search that was not made.
 
