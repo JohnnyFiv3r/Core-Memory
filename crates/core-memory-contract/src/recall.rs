@@ -10,7 +10,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::event::EventKey;
+use crate::event::{Actor, EventKey};
 use crate::ids::{BeadId, ChunkId, EventId};
 use crate::record::TimeBasis;
 use crate::relation::{Arrow, BeadKind, EdgeType};
@@ -357,6 +357,11 @@ pub struct RecalledBead {
 pub struct RecalledEvent {
     pub event_id: EventId,
     pub key: EventKey,
+    /// Who the source said produced the event, as it declared it: whose
+    /// words the text is. None where the source named no one. It is what
+    /// was declared, never read from the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<Actor>,
 }
 
 /// A chunk's text as the source wrote it.
@@ -581,5 +586,47 @@ mod tests {
         assert!(value.get("text_omitted").is_none());
         let back: RecalledBead = serde_json::from_value(value).unwrap();
         assert_eq!(back, bead);
+    }
+
+    #[test]
+    fn an_event_says_who_produced_it_only_where_the_source_did() {
+        let key = EventKey {
+            scope: "acme".to_owned(),
+            source_ns: "chat".to_owned(),
+            external_id: "m1".to_owned(),
+            revision: None,
+        };
+        let said = RecalledEvent {
+            event_id: EventId(uuid::Uuid::nil()),
+            key: key.clone(),
+            actor: Some(Actor {
+                id: "U1".to_owned(),
+                kind: "human".to_owned(),
+                role: Some("user".to_owned()),
+            }),
+        };
+        let value = serde_json::to_value(&said).unwrap();
+        assert_eq!(
+            value["actor"],
+            json!({"id": "U1", "kind": "human", "role": "user"})
+        );
+        assert_eq!(
+            serde_json::from_value::<RecalledEvent>(value).unwrap(),
+            said
+        );
+
+        // An event whose source named no one has no `actor` key, and an
+        // answer written before the key existed reads the same way.
+        let unsaid = RecalledEvent {
+            event_id: EventId(uuid::Uuid::nil()),
+            key,
+            actor: None,
+        };
+        let value = serde_json::to_value(&unsaid).unwrap();
+        assert!(value.get("actor").is_none());
+        assert_eq!(
+            serde_json::from_value::<RecalledEvent>(value).unwrap(),
+            unsaid
+        );
     }
 }

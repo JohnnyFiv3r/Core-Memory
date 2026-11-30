@@ -733,6 +733,75 @@ fn nothing_is_recalled_of_an_erased_message() {
 }
 
 #[test]
+fn a_match_says_who_the_source_said_produced_it() {
+    let mut w = world();
+    let by = |id: &str, minutes: u32, text: &str, actor: Option<Value>| -> SourceEvent {
+        let mut event = serde_json::to_value(said(id, minutes, text)).unwrap();
+        match actor {
+            Some(actor) => event["actor"] = actor,
+            None => {
+                event.as_object_mut().unwrap().remove("actor");
+            }
+        }
+        serde_json::from_value(event).unwrap()
+    };
+    bead(
+        &mut w,
+        &said("1", 0, "Which harbour does the ferry leave from?"),
+    );
+    bead(
+        &mut w,
+        &by(
+            "2",
+            1,
+            "The ferry leaves from the north harbour.",
+            Some(json!({"id": "A1", "kind": "agent", "role": "assistant"})),
+        ),
+    );
+    bead(
+        &mut w,
+        &by(
+            "3",
+            2,
+            "Ferry notice: no sailings on Sunday.",
+            Some(json!({"id": "port", "kind": "system"})),
+        ),
+    );
+    bead(&mut w, &by("4", 3, "Ferry timetable, winter.", None));
+
+    let answer = w.store.recall(&ask("ferry")).unwrap();
+    assert_eq!(answer.beads.len(), 4);
+    let who = |part: &str| {
+        let event = find(&answer, part).event.as_ref().unwrap();
+        event
+            .actor
+            .as_ref()
+            .map(|a| (a.id.clone(), a.kind.clone(), a.role.clone()))
+    };
+    let named = |id: &str, kind: &str, role: Option<&str>| {
+        Some((id.to_owned(), kind.to_owned(), role.map(str::to_owned)))
+    };
+    // What the source declared, as it declared it: the user's question
+    // and the assistant's answer are told apart without reading either.
+    assert_eq!(who("Which harbour"), named("U1", "human", Some("user")));
+    assert_eq!(
+        who("north harbour"),
+        named("A1", "agent", Some("assistant"))
+    );
+    assert_eq!(who("no sailings"), named("port", "system", None));
+    // A source that named no one is not given a speaker.
+    assert_eq!(who("timetable"), None);
+    let printed = serde_json::to_value(&answer).unwrap();
+    let unnamed = printed["beads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["chunks"][0]["text"] == "Ferry timetable, winter.")
+        .unwrap();
+    assert!(unnamed["event"].get("actor").is_none());
+}
+
+#[test]
 fn a_tool_call_is_recalled_whole() {
     let mut w = world();
     let (event_id, chunks) = w.accept(&tool_call(

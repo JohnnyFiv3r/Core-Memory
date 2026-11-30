@@ -537,6 +537,10 @@ query asks in other words; see [Recalling by meaning](#recalling-by-meaning).
 What comes back is what was stored, verbatim, chunk by chunk, with each
 bead's event key, and what a judge said of it:
 
+- **Who said it.** A bead's `event` carries the `actor` its source
+  declared (`id`, `kind` and, where given, `role`), so a user's words can
+  be told from an assistant's. An event whose source named no one has no
+  `actor`.
 - **What is current.** A match that a later statement replaced or withdrew
   is answered by that later statement, marked as its successor. Ask with
   `include_ended` to see the old one too, marked `current: false`.
