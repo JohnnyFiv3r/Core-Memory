@@ -163,6 +163,12 @@ fn create_database(admin_url: &str, name: &str, options: &str) {
         .unwrap();
 }
 
+/// Brings the database `client` is connected to up to schema version
+/// `version` and no further, as whoever `client` is signed in as.
+pub fn migrate_to(client: &mut Client, version: u32) {
+    migrate_through(client, version).unwrap();
+}
+
 impl TestDb {
     /// A migrated, empty database. Panics with instructions if
     /// [`TEST_DATABASE_URL`] is not set.
@@ -195,7 +201,7 @@ impl TestDb {
     /// [`TestDb::migrate`] brings it up to date.
     pub fn create_at(version: u32) -> Self {
         let db = Self::create_empty();
-        migrate_through(&mut db.connect(), version).unwrap();
+        migrate_to(&mut db.connect(), version);
         db
     }
 

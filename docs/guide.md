@@ -215,23 +215,48 @@ statement, and the engine acts on it as it admits the event.
 - **It is kept.** The earlier version stays stored. A recall that matches
   it answers with the version in force, and returns the old one too with
   `include_ended`, marked `current: false` and `revised: true`.
+- **It takes one place.** However many versions of a thing match a
+  question, the answer holds the one in force once, and the places the
+  others would have taken go to the next matches.
 - **Versions make a chain.** Each version names the one before it, and a
   word of the first is answered by the last. An event is replaced once: a
-  later event that names a version already replaced ends nothing.
-- **What you name must be stored already,** in the same scope. An event
-  that names something the engine does not hold replaces nothing, then or
-  later. `source_ns` in the reference names another source's object;
-  without it, the event's own source is meant. With `revision`, only that
-  revision is replaced; without it, every revision of the object that
+  later event that names a version already replaced ends nothing more.
+- **The order they arrive in does not matter.** A statement holds whenever
+  both events are stored. An event that arrives after one that names it is
+  replaced as it arrives. What is never stored is never replaced, and an
+  event that names it replaces nothing. An event that was erased says
+  nothing more.
+- **Name another source's object by its source.** `source_ns` in the
+  reference names it; without it, the event's own source is meant. The
+  object is always in the event's own scope.
+- **Name a revision, or the whole object.** With `revision`, only that
+  revision is replaced. Without it, every revision of the object that
   nothing has replaced yet.
 - **An editable record does this by itself.** A profile with
   `editable = true` admits the same `external_id` with new content as a
-  new revision of the record, and each edit replaces the version before
+  new revision of the record, and each version replaces the ones before
   it.
+- **An older version that arrives late does not end a newer one.** Where
+  the statement does not say which of two versions of one object is the
+  newer, the engine goes by the time the events are ordered by: the
+  source's own (`occurred_at`) where it gave one, and otherwise when each
+  arrived. That is every pair of versions of an editable record, and a
+  revision that names its own object without naming a revision of it. Give
+  a change feed's events their source's time, and a late older state is
+  replaced by the newer one already stored, not the other way round.
 - **It cannot be taken back.** Stored rows do not change. If a version was
   named by mistake, send its content again as a new event.
 - **Erasing the newer version does not bring the older back.** The engine
   keeps the two IDs, and the older version stays replaced.
+
+There are two ways to shape the versions of one thing, and they fail
+differently when a version never arrives:
+
+| | Each version its own object | One object, a revision for each version |
+|---|---|---|
+| The events | `external_id` differs for each; `revision_of` names the version before | one `external_id`, with a `revision` for each; `revision_of` names the object |
+| A version in between never arrives | the chain is broken there: nothing says the version before the gap was replaced | the next version to arrive replaces every earlier one |
+| What an admission reads | the one event named | every revision of the object, so name the revision before where an object has very many |
 
 A revision said only in words, such as "ignore my earlier note", is not
 this. That is for the [judge](#judging-how-memories-relate) to read.
@@ -598,6 +623,11 @@ bead's event key, and what a judge said of it:
   [Versions of one thing](#versions-of-one-thing). Ask with
   `include_ended` to see the old one too, marked `current: false`, and
   `revised: true` where its source replaced it.
+- **Places.** `limit` is how many places the answer has. A match that is
+  no longer current gives its place to what stands in for it, or to the
+  next match where that is already in the answer, so replaced versions do
+  not crowd out other things. With `include_ended` they take places as any
+  match does.
 - **Disputes.** A bead is `disputed` while the judge says another current
   statement contradicts it.
 - **Arrows.** Beads the judge related to the matches, up to `follow` steps
@@ -1146,13 +1176,22 @@ any size. 2.4.0 and 2.5.0 added none, so each runs on a 2.3.0 database as
 it is. A database created by a build from before 2.0.0 must be recreated,
 not migrated.
 
-Migration 6 adds the `revisions` table and the `revised_beads` view, and
-records what the events already stored say of
+Migration 6 adds the `revisions` table, the `revised_beads` view and two
+indexes on `events`, and records what the events already stored say of
 [their own versions](#versions-of-one-thing). It reads every live event
 that names one once, so it takes longer on a large store than the
-migrations before it. Afterwards a recall no longer returns a version its
+migrations before it: 21 seconds for 500,000 events of which 300,000 were
+versions of something. Afterwards a recall no longer returns a version its
 source replaced, and an export has `revision` records that a reader paging
-by `seq` meets as new. `bead_state` is unchanged.
+by `seq` meets as new. Every table, view and function that was there before
+is as it was, `bead_state` included, so what a host already reads or calls
+is untouched.
+
+The engine turns PostgreSQL's just-in-time compiler off for its own
+sessions (`SET jit = off`). On a server that has it on, which is the
+default where PostgreSQL was built with it, the engine's searches of a
+large store spent far longer compiling than running. Nothing else about
+the server changes, and other sessions keep their setting.
 
 The migration that adds vectors (4) needs no extension and changes nothing
 for an engine with no `[embedder]`. To compare vectors, install pgvector

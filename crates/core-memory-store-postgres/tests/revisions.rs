@@ -8,13 +8,15 @@
 
 mod common;
 
-use common::{World, crm, kind_of};
+use common::{World, crm, kind_of, tool_call};
 use core_memory_contract::{
-    BeadId, EventId, RecallAnswer, RecallFound, RecallVia, RecalledBead, SourceEvent,
+    AdmissionOutcome, BeadId, EventId, RecallAnswer, RecallFound, RecallVia, RecalledBead,
+    SourceEvent,
 };
 use core_memory_core::store::{Change, Store};
 use core_memory_core::{RecallQuery, ScopeGrants};
 use core_memory_store_postgres::testing::{TestDb, unique_name};
+use core_memory_store_postgres::{ConnectConfig, PostgresStore};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -245,23 +247,33 @@ fn versions_replaced_one_after_another_lead_to_the_last() {
 }
 
 #[test]
-fn only_what_is_named_and_stored_in_its_own_scope_is_replaced() {
+fn what_is_named_is_replaced_whichever_of_the_two_arrives_first() {
+    let mut w = World::new();
+    // What it names is not stored yet: nothing is replaced.
+    let (second, _) = one(&mut w, &revising("b", 5, "The plan, second draft.", "a"));
+    assert!(revisions(&w).is_empty());
+    // It arrives, late. The source had already said what replaces it.
+    let (first_draft, _) = one(&mut w, &first("a", 0, "The plan, first draft."));
+    assert_eq!(revisions(&w), [(second.0, first_draft.0)]);
+    let answer = w.store.recall(&ask("plan")).unwrap();
+    assert_eq!(told(&answer), [("The plan, second draft.".into(), "match")]);
+
+    // What is never stored replaces nothing and is replaced by nothing.
+    one(&mut w, &revising("d", 10, "The menu, second draft.", "c"));
+    assert_eq!(revisions(&w).len(), 1);
+    let answer = w.store.recall(&ask("menu")).unwrap();
+    assert!(answer.beads[0].current && !answer.beads[0].revised);
+}
+
+#[test]
+fn only_what_is_named_in_its_own_scope_and_source_is_replaced() {
     let mut w = World::new();
     w.db.connect()
         .batch_execute("SELECT core_memory.enroll_scope('other', 'w1')")
         .unwrap();
 
-    // What it names is not stored: nothing is replaced, then or when that
-    // arrives.
-    one(&mut w, &revising("b", 0, "The plan, second draft.", "a"));
-    assert!(revisions(&w).is_empty());
-    one(&mut w, &first("a", 5, "The plan, first draft."));
-    assert!(revisions(&w).is_empty());
-    let answer = w.store.recall(&ask("plan")).unwrap();
-    assert_eq!(answer.beads.len(), 2);
-    assert!(answer.beads.iter().all(|b| b.current && !b.revised));
-
-    // The same name in another scope is another object.
+    // The same name in another scope is another object, whichever comes
+    // first.
     one(
         &mut w,
         &event("other", "c", 10, "The budget, first figure.", json!({})),
@@ -269,6 +281,10 @@ fn only_what_is_named_and_stored_in_its_own_scope_is_replaced() {
     one(
         &mut w,
         &revising("d", 15, "The budget, second figure.", "c"),
+    );
+    one(
+        &mut w,
+        &event("other", "d", 16, "Their own second figure.", json!({})),
     );
     assert!(revisions(&w).is_empty());
 
@@ -599,36 +615,616 @@ fn a_revision_is_exported_in_its_place_whatever_became_of_its_events() {
 #[test]
 fn a_row_is_two_live_events_of_one_scope_and_is_never_changed() {
     let mut w = World::new();
+    w.db.connect()
+        .batch_execute("SELECT core_memory.enroll_scope('other', 'w1')")
+        .unwrap();
     let (a, _) = one(&mut w, &first("a", 0, "First."));
     let (b, _) = one(&mut w, &first("b", 5, "Second."));
+    let (elsewhere, _) = one(&mut w, &event("other", "x", 6, "Elsewhere.", json!({})));
     let mut client = w.db.connect();
     let insert = "INSERT INTO core_memory.revisions
                       (workspace_id, seq, scope, event_id, revises, created_at)
                   VALUES ('w1', $1, 'acme', $2, $3, now())";
-    // The earlier cannot revise the later, and nothing revises itself.
-    assert!(client.execute(insert, &[&900_i64, &a.0, &b.0]).is_err());
+    // Nothing revises itself, and nothing of another scope is revised.
     assert!(client.execute(insert, &[&901_i64, &a.0, &a.0]).is_err());
-    client.execute(insert, &[&902_i64, &b.0, &a.0]).unwrap();
+    assert!(
+        client
+            .execute(insert, &[&902_i64, &b.0, &elsewhere.0])
+            .is_err()
+    );
+    assert!(
+        client
+            .execute(insert, &[&903_i64, &elsewhere.0, &a.0])
+            .is_err()
+    );
+    // Either of two events may have arrived first.
+    client.execute(insert, &[&904_i64, &a.0, &b.0]).unwrap();
     // Replaced once.
     let (c, _) = one(&mut w, &first("c", 10, "Third."));
-    assert!(client.execute(insert, &[&903_i64, &c.0, &a.0]).is_err());
+    assert!(client.execute(insert, &[&905_i64, &c.0, &b.0]).is_err());
     for change in [
-        "UPDATE core_memory.revisions SET seq = 904",
+        "UPDATE core_memory.revisions SET seq = 906",
         "DELETE FROM core_memory.revisions",
         "TRUNCATE core_memory.revisions",
     ] {
         assert!(client.batch_execute(change).is_err(), "{change}");
     }
     // Nor for an event that is gone.
-    erase(&w, b);
-    assert!(client.execute(insert, &[&905_i64, &c.0, &b.0]).is_err());
+    erase(&w, a);
+    assert!(client.execute(insert, &[&907_i64, &c.0, &a.0]).is_err());
 }
 
-/// An event row as an engine before this version stored it. Only what the
-/// migration reads matters: the key, the order and what the source said.
+#[test]
+fn a_record_edited_hundreds_of_times_takes_one_place_and_leaves_the_rest_to_others() {
+    let mut w = World::new();
+    // Ten other things that hold one word of the question.
+    for n in 0..10 {
+        one(
+            &mut w,
+            &first(&format!("note-{n}"), n, &format!("Note {n} on the stage.")),
+        );
+    }
+    // One record, edited three hundred times. Every version but the last
+    // holds both words of the question, so the replaced versions are the
+    // three hundred best matches there are.
+    for n in 0..299 {
+        w.accept(&crm("opp-1", &format!("walrus stage {n}"), 100));
+    }
+    let (last, _) = w.accept(&crm("opp-1", "stage final", 100));
+    assert_eq!(w.count("SELECT count(*) FROM core_memory.revisions"), 299);
+
+    let started = std::time::Instant::now();
+    let answer = w.store.recall(&ask("walrus stage")).unwrap();
+    let took = started.elapsed();
+    // The record takes one place, with what it says now, and the other nine
+    // go to the notes: the places its old versions gave up are filled from
+    // further down. Read only as deep as the answer is long, this would be
+    // one bead.
+    assert_eq!(answer.beads.len(), 10);
+    assert!(answer.beads.iter().all(|b| b.current));
+    let of_the_record: Vec<&RecalledBead> = answer
+        .beads
+        .iter()
+        .filter(|b| {
+            b.event
+                .as_ref()
+                .is_some_and(|e| e.key.external_id == "opp-1")
+        })
+        .collect();
+    assert_eq!(of_the_record.len(), 1);
+    assert_eq!(
+        of_the_record[0].event.as_ref().map(|e| e.event_id),
+        Some(last),
+        "the version in force"
+    );
+    assert!(matches!(of_the_record[0].via, RecallVia::Successor { .. }));
+    assert_eq!(answer.beads[0].bead_id, of_the_record[0].bead_id);
+    assert_eq!(
+        answer
+            .beads
+            .iter()
+            .filter(|b| text(b).starts_with("Note"))
+            .count(),
+        9
+    );
+    // Every chain is read once, so three hundred versions cost about what
+    // three do.
+    assert!(took.as_secs() < 10, "recall took {took:?}");
+
+    // Asked for the ended ones too, they take the places, as any match
+    // does, and the version in force stands after the first of them.
+    let answer = w.store.recall(&ask_ended("walrus stage")).unwrap();
+    assert_eq!(answer.beads.iter().filter(|b| !b.current).count(), 10);
+    assert_eq!(answer.beads.len(), 11);
+    assert!(answer.beads[1].current);
+
+    // A smaller answer is the start of a larger one.
+    let ids = |limit: u32| -> Vec<Uuid> {
+        let mut query = ask("walrus stage");
+        query.limit = limit;
+        let mut store = w.db.store();
+        store
+            .recall(&query)
+            .unwrap()
+            .beads
+            .iter()
+            .map(|b| b.bead_id.0)
+            .collect()
+    };
+    let (five, eight) = (ids(5), ids(8));
+    assert_eq!(five.len(), 5);
+    assert_eq!(eight.len(), 8);
+    assert_eq!(eight[..5], five[..]);
+}
+
+/// Every order in which four things can arrive.
+fn orders() -> Vec<[usize; 4]> {
+    let mut all = Vec::new();
+    for a in 0..4 {
+        for b in 0..4 {
+            for c in 0..4 {
+                for d in 0..4 {
+                    let order = [a, b, c, d];
+                    let mut seen = order;
+                    seen.sort_unstable();
+                    if seen == [0, 1, 2, 3] {
+                        all.push(order);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(all.len(), 24);
+    all
+}
+
+/// The events among `ids` that nothing has replaced.
+fn in_force(w: &World, ids: &[EventId]) -> Vec<Uuid> {
+    let ids: Vec<Uuid> = ids.iter().map(|e| e.0).collect();
+    w.db.connect()
+        .query(
+            "SELECT e.event_id FROM core_memory.events AS e
+              WHERE e.event_id = ANY ($1)
+                AND NOT EXISTS (SELECT 1 FROM core_memory.revisions AS r
+                                 WHERE r.revises = e.event_id)",
+            &[&ids],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect()
+}
+
+#[test]
+fn the_same_versions_in_any_order_of_arrival_leave_the_last_one_in_force() {
+    let mut w = World::new();
+    for (n, order) in orders().into_iter().enumerate() {
+        // Four rounds of one report, each its own object naming the last.
+        let chained = [
+            first(&format!("c{n}-1"), 0, "Chained, round one."),
+            revising(
+                &format!("c{n}-2"),
+                5,
+                "Chained, round two.",
+                &format!("c{n}-1"),
+            ),
+            revising(
+                &format!("c{n}-3"),
+                10,
+                "Chained, round three.",
+                &format!("c{n}-2"),
+            ),
+            revising(
+                &format!("c{n}-4"),
+                15,
+                "Chained, round four.",
+                &format!("c{n}-3"),
+            ),
+        ];
+        // Four revisions of one object. The source numbers them, and every
+        // one after the first names the object.
+        let numbered: Vec<SourceEvent> = (0..4)
+            .map(|v: u32| {
+                let mut e = event(
+                    "acme",
+                    &format!("n{n}"),
+                    v * 5,
+                    &format!("Numbered, round {}.", v + 1),
+                    if v == 0 {
+                        json!({})
+                    } else {
+                        json!({"revision_of": {"external_id": format!("n{n}")}})
+                    },
+                );
+                e.revision = Some(format!("r{v}"));
+                e
+            })
+            .collect();
+        // Four states of one editable record, each dated by its source.
+        let record: Vec<SourceEvent> = (0..4)
+            .map(|v: u32| {
+                let mut e = crm(&format!("opp-{n}"), &format!("stage_{v}"), 100);
+                e.occurred_at = serde_json::from_value(json!({
+                    "at": format!("2026-10-26T12:{:02}:00Z", v * 5),
+                    "precision": "second"
+                }))
+                .unwrap();
+                e
+            })
+            .collect();
+
+        for (shape, versions) in [
+            ("chained", &chained[..]),
+            ("numbered", &numbered[..]),
+            ("record", &record[..]),
+        ] {
+            let mut ids = [EventId(Uuid::nil()); 4];
+            for at in order {
+                ids[at] = w.accept(&versions[at]).0;
+            }
+            assert_eq!(
+                in_force(&w, &ids),
+                [ids[3].0],
+                "{shape}, arriving in the order {order:?}"
+            );
+        }
+    }
+    // Nothing is replaced twice, and nothing replaces itself.
+    assert_eq!(
+        w.count("SELECT count(*) - count(DISTINCT revises) FROM core_memory.revisions"),
+        0
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.revisions"),
+        24 * 3 * 3
+    );
+}
+
+#[test]
+fn an_older_state_of_a_record_that_arrives_late_does_not_end_the_newer_one() {
+    let mut w = World::new();
+    let state = |stage: &str, minute: u32| {
+        let mut e = crm("opp-1", stage, 100);
+        e.occurred_at = serde_json::from_value(json!({
+            "at": format!("2026-10-26T12:{minute:02}:00Z"),
+            "precision": "second"
+        }))
+        .unwrap();
+        e
+    };
+    // A change feed delivers the newest state first and an older one after.
+    let (won, _) = w.accept(&state("closed_won", 30));
+    let (late, _) = w.accept(&state("negotiating", 10));
+    assert_eq!(revisions(&w), [(won.0, late.0)]);
+    let answer = w.store.recall(&ask("negotiating")).unwrap();
+    assert_eq!(answer.beads.len(), 1);
+    assert!(text(&answer.beads[0]).contains("closed_won"));
+
+    // One that falls between two already stored is replaced by the next.
+    let (middle, _) = w.accept(&state("proposal", 20));
+    assert_eq!(
+        revisions(&w),
+        [(won.0, late.0), (won.0, middle.0)],
+        "the newest replaces it; what it would have replaced is replaced already"
+    );
+    // And a newer one still replaces what was in force.
+    let (reopened, _) = w.accept(&state("reopened", 40));
+    assert_eq!(in_force(&w, &[won, late, middle, reopened]), [reopened.0]);
+}
+
+#[test]
+fn events_that_name_each_other_in_a_ring_do_not_all_end() {
+    let mut w = World::new();
+    // Two that name each other: the first stored stays.
+    let (a, _) = one(
+        &mut w,
+        &revising("a", 0, "A, which says it revises B.", "b"),
+    );
+    let (b, _) = one(
+        &mut w,
+        &revising("b", 5, "B, which says it revises A.", "a"),
+    );
+    assert_eq!(revisions(&w), [(a.0, b.0)]);
+    // Three in a ring: one stays in force.
+    let (p, _) = one(&mut w, &revising("p", 10, "P revises Q.", "q"));
+    let (q, _) = one(&mut w, &revising("q", 15, "Q revises R.", "r"));
+    let (r, _) = one(&mut w, &revising("r", 20, "R revises P.", "p"));
+    assert_eq!(in_force(&w, &[p, q, r]), [p.0]);
+    // An event that names itself replaces nothing.
+    one(&mut w, &revising("self", 25, "Names itself.", "self"));
+    assert_eq!(revisions(&w).len(), 3);
+    // A recall that meets a ring still ends.
+    let answer = w.store.recall(&ask("revises")).unwrap();
+    assert_eq!(answer.beads.len(), 2);
+    assert!(answer.beads.iter().all(|b| b.current));
+}
+
+#[test]
+fn a_version_that_never_arrived_breaks_a_chain_of_objects_but_not_one_object() {
+    let mut w = World::new();
+    // Each version its own object, naming the one before. The second never
+    // arrives, so nothing says the first was replaced.
+    let (c1, _) = one(&mut w, &first("c-1", 0, "Chained, round one."));
+    let (c3, _) = one(&mut w, &revising("c-3", 10, "Chained, round three.", "c-2"));
+    assert_eq!(in_force(&w, &[c1, c3]).len(), 2);
+
+    // One object with a revision for each version, each naming the object.
+    // The second never arrives, and the third still replaces the first.
+    let version = |revision: &str, minutes: u32, text: &str| {
+        let mut e = event(
+            "acme",
+            "report",
+            minutes,
+            text,
+            json!({"revision_of": {"external_id": "report"}}),
+        );
+        e.revision = Some(revision.into());
+        e
+    };
+    let (r1, _) = one(&mut w, &version("1", 0, "Report, round one."));
+    let (r3, _) = one(&mut w, &version("3", 10, "Report, round three."));
+    assert_eq!(in_force(&w, &[r1, r3]), [r3.0]);
+}
+
+#[test]
+fn a_later_revision_that_says_nothing_is_not_replaced_by_an_earlier_one_that_names_the_object() {
+    let mut w = World::new();
+    let version = |revision: &str, minutes: u32, names: bool| {
+        let mut e = event(
+            "acme",
+            "policy",
+            minutes,
+            &format!("Policy, revision {revision}."),
+            if names {
+                json!({"revision_of": {"external_id": "policy"}})
+            } else {
+                json!({})
+            },
+        );
+        e.revision = Some(revision.into());
+        e
+    };
+    let (r1, _) = one(&mut w, &version("1", 0, false));
+    let (r2, _) = one(&mut w, &version("2", 5, true));
+    // The third does not say it revises anything. The second, which named
+    // the object, replaces what came before it and not what came after.
+    let (r3, _) = one(&mut w, &version("3", 10, false));
+    assert_eq!(revisions(&w), [(r2.0, r1.0)]);
+    let mut current = in_force(&w, &[r1, r2, r3]);
+    current.sort();
+    let mut expected = [r2.0, r3.0];
+    expected.sort();
+    assert_eq!(current, expected);
+    // Named by its revision, a later one is replaced: the source said which.
+    let (fix, _) = one(
+        &mut w,
+        &event(
+            "acme",
+            "policy-fix",
+            1,
+            "Revision 3 was sent in error.",
+            json!({"revision_of": {"external_id": "policy", "revision": "3"}}),
+        ),
+    );
+    assert_eq!(revisions(&w), [(r2.0, r1.0), (fix.0, r3.0)]);
+}
+
+#[test]
+fn an_edit_that_also_names_another_object_replaces_both() {
+    let mut w = World::new();
+    let (note_event, _) = one(&mut w, &first("note", 0, "A note the record now covers."));
+    let (opened, _) = w.accept(&crm("opp-1", "open", 100));
+    let mut edit = crm("opp-1", "closed_won", 100);
+    edit.structure.revision_of = Some(core_memory_contract::ObjectRef {
+        source_ns: Some("floor".into()),
+        external_id: "note".into(),
+        revision: None,
+    });
+    let (won, _) = w.accept(&edit);
+    let mut rows = revisions(&w);
+    rows.sort();
+    let mut expected = [(won.0, note_event.0), (won.0, opened.0)];
+    expected.sort();
+    assert_eq!(rows, expected);
+}
+
+#[test]
+fn a_tool_call_is_replaced_whole_and_stands_in_whole() {
+    let mut w = World::new();
+    let (first_call, _) = w.accept(&tool_call(
+        "call-1",
+        "search",
+        json!({"q": "walrus"}),
+        "nothing found",
+        None,
+    ));
+    let mut again = tool_call(
+        "call-2",
+        "search",
+        json!({"q": "otters"}),
+        "three pages",
+        None,
+    );
+    again.structure.revision_of = Some(core_memory_contract::ObjectRef {
+        source_ns: None,
+        external_id: "call-1".into(),
+        revision: None,
+    });
+    let (second_call, _) = w.accept(&again);
+    assert_eq!(revisions(&w), [(second_call.0, first_call.0)]);
+    // A tool call is one bead, with its event's ID.
+    let answer = w.store.recall(&ask("walrus")).unwrap();
+    assert_eq!(answer.beads.len(), 1);
+    assert_eq!(answer.beads[0].bead_id, BeadId(second_call.0));
+    assert_eq!(
+        answer.beads[0].via,
+        RecallVia::Successor {
+            of: BeadId(first_call.0)
+        }
+    );
+    // A message that replaces a tool call stands in with its first chunk.
+    let (note_event, note_bead) = one(&mut w, &revising("n", 30, "Searched by hand.", "call-2"));
+    let mut by_hand = revising("n", 30, "Searched by hand.", "call-2");
+    by_hand.structure.revision_of.as_mut().unwrap().source_ns = Some("agent/session-1".into());
+    by_hand.external_id = "n2".into();
+    let (named, named_bead) = one(&mut w, &by_hand);
+    // The first named its own source, where no such call is.
+    assert!(
+        revisions(&w)
+            .iter()
+            .all(|(later, _)| *later != note_event.0)
+    );
+    assert!(revisions(&w).contains(&(named.0, second_call.0)));
+    let answer = w.store.recall(&ask("walrus")).unwrap();
+    assert_eq!(answer.beads.len(), 1);
+    assert_eq!(answer.beads[0].bead_id, named_bead);
+    let _ = note_bead;
+}
+
+#[test]
+fn two_revisions_of_one_event_admitted_at_once_replace_it_once() {
+    let mut w = World::new();
+    let (original, _) = one(&mut w, &first("doc", 0, "The original."));
+    let versions = [
+        revising("doc-a", 5, "One revision.", "doc"),
+        revising("doc-b", 6, "Another revision.", "doc"),
+    ];
+    let (db, engine) = (&w.db, &w.engine);
+    let outcomes: Vec<AdmissionOutcome> = std::thread::scope(|s| {
+        let running: Vec<_> = versions
+            .iter()
+            .map(|event| {
+                s.spawn(move || {
+                    let mut store = db.store();
+                    engine.admit(&mut store, &ScopeGrants::All, event).unwrap()
+                })
+            })
+            .collect();
+        running.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| matches!(o, AdmissionOutcome::Accepted { .. })),
+        "{outcomes:?}"
+    );
+    // Both are stored. One of them replaced the original, and both stand.
+    let rows = revisions(&w);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, original.0);
+    let answer = w.store.recall(&ask("revision")).unwrap();
+    assert_eq!(answer.beads.len(), 2);
+    assert!(answer.beads.iter().all(|b| b.current));
+}
+
+/// Everything a host can see of the tables, views and functions of
+/// `core_memory` named in `names`: columns, rules, rights and definitions.
+fn fingerprint(client: &mut postgres::Client, names: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (what, sql) in [
+        (
+            "column",
+            "SELECT c.relname || '.' || a.attname || ' ' ||
+                    pg_catalog.format_type(a.atttypid, a.atttypmod) || ' ' || a.attnotnull::text
+                    || ' ' || coalesce(a.attstattarget::text, 'default')
+               FROM pg_catalog.pg_attribute AS a
+               JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
+              WHERE c.relnamespace = 'core_memory'::regnamespace AND a.attnum > 0
+                AND NOT a.attisdropped AND c.relkind IN ('r', 'v') AND c.relname = ANY ($1)",
+        ),
+        (
+            "relation",
+            "SELECT c.relname || ' ' || c.relkind::text || ' ' || c.relrowsecurity::text || ' '
+                    || coalesce(c.reloptions::text, '') || ' ' || coalesce(c.relacl::text, '')
+                    || ' ' || CASE WHEN c.relkind = 'v'
+                                   THEN pg_catalog.pg_get_viewdef(c.oid) ELSE '' END
+               FROM pg_catalog.pg_class AS c
+              WHERE c.relnamespace = 'core_memory'::regnamespace
+                AND c.relkind IN ('r', 'v') AND c.relname = ANY ($1)",
+        ),
+        (
+            "constraint",
+            "SELECT c.relname || ' ' || k.conname || ' ' || pg_catalog.pg_get_constraintdef(k.oid)
+               FROM pg_catalog.pg_constraint AS k
+               JOIN pg_catalog.pg_class AS c ON c.oid = k.conrelid
+              WHERE c.relnamespace = 'core_memory'::regnamespace AND c.relname = ANY ($1)",
+        ),
+        (
+            "trigger",
+            "SELECT c.relname || ' ' || pg_catalog.pg_get_triggerdef(t.oid)
+               FROM pg_catalog.pg_trigger AS t
+               JOIN pg_catalog.pg_class AS c ON c.oid = t.tgrelid
+              WHERE c.relnamespace = 'core_memory'::regnamespace AND NOT t.tgisinternal
+                AND c.relname = ANY ($1)",
+        ),
+        (
+            "policy",
+            "SELECT p.tablename || ' ' || p.policyname || ' ' || p.roles::text || ' ' || p.cmd
+                    || ' ' || coalesce(p.qual, '') || ' ' || coalesce(p.with_check, '')
+               FROM pg_catalog.pg_policies AS p
+              WHERE p.schemaname = 'core_memory' AND p.tablename = ANY ($1)",
+        ),
+        (
+            "function",
+            "SELECT p.proname || ' ' || pg_catalog.pg_get_functiondef(p.oid) || ' '
+                    || coalesce(p.proacl::text, '')
+               FROM pg_catalog.pg_proc AS p
+              WHERE p.pronamespace = 'core_memory'::regnamespace AND p.proname = ANY ($1)",
+        ),
+    ] {
+        for row in client.query(sql, &[&names]).unwrap() {
+            out.push(format!("{what} {}", row.get::<_, String>(0)));
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn the_migration_changes_nothing_that_was_there_before_it() {
+    let db = TestDb::create_at(5);
+    let mut client = db.connect();
+    let names: Vec<String> = client
+        .query(
+            "SELECT c.relname::text FROM pg_catalog.pg_class AS c
+              WHERE c.relnamespace = 'core_memory'::regnamespace AND c.relkind IN ('r', 'v')
+             UNION
+             SELECT p.proname::text FROM pg_catalog.pg_proc AS p
+              WHERE p.pronamespace = 'core_memory'::regnamespace",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(names.contains(&"bead_state".to_string()));
+    let before = fingerprint(&mut client, &names);
+    assert!(before.len() > 200, "{}", before.len());
+
+    db.migrate();
+
+    // Every table, view and function a host could already read or call is
+    // as it was: its columns, its rules, its rights, its definition. What
+    // version 6 adds is beside them.
+    assert_eq!(fingerprint(&mut client, &names), before);
+    let added: Vec<String> = client
+        .query(
+            "SELECT c.relname::text FROM pg_catalog.pg_class AS c
+              WHERE c.relnamespace = 'core_memory'::regnamespace AND c.relkind IN ('r', 'v')
+                AND NOT c.relname = ANY ($1)
+              ORDER BY 1",
+            &[&names],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(added, ["revised_beads", "revisions"]);
+    // One index is added to a table that was there, and nothing else.
+    let indexes: Vec<String> = client
+        .query(
+            "SELECT indexname::text FROM pg_catalog.pg_indexes
+              WHERE schemaname = 'core_memory' AND tablename = 'events' ORDER BY 1",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(
+        indexes.contains(&"events_revision_of_idx".to_string()),
+        "{indexes:?}"
+    );
+}
+
+/// An event row as an engine before this version stored it, dated `hour`
+/// hours into a day. Only what the migration reads matters: the key, the
+/// order, the time and what the source said.
+#[allow(clippy::too_many_arguments)]
 fn stored(
     client: &mut postgres::Client,
     seq: i64,
+    hour: i32,
     scope: &str,
     external_id: &str,
     revision: Option<&str>,
@@ -645,7 +1241,9 @@ fn stored(
                  chunk_count, time_at, time_basis, captured_at, seq)
              VALUES ($1::uuid, 'w1', $2, 'live', 'floor', $3, $4, $5,
                      sha256($1::uuid::text::bytea), sha256($1::uuid::text::bytea), $6,
-                     'p', 1, 'c', 1, sha256('c'), 1, now(), 'captured', now(), $7)",
+                     'p', 1, 'c', 1, sha256('c'), 1,
+                     '2026-10-01T00:00:00Z'::timestamptz + make_interval(hours => $8),
+                     'source', now(), $7)",
             &[
                 &id,
                 &scope,
@@ -654,6 +1252,7 @@ fn stored(
                 &engine_assigned,
                 &postgres::types::Json(json!({"structure": structure})),
                 &seq,
+                &hour,
             ],
         )
         .unwrap();
@@ -675,41 +1274,38 @@ fn the_migration_records_what_stored_events_already_say() {
         )
         .unwrap();
     let names = |of: &str| json!({"revision_of": {"external_id": of}});
+    let c = &mut client;
     // Four rounds of one report, each naming the last.
-    let v1 = stored(&mut client, 1, "acme", "qa-1", None, false, json!({}));
-    let v2 = stored(&mut client, 2, "acme", "qa-2", None, false, names("qa-1"));
-    let v3 = stored(&mut client, 3, "acme", "qa-3", None, false, names("qa-2"));
-    let v4 = stored(&mut client, 4, "acme", "qa-4", None, false, names("qa-3"));
-    // One that names a version already replaced, one that names what came
-    // after it, and one that names another scope's object.
-    stored(&mut client, 5, "acme", "qa-5", None, false, names("qa-1"));
-    stored(&mut client, 6, "acme", "early", None, false, names("late"));
-    stored(&mut client, 7, "acme", "late", None, false, json!({}));
-    stored(&mut client, 8, "other", "theirs", None, false, json!({}));
-    stored(&mut client, 9, "acme", "ours", None, false, names("theirs"));
+    let v1 = stored(c, 1, 1, "acme", "qa-1", None, false, json!({}));
+    let v2 = stored(c, 2, 2, "acme", "qa-2", None, false, names("qa-1"));
+    let v3 = stored(c, 3, 3, "acme", "qa-3", None, false, names("qa-2"));
+    let v4 = stored(c, 4, 4, "acme", "qa-4", None, false, names("qa-3"));
+    // One that names a version already replaced.
+    stored(c, 5, 5, "acme", "qa-5", None, false, names("qa-1"));
+    // One that arrived before what it names.
+    let early = stored(c, 6, 7, "acme", "early", None, false, names("late"));
+    let late = stored(c, 7, 6, "acme", "late", None, false, json!({}));
+    // One that names another scope's object.
+    stored(c, 8, 8, "other", "theirs", None, false, json!({}));
+    stored(c, 9, 9, "acme", "ours", None, false, names("theirs"));
     // An editable record and two edits of it.
-    let r1 = stored(&mut client, 10, "acme", "opp", None, false, json!({}));
-    let r2 = stored(
-        &mut client,
-        11,
-        "acme",
-        "opp",
-        Some("cm-a"),
-        true,
-        json!({}),
-    );
-    let r3 = stored(
-        &mut client,
-        12,
-        "acme",
-        "opp",
-        Some("cm-b"),
-        true,
-        json!({}),
-    );
+    let r1 = stored(c, 10, 10, "acme", "opp", None, false, json!({}));
+    let r2 = stored(c, 11, 11, "acme", "opp", Some("cm-a"), true, json!({}));
+    let r3 = stored(c, 12, 12, "acme", "opp", Some("cm-b"), true, json!({}));
     // One whose earlier version was erased before the upgrade.
-    let gone = stored(&mut client, 13, "acme", "gone", None, false, json!({}));
-    stored(&mut client, 14, "acme", "after", None, false, names("gone"));
+    let gone = stored(c, 13, 13, "acme", "gone", None, false, json!({}));
+    stored(c, 14, 14, "acme", "after", None, false, names("gone"));
+    // An editable record whose older state arrived after its newer one.
+    let newer = stored(c, 15, 20, "acme", "cdc", None, false, json!({}));
+    let older = stored(c, 16, 19, "acme", "cdc", Some("cm-c"), true, json!({}));
+    // Two revisions of one object that both name it: the later in time
+    // replaces the earlier, though it arrived first.
+    let plain = stored(c, 17, 21, "acme", "doc", Some("1"), false, json!({}));
+    let third = stored(c, 18, 23, "acme", "doc", Some("3"), false, names("doc"));
+    let second = stored(c, 19, 22, "acme", "doc", Some("2"), false, names("doc"));
+    // Two that name each other: one of them stays.
+    let ring_a = stored(c, 20, 24, "acme", "ring-a", None, false, names("ring-b"));
+    let ring_b = stored(c, 21, 25, "acme", "ring-b", None, false, names("ring-a"));
     client
         .execute(
             "SELECT core_memory.erase_event($1, 'user_request', 'test')",
@@ -732,23 +1328,45 @@ fn the_migration_records_what_stored_events_already_say() {
         .iter()
         .map(|r| (r.get(0), r.get(1), r.get(2)))
         .collect();
-    // In the order the events were admitted, numbered from the counter as
-    // it stood, so a reader that pages by seq meets them as new.
-    assert_eq!(
-        rows,
-        [
-            (before + 1, v2, v1),
-            (before + 2, v3, v2),
-            (before + 3, v4, v3),
-            (before + 4, r2, r1),
-            (before + 5, r3, r2),
-        ]
-    );
+    // Numbered from the counter as it stood, so a reader that pages by seq
+    // meets them as new: the editable records first, then what each event
+    // names, in the order the events were admitted.
+    let expected = [
+        (r2, r1),
+        (r3, r2),
+        (newer, older),
+        (v2, v1),
+        (v3, v2),
+        (v4, v3),
+        (early, late),
+        (third, plain),
+        (third, second),
+        (ring_a, ring_b),
+    ];
+    let numbered: Vec<(i64, Uuid, Uuid)> = expected
+        .iter()
+        .zip(1..)
+        .map(|((later, earlier), n)| (before + n, *later, *earlier))
+        .collect();
+    assert_eq!(rows, numbered);
     let after: i64 = client
         .query_one("SELECT last_seq FROM core_memory.workspace_seq", &[])
         .unwrap()
         .get(0);
-    assert_eq!(after, before + 5);
+    // One step of the counter for the workspace, for all of them.
+    assert_eq!(after, before + expected.len() as i64);
+    // Nothing of the migration's own is left behind.
+    assert_eq!(
+        client
+            .query_one(
+                "SELECT count(*) FROM pg_class WHERE relname = 'cm_revisions_found'",
+                &[]
+            )
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    let _ = ring_b;
     // A second run of the migrations finds nothing to do.
     db.migrate();
     assert_eq!(
@@ -756,6 +1374,79 @@ fn the_migration_records_what_stored_events_already_say() {
             .query_one("SELECT count(*) FROM core_memory.revisions", &[])
             .unwrap()
             .get::<_, i64>(0),
-        5
+        expected.len() as i64
     );
+}
+
+#[test]
+fn a_database_owner_that_is_no_superuser_migrates_a_store_that_holds_revisions() {
+    // Any migrated database in the cluster means the engine's roles exist.
+    let _existing = TestDb::create();
+    let db = TestDb::create_empty();
+    let role = unique_name("cm_t_owner");
+    let mut admin = db.connect();
+    let name: String = admin
+        .query_one("SELECT quote_ident(current_database())", &[])
+        .unwrap()
+        .get(0);
+    admin
+        .batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN PASSWORD 'synthetic';
+             ALTER DATABASE {name} OWNER TO {role};"
+        ))
+        .unwrap();
+    let (scheme, rest) = db.url.split_once("://").unwrap();
+    let (_, host) = rest.split_once('@').unwrap();
+    let url = format!("{scheme}://{role}:synthetic@{host}");
+    {
+        // The owner builds the store as version 5 left it, and fills it.
+        let mut owner = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        core_memory_store_postgres::testing::migrate_to(&mut owner, 5);
+        owner
+            .batch_execute(
+                "RESET ALL;
+                 INSERT INTO core_memory.workspaces (workspace_id, id_key, created_at)
+                 VALUES ('w1', decode(repeat('07', 32), 'hex'), clock_timestamp());
+                 INSERT INTO core_memory.workspace_seq (workspace_id, last_seq)
+                 VALUES ('w1', 10);
+                 SELECT core_memory.enroll_scope('acme', 'w1');",
+            )
+            .unwrap();
+        let names = |of: &str| json!({"revision_of": {"external_id": of}});
+        let v1 = stored(&mut owner, 1, 1, "acme", "qa-1", None, false, json!({}));
+        let v2 = stored(&mut owner, 2, 2, "acme", "qa-2", None, false, names("qa-1"));
+        let r1 = stored(&mut owner, 3, 3, "acme", "opp", None, false, json!({}));
+        let r2 = stored(
+            &mut owner,
+            4,
+            4,
+            "acme",
+            "opp",
+            Some("cm-a"),
+            true,
+            json!({}),
+        );
+        drop(owner);
+
+        // The same role upgrades it. It owns the tables, and nothing more.
+        let mut store = PostgresStore::new(&ConnectConfig::new(url.clone())).unwrap();
+        let report = store.migrate().unwrap();
+        assert_eq!((report.from, report.to), (5, 6));
+        let rows: Vec<(i64, Uuid, Uuid)> = admin
+            .query(
+                "SELECT seq, event_id, revises FROM core_memory.revisions ORDER BY seq",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect();
+        assert_eq!(rows, [(11, r2, r1), (12, v2, v1)]);
+    }
+    // Hand the database back so the role can be dropped.
+    admin
+        .batch_execute(&format!(
+            "REASSIGN OWNED BY {role} TO CURRENT_USER; DROP OWNED BY {role}; DROP ROLE {role};"
+        ))
+        .unwrap();
 }

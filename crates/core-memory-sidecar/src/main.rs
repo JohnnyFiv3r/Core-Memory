@@ -141,7 +141,8 @@ enum Command {
         /// Only this scope. Repeat it for more. Without it, every scope.
         #[arg(long = "scope", allow_hyphen_values = true)]
         scopes: Vec<String>,
-        /// Most matches, from 1 to 50.
+        /// Most matches, from 1 to 50. One that is no longer current gives
+        /// its place to what replaced it, or to the next match
         #[arg(long, default_value_t = RECALL_DEFAULT_LIMIT)]
         limit: u32,
         /// Steps to take along the judge's arrows from each match, from 0

@@ -213,8 +213,10 @@ table events
   trigger events_no_delete BEFORE DELETE FOR EACH ROW EXECUTE FUNCTION core_memory.refuse_change()
   trigger events_no_truncate BEFORE TRUNCATE FOR EACH STATEMENT EXECUTE FUNCTION core_memory.refuse_change()
   trigger events_only_erase BEFORE UPDATE FOR EACH ROW EXECUTE FUNCTION core_memory.events_only_erase()
+  index events_edits_idx (scope, ((source_ns || ''::text) || external_id), time_at, seq) partial
   index events_key_idx (scope, source_ns, external_id) partial
   primary key events_pkey (event_id)
+  index events_revision_of_idx (scope, (info #>> '{structure,revision_of,external_id}'::text[])) partial
   index events_scope_order_idx (scope, seq)
   unique events_workspace_id_seq_key (workspace_id, seq)
 

@@ -61,7 +61,10 @@ pub struct RecallRequest {
     /// from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<String>>,
-    /// Most matches to return, from 1 to 50. 10 if not given.
+    /// Most matches to return, from 1 to 50. 10 if not given. A match
+    /// that is no longer current gives its place to what stands in for it,
+    /// or to the next match where that is in the answer already, unless
+    /// `include_ended` asks for such matches too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
     /// Steps to take along the judge's arrows from each match, from 0 to 2.

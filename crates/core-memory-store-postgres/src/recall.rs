@@ -50,8 +50,6 @@ const QUERY: &str =
 /// operator.
 const STEMS: &str = "pg_catalog.tsvector_to_array(pg_catalog.to_tsvector(\
                      'pg_catalog.english'::pg_catalog.regconfig, $1))";
-/// Arrows that end the currency of the bead they point at.
-const ENDING: &str = "(SELECT a.arrow FROM core_memory.arrows AS a WHERE a.ends_currency)";
 /// Arrows that say two beads cannot both hold.
 const DISPUTING: &str = "(SELECT a.arrow FROM core_memory.arrows AS a WHERE a.disputes)";
 
@@ -64,11 +62,16 @@ const DISPUTING: &str = "(SELECT a.arrow FROM core_memory.arrows AS a WHERE a.di
 /// stands in the place of one of them is the new version's chunk of the
 /// same number, or its first bead where it has no such chunk. A judge's
 /// arrow names the very statement, so it is taken first where both hold.
+///
+/// The arrows that end a bead are written out, as the index of the one edge
+/// that may end a bead names them (`edges_ended_once_idx`), so that each
+/// step along a chain is one probe of that index. A test holds the list to
+/// the directory's flags.
 fn ender_of(bead: &str) -> String {
     format!(
         "coalesce(
              (SELECT x.from_bead FROM core_memory.edges AS x
-               WHERE x.to_bead = {bead}.bead_id AND x.arrow IN {ENDING}),
+               WHERE x.to_bead = {bead}.bead_id AND x.arrow IN ('repl', 'withdraws')),
              (SELECT n.bead_id
                 FROM core_memory.revisions AS rv
                 JOIN core_memory.beads AS n
@@ -509,11 +512,7 @@ impl PostgresStore {
             (Search::Words, _) => (None, RecallMeaning::NotAsked),
             (_, MeaningLeg::Without(why)) => (None, *why),
             (_, MeaningLeg::Vector(question)) => {
-                let depth = match query.search {
-                    Search::Meaning => i64::from(query.limit),
-                    Search::Both | Search::Words => fused_depth(),
-                };
-                match nearest(&mut tx, question, &scopes, &None, depth, limits)? {
+                match nearest(&mut tx, question, &scopes, &None, fused_depth(), limits)? {
                     Near::Found(near) => {
                         reached = Some(compared(&mut tx, question, &scopes, &None)?);
                         (Some(near), RecallMeaning::Used)
@@ -545,20 +544,16 @@ impl PostgresStore {
             return answer(tx, query, &scopes, hits, said);
         }
 
-        // By the words. Put together with a search by meaning, the words
-        // give as many matches as that search did, whatever the answer
-        // holds; alone, as many as it holds.
-        let depth = match near {
-            Some(_) => fused_depth(),
-            None => i64::from(query.limit),
-        };
+        // By the words, as deep as a search by meaning is read, whatever
+        // the answer holds: a match that is no longer current gives up its
+        // place, and the next match takes it.
         let asked = worded(
             &mut tx,
             &query.query,
             query.matching,
             &scopes,
             &None,
-            depth,
+            fused_depth(),
             limits,
         )?;
         let (words, worded) = match asked {
@@ -579,8 +574,8 @@ impl PostgresStore {
                 };
                 return Ok(empty(found, said));
             }
-            (Some(words), Some(near)) => fuse(&words, &near, query.limit as usize),
-            (None, Some(near)) => fuse(&[], &near, query.limit as usize),
+            (Some(words), Some(near)) => fuse(&words, &near, usize::MAX),
+            (None, Some(near)) => fuse(&[], &near, usize::MAX),
             (Some(words), None) => words
                 .iter()
                 .map(|(bead, rank)| Hit {
@@ -709,9 +704,16 @@ impl PostgresStore {
     }
 }
 
-/// The answer that `hits`, best first, make: each match, what stands in
-/// the place of one that is no longer current, what a judge related to
-/// them, and the arrows between all of them.
+/// The answer that `hits` make: the matches, best first and deeper than the
+/// answer is long, of which the first `limit` places are filled; what stands
+/// in the place of a match that is no longer current; what a judge related
+/// to them; and the arrows between all of them.
+///
+/// A match that is no longer current takes no place unless the caller asked
+/// for such matches. What now stands in its place takes it, and where that
+/// is already in the answer, or is gone, the place goes to the next match.
+/// So an object with many replaced versions, or a statement replaced many
+/// times, takes one place and not the whole answer.
 fn answer(
     mut tx: Transaction<'_>,
     query: &RecallQuery,
@@ -722,62 +724,89 @@ fn answer(
     if hits.is_empty() {
         return Ok(empty(RecallFound::NoMatch, said));
     }
-    let matched = hits;
-    let ids: Vec<Uuid> = matched.iter().map(|hit| hit.bead).collect();
+    let limit = query.limit as usize;
+    // Asked for, a match that is no longer current takes a place as any
+    // other, so the matches are the first `limit` and no more are read.
+    let matched: &[Hit] = if query.include_ended {
+        &hits[..hits.len().min(limit)]
+    } else {
+        &hits
+    };
+    // The matches the answer is sure to hold if they are current: what
+    // stands in the place of an ended match and is one of these is listed
+    // as the match it is, where it ranks.
+    let first: BTreeSet<Uuid> = matched.iter().take(limit).map(|hit| hit.bead).collect();
 
-    // The bead that ended each match that is no longer current: by a
-    // judge's arrow, or in the version its source replaced it with.
-    let enders: BTreeMap<Uuid, Uuid> = tx
-        .query(
-            &format!(
-                "SELECT b.bead_id, e.bead
-                   FROM core_memory.beads AS b
-                   CROSS JOIN LATERAL (SELECT {ender} AS bead) AS e
-                  WHERE b.bead_id = ANY ($1) AND e.bead IS NOT NULL",
-                ender = ender_of("b")
-            ),
-            &[&ids],
-        )
-        .map_err(backend)?
-        .iter()
-        .map(|r| (r.get(0), r.get(1)))
-        .collect();
-    let ended: Vec<Uuid> = ids
-        .iter()
-        .copied()
-        .filter(|id| enders.contains_key(id))
-        .collect();
-    let heads = successors(&mut tx, &ended, scopes)?;
-
-    // Matches, best first, each followed by what now stands in its
-    // place.
     let mut placed: Vec<Placed> = Vec::new();
     let mut seen: BTreeSet<Uuid> = BTreeSet::new();
-    let matched_ids: BTreeSet<Uuid> = ids.iter().copied().collect();
-    for Hit {
-        bead,
-        rank,
-        by,
-        distance,
-    } in &matched
-    {
-        if (!enders.contains_key(bead) || query.include_ended) && seen.insert(*bead) {
-            placed.push(Placed {
-                bead: *bead,
-                via: RecallVia::Match {
-                    rank: *rank,
-                    by: *by,
-                    distance: *distance,
-                },
-            });
-        }
-        if let Some(head) = heads.get(bead) {
-            // A successor that matched too is listed as a match.
-            if !matched_ids.contains(head) && seen.insert(*head) {
+    let mut ended: Vec<Uuid> = Vec::new();
+    let mut chains = Chains::default();
+    let mut next = 0;
+    while next < matched.len() && (query.include_ended || placed.len() < limit) {
+        // The first `limit` matches fill the answer unless some are no
+        // longer current, and most answers end there. Places left after
+        // that are filled from all the rest at once: a run of replaced
+        // versions, however long, is then read in one step, and each of its
+        // chains once.
+        let wanted = if next == 0 { limit } else { matched.len() };
+        let window = &matched[next..matched.len().min(next + wanted)];
+        next += window.len();
+        let ids: Vec<Uuid> = window.iter().map(|hit| hit.bead).collect();
+
+        // The bead that ended each match that is no longer current: by a
+        // judge's arrow, or in the version its source replaced it with.
+        let enders: BTreeSet<Uuid> = tx
+            .query(
+                &format!(
+                    "SELECT b.bead_id
+                       FROM core_memory.beads AS b
+                      WHERE b.bead_id = ANY ($1) AND {ender} IS NOT NULL",
+                    ender = ender_of("b")
+                ),
+                &[&ids],
+            )
+            .map_err(backend)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let over: Vec<Uuid> = ids
+            .iter()
+            .copied()
+            .filter(|id| enders.contains(id))
+            .collect();
+        let heads = successors(&mut tx, &over, scopes, &mut chains)?;
+        ended.extend(&over);
+
+        // Matches, best first, each followed by what now stands in its
+        // place.
+        for Hit {
+            bead,
+            rank,
+            by,
+            distance,
+        } in window
+        {
+            if !query.include_ended && placed.len() >= limit {
+                break;
+            }
+            if (!enders.contains(bead) || query.include_ended) && seen.insert(*bead) {
                 placed.push(Placed {
-                    bead: *head,
-                    via: RecallVia::Successor { of: BeadId(*bead) },
+                    bead: *bead,
+                    via: RecallVia::Match {
+                        rank: *rank,
+                        by: *by,
+                        distance: *distance,
+                    },
                 });
+            }
+            if let Some(head) = heads.get(bead) {
+                // A successor that matched too is listed as a match.
+                if !first.contains(head) && seen.insert(*head) {
+                    placed.push(Placed {
+                        bead: *head,
+                        via: RecallVia::Successor { of: BeadId(*bead) },
+                    });
+                }
             }
         }
     }
@@ -897,47 +926,101 @@ fn to_i32_steps(follow: u32) -> i32 {
     i32::try_from(follow).unwrap_or(i32::MAX)
 }
 
+/// What one answer has learned of the chains it met, so that no bead of a
+/// chain is read twice in making it.
+#[derive(Default)]
+struct Chains {
+    /// The end of the chain each bead is on.
+    ends: BTreeMap<Uuid, Uuid>,
+    /// The beads that are live and in a scope the caller may recall from.
+    given: BTreeSet<Uuid>,
+}
+
 /// For each ended bead, the current end of the chain that ended it, when
 /// that bead is live and in a scope the caller may recall from. A chain
 /// never branches, so it has one end. A step of it is a judge's arrow or a
 /// source's revision: a version replaced three times over leads to the
 /// fourth.
+///
+/// Each bead of a chain is read once, however many of the ended beads lead
+/// through it: an object with a thousand versions, every one of them a
+/// match, costs a thousand steps and not half a million.
 fn successors(
     tx: &mut Transaction<'_>,
     ended: &[Uuid],
     scopes: &Option<Vec<String>>,
+    chains: &mut Chains,
 ) -> Result<BTreeMap<Uuid, Uuid>, StoreError> {
-    if ended.is_empty() {
-        return Ok(BTreeMap::new());
+    let unread: Vec<Uuid> = ended
+        .iter()
+        .copied()
+        .filter(|bead| !chains.ends.contains_key(bead))
+        .collect();
+    if !unread.is_empty() {
+        let rows = tx
+            .query(
+                &format!(
+                    "WITH RECURSIVE reach (bead, ender) AS (
+                         SELECT c.bead_id, e.bead
+                           FROM core_memory.beads AS c
+                           CROSS JOIN LATERAL (SELECT {ender} AS bead) AS e
+                          WHERE c.bead_id = ANY ($1)
+                       UNION
+                         SELECT c.bead_id, e.bead
+                           FROM reach
+                           JOIN core_memory.beads AS c ON c.bead_id = reach.ender
+                           CROSS JOIN LATERAL (SELECT {ender} AS bead) AS e
+                     )
+                     SELECT r.bead, r.ender,
+                            b.state = 'live' AND ($2::text[] IS NULL OR b.scope = ANY ($2))
+                       FROM reach AS r
+                       JOIN core_memory.beads AS b ON b.bead_id = r.bead",
+                    ender = ender_of("c")
+                ),
+                &[&unread, scopes],
+            )
+            .map_err(backend)?;
+        // Where each bead leads, and whether it may be given.
+        let mut onward: BTreeMap<Uuid, Option<Uuid>> = BTreeMap::new();
+        for row in &rows {
+            let bead: Uuid = row.get(0);
+            onward.insert(bead, row.get(1));
+            if row.get::<_, bool>(2) {
+                chains.given.insert(bead);
+            }
+        }
+        // The end of each bead's chain, found once for every bead on the
+        // way.
+        for start in &unread {
+            let mut path = vec![*start];
+            let mut on_path: BTreeSet<Uuid> = BTreeSet::from([*start]);
+            let mut at = *start;
+            let end = loop {
+                if let Some(known) = chains.ends.get(&at) {
+                    break *known;
+                }
+                match onward.get(&at).copied().flatten() {
+                    // A ring has no end. The engine writes none; a walk that
+                    // met one would otherwise never stop.
+                    Some(next) if on_path.insert(next) => {
+                        path.push(next);
+                        at = next;
+                    }
+                    _ => break at,
+                }
+            };
+            for bead in path {
+                chains.ends.insert(bead, end);
+            }
+        }
     }
-    let rows = tx
-        .query(
-            &format!(
-                "WITH RECURSIVE chain (start, bead, depth) AS (
-                     SELECT s, s, 0 FROM pg_catalog.unnest($1::uuid[]) AS s
-                   UNION ALL
-                     SELECT chain.start, e.bead, chain.depth + 1
-                       FROM chain
-                       JOIN core_memory.beads AS c ON c.bead_id = chain.bead
-                       CROSS JOIN LATERAL (SELECT {ender} AS bead) AS e
-                      WHERE e.bead IS NOT NULL AND chain.depth < 100000
-                 ),
-                 ends AS (
-                     SELECT DISTINCT ON (chain.start) chain.start, chain.bead
-                       FROM chain
-                      ORDER BY chain.start, chain.depth DESC
-                 )
-                 SELECT ends.start, ends.bead
-                   FROM ends
-                   JOIN core_memory.beads AS b ON b.bead_id = ends.bead
-                  WHERE b.state = 'live' AND ends.bead <> ends.start
-                    AND ($2::text[] IS NULL OR b.scope = ANY ($2))",
-                ender = ender_of("c")
-            ),
-            &[&ended, scopes],
-        )
-        .map_err(backend)?;
-    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    Ok(ended
+        .iter()
+        .filter_map(|start| {
+            let end = *chains.ends.get(start)?;
+            (end != *start && chains.given.contains(&end)).then_some((*start, end))
+        })
+        .collect())
 }
 
 /// What a bead was read from, and how much text it holds.

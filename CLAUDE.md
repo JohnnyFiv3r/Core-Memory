@@ -152,16 +152,24 @@ are, and the judge decides how they relate.
   its source has sent no later version of its event. Nothing else ends it:
   a contradiction keeps both statements current.
 - A source's revision is not a relationship. When an event names another
-  as what it revises, or is an edit of an editable record, the source has
-  said the earlier version is replaced, and the engine acts on that as it
-  admits the event: one row of `revisions`, two IDs, written only for an
-  earlier event that is stored, live, in the same scope and not yet
-  replaced. No model is asked, nothing is read from the text, and no edge
-  is written. A revision said only in words is a judge's to read.
+  as what it revises, or is a version of an editable record, the source
+  has said the earlier version is replaced, and the engine acts on that:
+  one row of `revisions`, two IDs, for two live events of one scope. No
+  model is asked, nothing is read from the text, and no edge is written. A
+  revision said only in words is a judge's to read.
+- A source's statement holds whichever of its two events arrived first.
+  The row is written in the transaction that admits the second, so the
+  events of an object may arrive in any order and the same ones end up
+  replaced. Where the statement does not say which of two versions of one
+  object is the newer, the later by `time_at`, then by arrival, replaces
+  the earlier: an older version that arrives late never ends a newer one.
+- An event is replaced at most once, and never by an event it replaced
+  itself, through any number of others. What an admission reads to find
+  what it replaces is led by an index and does not grow with the store.
 - A chain never branches. A bead is replaced or withdrawn at most once, a
   statement ends at most two beads and with one arrow, and only a bead that
-  no arrow has ended ends another or is ended by one. An event is revised
-  at most once. The tables refuse anything else, whoever writes it.
+  no arrow has ended ends another or is ended by one. The tables refuse
+  anything else, whoever writes it.
 - An arrow that changes what a reader takes as current is written only
   after a second read, made without the first, gives it again. The setting
   `second_read` turns this off; nothing else does.
