@@ -420,6 +420,27 @@ and `core-memory read run`, `read status`, `read queue` and `serve` work for
 it as they do for readers. A memory of a scope that has not allowed the
 judge is not shown to it, and the others are still judged.
 
+A judge's read is the longest call the engine makes: a model that reasons
+writes most of its reply before any of it is an answer. Where measured, on
+127 short statements, a read took 18 to 93 seconds and its reply up to
+3,800 tokens, one read in four taking more than a minute. Two settings of
+the judge's `[[binding]]` have to leave room for that:
+
+```toml
+[[binding]]
+id = "small"
+# ...
+timeout_ms = 120000        # for one call; 120 seconds unless set
+max_output_tokens = 8192   # reasoning counts against it where the provider counts it
+```
+
+A call that runs past `timeout_ms` is in doubt: the engine cannot tell
+whether it was answered. It is made again after `retry_backoff_ms`, at most
+`max_attempts` times (5), and then set aside, where `core-memory read
+status` shows it and `core-memory read retry` puts it back. The judge's
+`lease_ms` (300 seconds unless set) must cover two calls and ten seconds,
+so a `timeout_ms` over 145 seconds needs a longer lease.
+
 For each pair it compares, the judge answers with an arrow, or none, or that
 it cannot tell. The arrows are those of Mark Burgess's Semantic Spacetime,
 as his SSTorytime names them, each of one of his four types:

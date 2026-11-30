@@ -51,7 +51,9 @@ pub const RUBRIC_REV: u32 = 5;
 /// Revision 3 reads arrows, whatever their case.
 /// Revision 4: a name is found loosely as a reader's quote is (reader
 /// validator revision 3): each typographic character whole.
-pub const JUDGE_VALIDATOR_REV: u32 = 4;
+/// Revision 5: a pair of new memories may be answered in the entry of
+/// either of the two.
+pub const JUDGE_VALIDATOR_REV: u32 = 5;
 
 const BINDING_REV_DOMAIN: &str = "core-memory/judge-binding-rev/v1";
 const MAX_REPORTED_ERRORS: usize = 20;
@@ -783,6 +785,12 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
     // and whether it runs from the other bead. `None` is unsure.
     type Said = Option<(Arrow, bool)>;
     let mut said: Vec<Option<BTreeMap<usize, Said>>> = vec![None; new_count];
+    // What an entry says of a new bead after its own. The instructions ask
+    // for each pair in the later bead's entry, and a model often gives it
+    // in the earlier one's. It says the same either way, so it is kept
+    // here, turned to read from the later bead, and put with that bead's
+    // answers once every entry is read.
+    let mut said_early: Vec<(usize, usize, Said)> = Vec::new();
     for (n, entry) in entries.iter().enumerate() {
         let Some(entry) = entry.as_object() else {
             problems.push(Fault::Shape, format!("new[{n}] must be an object"));
@@ -804,26 +812,23 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
             continue;
         };
         let name = listing.handle(index);
-        // A new bead is compared with every bead listed before it.
+        // A new bead is compared with every listed bead and every other
+        // new one. Any bead after it in the lists is a new one.
         let other_of = |value: Option<&Value>| -> Option<usize> {
             value
                 .and_then(Value::as_str)
                 .and_then(|handle| listing.index(handle))
-                .filter(|other| *other < index)
+                .filter(|other| *other != index)
         };
-        let compared = if index == 0 {
-            "no memory: it is the only one".to_string()
-        } else if index == listing.window {
-            format!("a listed memory, B1..B{}", listing.window)
-        } else if listing.window == 0 {
-            format!("a new memory before {name}")
-        } else {
-            format!(
-                "a listed memory, B1..B{}, or a new memory before {name}",
-                listing.window
-            )
+        let compared = match (listing.window, new_count) {
+            (0, 1) => "no memory: it is the only one".to_string(),
+            (0, _) => "another new memory".to_string(),
+            (window, 1) => format!("a listed memory, B1..B{window}"),
+            (window, _) => format!("a listed memory, B1..B{window}, or another new memory"),
         };
         let mut answers: BTreeMap<usize, Said> = BTreeMap::new();
+        // The same, for the new beads after this one.
+        let mut early: BTreeMap<usize, Said> = BTreeMap::new();
         match entry.get("related") {
             Some(Value::Array(items)) => {
                 for (k, item) in items.iter().enumerate() {
@@ -860,7 +865,14 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
                         );
                         continue;
                     };
-                    if answers.insert(other, Some(arrow)).is_some() {
+                    // Named from this bead's side, an arrow to a later
+                    // bead runs the other way when read from that one.
+                    let twice = if other < index {
+                        answers.insert(other, Some(arrow)).is_some()
+                    } else {
+                        early.insert(other, Some((arrow.0, !arrow.1))).is_some()
+                    };
+                    if twice {
                         problems.push(
                             Fault::AnsweredTwice,
                             format!("{name} answers {} more than once", listing.handle(other)),
@@ -880,7 +892,12 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
                         );
                         continue;
                     };
-                    if answers.insert(other, None).is_some() {
+                    let twice = if other < index {
+                        answers.insert(other, None).is_some()
+                    } else {
+                        early.insert(other, None).is_some()
+                    };
+                    if twice {
                         problems.push(
                             Fault::AnsweredTwice,
                             format!("{name} answers {} more than once", listing.handle(other)),
@@ -898,6 +915,37 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
             );
         } else {
             *slot = Some(answers);
+            said_early.extend(early.into_iter().map(|(later, said)| (later, index, said)));
+        }
+    }
+    // A pair answered in the earlier bead's entry is the later bead's
+    // answer. Answered in both, the two must say the same: one that says
+    // otherwise is a pair answered twice, whichever entry it is in.
+    for (later, earlier, early) in said_early {
+        let Some(answers) = &mut said[later - listing.window] else {
+            // The later bead has no entry, which is reported below.
+            continue;
+        };
+        let same = |a: &Said, b: &Said| match (a, b) {
+            (None, None) => true,
+            (Some((a, a_from)), Some((b, b_from))) => {
+                a == b && (a.is_symmetric() || a_from == b_from)
+            }
+            _ => false,
+        };
+        match answers.get(&earlier) {
+            None => {
+                answers.insert(earlier, early);
+            }
+            Some(given) if same(given, &early) => {}
+            Some(_) => problems.push(
+                Fault::AnsweredTwice,
+                format!(
+                    "{} and {} answer for their pair differently; answer a pair once",
+                    listing.handle(earlier),
+                    listing.handle(later)
+                ),
+            ),
         }
     }
     let missing: Vec<usize> = (0..new_count)
@@ -2005,9 +2053,7 @@ mod tests {
         for part in [
             "unexpected field \"because\" at the top level",
             "new[0].id must be one of N1..N2",
-            // A new bead is not compared with one listed after it.
-            "N1 related[0]: `to` must be a listed memory, B1..B2",
-            "N1 related[1]: `to` must be",
+            "N1 related[1]: `to` must be a listed memory, B1..B2, or another new memory",
             "N1 related[2]: \"follows\" is not one of the arrows the instructions list",
             "N1 related[3]: unexpected field \"rel\"",
             "N1 related[3]: `arrow` must be one of the arrows the instructions list",
@@ -2022,15 +2068,103 @@ mod tests {
         ] {
             assert!(all.contains(part), "{part}: {all}");
         }
-        // The second new bead may be compared with the first.
+        // A new bead is compared with the other new ones, and not with
+        // itself.
         let second = wrong(json!({"new": [
             {"id": "N1", "related": [], "unsure": []},
             {"id": "N2", "related": [{"to": "N2", "arrow": "see"}], "unsure": []},
         ]}));
         assert!(
-            second.contains("`to` must be a listed memory, B1..B2, or a new memory before N2"),
+            second.contains("`to` must be a listed memory, B1..B2, or another new memory"),
             "{second}"
         );
+    }
+
+    #[test]
+    fn a_pair_of_new_memories_may_be_answered_from_either_one() {
+        let shown = four();
+        let read = |entries: Vec<Value>| judged(&reply(&shown, entries), &shown).unwrap();
+        // The instructions ask for a pair in the later memory's entry.
+        let asked_for = read(vec![json!({"id": "N2", "unsure": [],
+            "related": [{"to": "N1", "arrow": "result-of"}]})]);
+        // Given in the earlier one's, with the arrow named from that side,
+        // it says the same, and is read as the same.
+        let given_early = read(vec![json!({"id": "N1", "unsure": [],
+            "related": [{"to": "N2", "arrow": "result"}]})]);
+        assert_eq!(given_early, asked_for);
+        let said = asked_for
+            .pairs
+            .iter()
+            .find(|pair| pair.arrow.is_some())
+            .unwrap();
+        assert_eq!((said.other, said.new, said.from_other), (2, 3, true));
+
+        // The same for a pair that could not be decided, for an arrow with
+        // no direction, and for one that ends currency: the later memory
+        // replaces the earlier whichever of them the reply says it of.
+        assert_eq!(
+            read(vec![json!({"id": "N1", "related": [], "unsure": ["N2"]})]),
+            read(vec![json!({"id": "N2", "related": [], "unsure": ["N1"]})])
+        );
+        assert_eq!(
+            read(vec![json!({"id": "N1", "unsure": [],
+                "related": [{"to": "N2", "arrow": "see"}]})]),
+            read(vec![json!({"id": "N2", "unsure": [],
+                "related": [{"to": "N1", "arrow": "see"}]})])
+        );
+        let replaced = read(vec![json!({"id": "N1", "unsure": [],
+            "related": [{"to": "N2", "arrow": "repl-by"}]})]);
+        assert_eq!(
+            replaced,
+            read(vec![json!({"id": "N2", "unsure": [],
+                "related": [{"to": "N1", "arrow": "repl"}]})])
+        );
+        assert_eq!(replaced.chains.len(), 1);
+
+        // Said in both entries, it is one answer if the two agree.
+        let both = read(vec![
+            json!({"id": "N1", "unsure": [], "related": [{"to": "N2", "arrow": "result"}]}),
+            json!({"id": "N2", "unsure": [], "related": [{"to": "N1", "arrow": "result-of"}]}),
+        ]);
+        assert_eq!(both, asked_for);
+        // If they do not, the pair was answered twice, and nothing says
+        // which answer was meant.
+        for second in [
+            json!({"id": "N2", "unsure": [], "related": [{"to": "N1", "arrow": "result"}]}),
+            json!({"id": "N2", "unsure": [], "related": [{"to": "N1", "arrow": "see"}]}),
+            json!({"id": "N2", "related": [], "unsure": ["N1"]}),
+        ] {
+            let rejected = validate(
+                &reply(
+                    &shown,
+                    vec![
+                        json!({"id": "N1", "unsure": [],
+                            "related": [{"to": "N2", "arrow": "result"}]}),
+                        second,
+                    ],
+                )
+                .to_string(),
+                &shown,
+                Names::MustBeFound,
+            )
+            .unwrap_err();
+            assert_eq!(rejected.faults, [Fault::AnsweredTwice]);
+            assert!(
+                rejected.problems[0].contains("N1 and N2 answer for their pair differently"),
+                "{:?}",
+                rejected.problems
+            );
+        }
+        // An entry still answers a pair once.
+        let twice = problems(
+            &reply(
+                &shown,
+                vec![json!({"id": "N1", "unsure": ["N2"],
+                    "related": [{"to": "N2", "arrow": "see"}]})],
+            ),
+            &shown,
+        );
+        assert!(twice.contains("N1 answers N2 more than once"), "{twice}");
     }
 
     #[test]
@@ -3124,7 +3258,7 @@ mod tests {
         // revision it belongs to.
         assert_eq!(
             rev.to_string(),
-            "92e77c718aa78dabd9fee78ae5daa8b3c42d7815fa133d07fdc2be0efb26b809"
+            "2f1d8102b7a12b0b9206db8efba3e710547f79216d8d299980b3af498bcccc7c"
         );
         // A judge and a reader on one binding are different readers.
         assert_ne!(rev, crate::read::binding_rev(&binding).unwrap());

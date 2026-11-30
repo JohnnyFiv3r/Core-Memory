@@ -67,8 +67,12 @@ pub struct BindingConfig {
 /// What a signed-in binding's destination starts with, before the host.
 pub const SIGNED_IN_DESTINATION: &str = "signed-in@";
 
+/// Long enough for a full reply. A judge's read is the longest call there
+/// is: where measured, a reasoning model wrote 40 tokens a second, replies
+/// ran to 3,800 tokens, and one read in four took more than a minute. Two
+/// calls of this, and a margin, fit in every reader's default lease.
 fn default_timeout_ms() -> u64 {
-    60_000
+    120_000
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
