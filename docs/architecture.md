@@ -1562,14 +1562,23 @@ answer.
 
 ### What an answer holds
 
-Each bead comes with its kind, its event's ID and key, its time, how it came
-into the answer (`match`, `successor` or `linked`), for a match which
-search found it and how near it is, whether it is current and disputed, the type the latest read of its chunk gave, and its text
-verbatim, chunk by chunk: one chunk for a message's bead, every chunk of a
-tool call. Nothing a model wrote stands in for the text. An answer carries
+Each bead comes with its kind, its event's ID and key, who the source said
+produced the event, its time, how it came into the answer (`match`,
+`successor` or `linked`), for a match which search found it and how near
+it is, whether it is current and disputed, the type the latest read of its
+chunk gave, and its text verbatim, chunk by chunk: one chunk for a
+message's bead, every chunk of a tool call. Nothing a model wrote stands in
+for the text. An answer carries
 at most 1 MiB of text, given to the beads in the answer's order; a bead
 whose text would take it past that comes without it, marked
 `text_omitted`. At most 50 matches are returned, 10 unless asked.
+
+The event's `actor` is the one the source declared, unchanged: its ID, its
+kind and, where given, its role. It says whose words the text is, so a
+caller can tell a user's statement from an assistant's reply without
+reading either. An event whose source named no one has no `actor`; nothing
+is read from the text to supply one. It is part of what the source
+declared about the event, kept with it and erased with it.
 
 The answer, and the query, may hold what sources said. Neither is logged,
 and a refused request is answered without repeating it.

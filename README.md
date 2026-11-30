@@ -213,6 +213,11 @@ This is the real answer for the Quick Start's events. The IDs are the ones the e
           "scope": "acme",
           "source_ns": "slack/T01",
           "external_id": "C042/1730000001.000100"
+        },
+        "actor": {
+          "id": "U17",
+          "kind": "human",
+          "role": "user"
         }
       },
       "time_at": "2026-10-20T15:02:11Z",

@@ -20,14 +20,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use core_memory_contract::{
-    Arrow, BeadId, BeadKind, ChunkId, EdgeType, EventId, EventKey, MatchedBy, RECALL_MAX_LINKED,
-    RECALL_MAX_TEXT_BYTES, RecallAnswer, RecallCompared, RecallFound, RecallMatch, RecallMeaning,
-    RecallVia, RecallWords, RecalledArrow, RecalledBead, RecalledChunk, RecalledEvent,
-    SearchAnswer, SearchHit, TimeBasis, Timestamp,
+    Actor, Arrow, BeadId, BeadKind, ChunkId, EdgeType, EventId, EventKey, MatchedBy,
+    RECALL_MAX_LINKED, RECALL_MAX_TEXT_BYTES, RecallAnswer, RecallCompared, RecallFound,
+    RecallMatch, RecallMeaning, RecallVia, RecallWords, RecalledArrow, RecalledBead, RecalledChunk,
+    RecalledEvent, SearchAnswer, SearchHit, TimeBasis, Timestamp,
 };
 use core_memory_core::{MeaningLeg, QuestionVector, RecallQuery, Search, SearchQuery, StoreError};
 use postgres::Transaction;
 use postgres::error::SqlState;
+use postgres::types::Json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -913,6 +914,7 @@ fn describe(
             &format!(
                 "SELECT b.bead_id, b.kind, b.time_at, b.time_basis, b.event_id,
                         ev.scope, ev.source_ns, ev.external_id, ev.revision,
+                        ev.info -> 'actor',
                         ender.from_bead,
                         ($2::text[] IS NULL OR eb.scope = ANY ($2)),
                         ender.from_bead IS NULL AND EXISTS (
@@ -966,6 +968,15 @@ fn describe(
                         .ok_or_else(|| corrupt(format!("live bead {bead} has no event key")))?,
                     revision: row.get(8),
                 },
+                // Who the source said produced it. The same declared
+                // field a judge is shown; an event that named no one has
+                // none, and nothing is read from the text in its place.
+                actor: row
+                    .try_get::<_, Option<Json<Option<Actor>>>>(9)
+                    .map_err(|_| {
+                        corrupt(format!("the event of bead {bead} has no readable actor"))
+                    })?
+                    .and_then(|Json(actor)| actor),
             }),
         };
         details.insert(
@@ -977,11 +988,11 @@ fn describe(
                 time_basis: TimeBasis::from_name(basis)
                     .ok_or_else(|| corrupt(format!("unknown time basis `{basis}`")))?,
                 ended_by: row
-                    .get::<_, Option<Uuid>>(9)
-                    .map(|ender| (ender, row.get::<_, Option<bool>>(10).unwrap_or(false))),
-                disputed: row.get::<_, Option<bool>>(11).unwrap_or(false),
-                type_key: row.get(12),
-                text_bytes: to_u64(row.get(13), "text length")?,
+                    .get::<_, Option<Uuid>>(10)
+                    .map(|ender| (ender, row.get::<_, Option<bool>>(11).unwrap_or(false))),
+                disputed: row.get::<_, Option<bool>>(12).unwrap_or(false),
+                type_key: row.get(13),
+                text_bytes: to_u64(row.get(14), "text length")?,
             },
         );
     }
