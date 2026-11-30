@@ -23,7 +23,7 @@ use core_memory_contract::{
     Actor, Arrow, BeadId, BeadKind, ChunkId, EdgeType, EventId, EventKey, MatchedBy,
     RECALL_MAX_LINKED, RECALL_MAX_TEXT_BYTES, RecallAnswer, RecallCompared, RecallFound,
     RecallMatch, RecallMeaning, RecallVia, RecallWords, RecalledArrow, RecalledBead, RecalledChunk,
-    RecalledEvent, SearchAnswer, SearchHit, TimeBasis, Timestamp,
+    RecalledEvent, SEARCH_MAX_DEPTH, SearchAnswer, SearchHit, TimeBasis, Timestamp,
 };
 use core_memory_core::{MeaningLeg, QuestionVector, RecallQuery, Search, SearchQuery, StoreError};
 use postgres::Transaction;
@@ -57,15 +57,23 @@ const DISPUTING: &str = "(SELECT a.arrow FROM core_memory.arrows AS a WHERE a.di
 
 /// The constant of reciprocal rank fusion: a bead's score is the sum, over
 /// the searches that found it, of one over this plus its place in that
-/// search. With 60, the usual value, a bead both searches found outranks
-/// one that either put first.
+/// search. With 60, the usual value, a bead both searches put among their
+/// first sixty outranks one that either put first.
 const FUSION_K: f32 = 60.0;
 
-/// How many matches each search gives when two are put together. More
-/// than the answer holds, so that a bead both found a little way down is
-/// not lost to one that a single search put higher.
-fn fused_depth(limit: u32) -> i64 {
-    i64::from(limit.saturating_mul(3).max(30))
+/// How many matches each search gives when two are put together: as many
+/// as the deepest search may ask for, whatever the answer holds.
+///
+/// What the two searches give is then the same for every answer, so the
+/// matches have one order, and a shorter answer is the start of a longer
+/// one. Read only a few times as deep as the answer, the order changed
+/// with what was asked for: a bead one search put first stood in an answer
+/// of ten and was left out of an answer of twenty, behind beads both
+/// searches had found further down than the ten had read. Reading deep
+/// costs little, since each search weighs all it matches before it gives
+/// any.
+fn fused_depth() -> i64 {
+    i64::from(SEARCH_MAX_DEPTH)
 }
 
 /// One bead's place in an answer, before its details are read.
@@ -477,7 +485,7 @@ impl PostgresStore {
             (_, MeaningLeg::Vector(question)) => {
                 let depth = match query.search {
                     Search::Meaning => i64::from(query.limit),
-                    Search::Both | Search::Words => fused_depth(query.limit),
+                    Search::Both | Search::Words => fused_depth(),
                 };
                 match nearest(&mut tx, question, &scopes, &None, depth, limits)? {
                     Near::Found(near) => {
@@ -512,10 +520,10 @@ impl PostgresStore {
         }
 
         // By the words. Put together with a search by meaning, the words
-        // give more matches than the answer holds; alone, as many as it
-        // holds.
+        // give as many matches as that search did, whatever the answer
+        // holds; alone, as many as it holds.
         let depth = match near {
-            Some(_) => fused_depth(query.limit),
+            Some(_) => fused_depth(),
             None => i64::from(query.limit),
         };
         let asked = worded(
@@ -570,11 +578,17 @@ impl PostgresStore {
         let chunks: Option<Vec<Uuid>> = chosen(query.chunks.as_deref());
         let depth = i64::from(query.depth);
 
+        // Two searches are put together from what a recall puts together,
+        // so the matches come in a recall's order however deep this reads.
         let mut compared_with = None;
         let (near, meaning) = match (query.search, &query.meaning) {
             (Search::Words, _) => (None, RecallMeaning::NotAsked),
             (_, MeaningLeg::Without(why)) => (None, *why),
             (_, MeaningLeg::Vector(question)) => {
+                let depth = match query.search {
+                    Search::Meaning => depth,
+                    Search::Both | Search::Words => fused_depth(),
+                };
                 match nearest(&mut tx, question, &scopes, &chunks, depth, limits)? {
                     Near::Found(near) => {
                         compared_with = Some(compared(&mut tx, question, &scopes, &chunks)?);
@@ -588,6 +602,10 @@ impl PostgresStore {
         let (words, worded, matched) = if query.search == Search::Meaning {
             (None, RecallWords::NotAsked, None)
         } else {
+            let depth = match near {
+                Some(_) => fused_depth(),
+                None => depth,
+            };
             match worded(
                 &mut tx,
                 &query.query,
@@ -1075,10 +1093,10 @@ fn describe(
 
 #[cfg(test)]
 mod tests {
-    use core_memory_contract::MatchedBy;
+    use core_memory_contract::{MatchedBy, RECALL_MAX_LIMIT};
     use uuid::Uuid;
 
-    use super::{SEARCHED, fuse, fused_depth};
+    use super::{SEARCH_MAX_DEPTH, SEARCHED, fuse, fused_depth};
 
     #[test]
     fn two_searches_are_put_together_by_place_and_never_by_score() {
@@ -1122,8 +1140,14 @@ mod tests {
             [bead(4), bead(3), bead(5)]
         );
         assert!(fuse(&[], &[], 10).is_empty());
-        assert_eq!(fused_depth(10), 30);
-        assert_eq!(fused_depth(50), 150);
+    }
+
+    #[test]
+    fn each_search_is_read_as_deep_as_any_answer_may_be_before_two_are_put_together() {
+        // One depth for every answer, and no answer deeper than it: what is
+        // put together never depends on how much was asked for.
+        assert_eq!(fused_depth(), i64::from(SEARCH_MAX_DEPTH));
+        assert!(fused_depth() >= i64::from(RECALL_MAX_LIMIT));
     }
 
     #[test]

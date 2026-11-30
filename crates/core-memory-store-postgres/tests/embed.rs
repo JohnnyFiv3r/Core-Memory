@@ -1295,6 +1295,78 @@ fn a_search_by_meaning_gives_ids_with_their_distances() {
 }
 
 #[test]
+fn fewer_matches_are_the_first_of_more_and_a_search_gives_them_in_the_same_order() {
+    let mut w = embedding("");
+    if !install_vectors(&w, "public") {
+        return;
+    }
+    // Twenty statements hold a word of the question. By meaning they are
+    // further from it than thirty that hold none of its words, so a search
+    // by meaning that read thirty deep would find none of the twenty.
+    for n in 0..20 {
+        w.accept(&chat(
+            &format!("z{n}"),
+            &format!("Zebra {n}: the fee and the rollout were agreed."),
+        ));
+    }
+    for n in 0..30 {
+        w.accept(&chat(
+            &format!("s{n}"),
+            &format!("Seat {n}: the fee is due."),
+        ));
+    }
+    embed_all(&mut w);
+
+    let calls = AtomicU32::new(0);
+    let asked = |limit: u32| RecallRequest {
+        limit: Some(limit),
+        ..request("zebra pricing")
+    };
+    let ids = |answer: &RecallAnswer| -> Vec<BeadId> {
+        answer.beads.iter().map(|bead| bead.bead_id).collect()
+    };
+    let fifty = ids(&recall(&mut w, &counting(&calls), &asked(50)));
+    assert_eq!(fifty.len(), 50);
+
+    // What is put together does not depend on how much is asked for: an
+    // answer of fewer is the start of an answer of more.
+    for limit in [1, 5, 10, 20] {
+        let fewer = ids(&recall(&mut w, &counting(&calls), &asked(limit)));
+        assert_eq!(fewer, fifty[..limit as usize], "an answer of {limit}");
+    }
+    // Both searches found the twenty, so they come before any that one
+    // search alone put first.
+    let twenty = recall(&mut w, &counting(&calls), &asked(20));
+    assert!(
+        told(&twenty)
+            .iter()
+            .all(|(text, by)| text.starts_with("Zebra") && *by == MatchedBy::Both)
+    );
+
+    // A search is that order too, however deep it reads.
+    for depth in [1, 10, 20, 50] {
+        let request = SearchRequest {
+            query: "zebra pricing".into(),
+            matching: None,
+            scopes: None,
+            depth: Some(depth),
+            search: None,
+            chunks: None,
+        };
+        let query = SearchQuery::from_request(&request, &ScopeGrants::All).unwrap();
+        let found = w
+            .engine
+            .search(&mut w.store, Some(&counting(&calls)), query)
+            .unwrap();
+        let hits: Vec<BeadId> = found.hits.iter().map(|hit| hit.bead_id).collect();
+        assert_eq!(hits, fifty[..depth as usize], "a search {depth} deep");
+        // How many hold a word is counted of all that matched, not of
+        // what was read.
+        assert_eq!(found.matched, Some(20));
+    }
+}
+
+#[test]
 fn a_search_confined_to_chunks_compares_their_vectors_alone() {
     let mut w = embedding("");
     if !install_vectors(&w, "public") {

@@ -1505,8 +1505,14 @@ alone and says `unavailable`. It never fails because the embedder did.
 searches and merges their matches by reciprocal rank fusion: a bead's score
 is the sum, over the searches that found it, of 1 / (60 + its place in that
 search). Places are added, never the searches' own scores, which measure
-different things. A bead both searches found outranks one that either put
-first. Each match says which search found it (`by`: `words`, `meaning` or
+different things. A bead both searches put among their first sixty
+outranks one that either put first. Each search is read 2,000 matches deep
+before the two are merged, whatever the answer holds, so the merged matches
+have one order: the matches of an answer of ten are the first ten of an
+answer of fifty, and a search gives that order however deep it reads. Read
+only as deep as the answer needed, the order would change with what was
+asked for, and a longer answer could leave out a match a shorter one held.
+Each match says which search found it (`by`: `words`, `meaning` or
 `both`) and, if by meaning, its cosine distance from the query. The answer
 says whether meaning was searched (`meaning`), and if not, why not.
 `"search": "meaning"` searches by meaning only; if that cannot be done the
@@ -1598,10 +1604,11 @@ read.
 and answer with IDs: each match's bead, its rank and which search found
 it, best first, up to 2,000 of them, and how many beads matched in all. It
 runs on a recall's terms throughout: the same words and ranking, the same
-use of the embedder, the same scopes for the same token, the same time
-limit for each search. It follows no arrows and reads no text. A match
-that is no longer current is returned as any other, where a recall would
-answer with what replaced it: the caller reads `bead_state` for that.
+order of matches at any depth, the same use of the embedder, the same
+scopes for the same token, the same time limit for each search. It follows
+no arrows and reads no text. A match that is no longer current is returned
+as any other, where a recall would answer with what replaced it: the
+caller reads `bead_state` for that.
 
 A search may be confined to chunks the caller names, up to 2,000 of them.
 A host that lets a reader see part of a scope has no other way to have that
