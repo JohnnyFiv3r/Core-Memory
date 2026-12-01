@@ -472,3 +472,57 @@ Beside revision 6 on the same cases, run the same day ($1.02):
 - One arrow that replaces was not written: the contract "per legal" (J04)
   was `repl` on the first read and `!contradicts` on the second in one
   run, and the case counts either.
+
+**2026-12-01, the check of standing (rubric revision 8)** ($0.51 and
+$0.40). Opus 5.5 at effort medium, one run each. The first run reads all
+27 threads with a window of seven days, as every run above did. The second
+reads ten of them (J04, J16, J20 to J27, 60 messages) with no limit in
+time, so that each thread is read beside the memories of the threads
+before it.
+
+| | 27 threads, seven days | 10 threads, no limit in time |
+|---|---|---|
+| Scored pairs right | 57 of 59 | 27 of 27 |
+| Arrows held for a check | 18 | 11 |
+| Written after their check | 17 | 11 |
+| Other memories the checks answered for | 80 | 58 |
+| Of those, ended or put in dispute by the check | none | 1 |
+| Pairs of different threads shown together | none | 1,350 |
+| Of those, given an arrow | | none |
+| Judge's replies turned down | none of 50 | none of 23 |
+| Input tokens a first read, on average | 5,974 | 8,688 |
+| Judge's cost | $0.49 | $0.39 |
+
+- **Every change of mind was written.** J22 to J25 are the reversals said
+  in words that only the message between explains. All four were written
+  in both runs.
+- **A check does not end what no read held.** Of 138 memories that stood
+  between a statement and what it was held to end, the checks said one no
+  longer stood: the second message of the fault report in J20, when the
+  message that reports the fault gone replaced the first. That may well be
+  right, and it was not written: nothing is ended that two reads did not
+  end.
+- **The one held arrow that was not written led to a rule.** In J04 the
+  first read put the two statements about the contract in dispute, and the
+  check took the later one to replace the earlier. Under the rule of the
+  first run, an arrow was written only when the check gave the same one,
+  so nothing was. Both reads had found the two at odds. The second run has
+  the rule the engine now has, that what both reads support is written,
+  and the same two answers wrote the contradiction.
+- **A contradiction that should not be one was not given.** In J26 a
+  speaker sets a drawback beside a merit she gave before, and in J27
+  someone keeps a plan she is advised against. No read gave
+  `!contradicts` or an arrow that ends, so no check was asked.
+- **Unrelated memories shown beside a thread were left alone.** With no
+  limit in time a first read was shown 31 memories beside the new ones on
+  average, most of them from other threads. None of 1,350 such pairs was
+  given an arrow. A first read took about 2,700 more input tokens for it.
+- **No reply was turned down** in 73 calls. The reply that rubric
+  revision 7 lost to a group, on a host's judge, was a new memory that
+  joined a group of four by naming one of them: the instructions never
+  asked for more, and the checker did. Two of four stand-in reads of that
+  call did the same. Now one is enough.
+- **Two pairs went wrong in the first run.** The question and its answer
+  (J03.2 and J03.3) were given `cause` again, as under revision 7. And the
+  booking that was put off (J20.22) was given `implem` of the plan to
+  book, which says it was carried out.
