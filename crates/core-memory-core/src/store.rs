@@ -623,7 +623,8 @@ impl ShownContent {
 }
 
 /// Everything one judge call shows: the window, in the order of the beads'
-/// times, then the new beads in the same order.
+/// times, and the new beads in the same order. A judge is shown the two as
+/// one list in the order of their times (`judge::render`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Shown {
     pub window: Vec<ShownBead>,
@@ -631,7 +632,8 @@ pub struct Shown {
 }
 
 impl Shown {
-    /// The beads in the order a judge is shown them.
+    /// The beads in the order of their handles: the window, then the new
+    /// beads.
     pub fn listed(&self) -> impl Iterator<Item = &ShownBead> {
         self.window.iter().chain(&self.new)
     }

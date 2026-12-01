@@ -1110,8 +1110,20 @@ impl StandIn {
 ///   two names.
 fn judgment(listing: &Value) -> Value {
     let text = |memory: &Value| memory["text"].as_str().unwrap_or_default().to_string();
-    let listed = listing["listed"].as_array().cloned().unwrap_or_default();
-    let new = listing["new"].as_array().cloned().unwrap_or_default();
+    let of = |prefix: char| -> Vec<Value> {
+        listing["memories"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|memory| {
+                memory["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(prefix))
+            })
+            .cloned()
+            .collect()
+    };
+    let (listed, new) = (of('B'), of('N'));
     let mut names = Vec::new();
     let mut entries = Vec::new();
     for (n, memory) in new.iter().enumerate() {
@@ -2012,7 +2024,7 @@ fn new_beads_are_judged_and_what_the_judge_said_is_exported() {
     .unwrap();
     assert_eq!(
         (
-            last["listed"].as_array().unwrap().len(),
+            last["memories"].as_array().unwrap().len() - last["new"].as_array().unwrap().len(),
             last["new"].as_array().unwrap().len()
         ),
         (1, 1)
@@ -2183,10 +2195,11 @@ fn what_was_stored_before_a_judge_is_queued_for_it_when_asked() {
     )
     .unwrap();
     assert!(
-        shown["new"]
+        shown["memories"]
             .as_array()
             .unwrap()
             .iter()
+            .filter(|memory| memory["id"].as_str().is_some_and(|id| id.starts_with('N')))
             .all(|memory| memory.get("type").is_none()),
         "{shown}"
     );
