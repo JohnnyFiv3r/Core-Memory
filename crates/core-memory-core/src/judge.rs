@@ -233,7 +233,7 @@ Answer with JSON only. Give one entry for every new memory. Under "related", lis
 
 /// The instructions of a check. An arrow that changes what a reader takes
 /// as current, or that puts two statements in dispute, is written only
-/// when a check gives it again. A check is not told what the first read
+/// when a check supports it. A check is not told what the first read
 /// said, nor which of the memories it is shown an arrow is held for. It is
 /// asked one thing of each of them, and must answer for each: a read that
 /// is asked what a memory is related to may leave a relationship out, and
@@ -311,8 +311,9 @@ pub struct JudgeConfig {
     #[serde(default = "default_max_wait_for_reads_ms")]
     pub max_wait_for_reads_ms: u64,
     /// Whether an arrow that changes what readers take as current, one
-    /// that replaces or withdraws, is held until a second read of the same
-    /// beads, made without the first, agrees with it.
+    /// that replaces or withdraws, and a contradiction, are held until a
+    /// check of the same beads, made without the first read, gives them
+    /// again.
     #[serde(default = "default_second_read")]
     pub second_read: bool,
     /// Times a bead is handed to the judge before it is set aside as
@@ -2024,15 +2025,25 @@ fn read_for(listing: &Listing<'_>, said: &ChainSaid) -> Vec<BeadId> {
 }
 
 /// What a check of held arrows stores: a verdict for every bead it was
-/// shown beside the source, and each held arrow that it gives again. A
-/// check writes no other relationship: where it differs from the first
-/// read, nothing changes.
+/// shown beside the source, and of each held arrow what both reads
+/// support. A check writes no other relationship.
 ///
-/// Each bead a held arrow is about is settled on its own. One that both
-/// reads end is ended, and one that only the first read ended stays
-/// current. One that only the check ends stays current too, whether or not
-/// the first read was shown it: its verdict says so. A contradiction is
-/// written for each bead both reads put in dispute with the source.
+/// Each bead a held arrow is about is settled on its own, by what the
+/// first read gave of it and what the check answers:
+///
+/// - Both end it: it is ended, with the first read's arrow. The two may
+///   differ on whether something takes its place, and it is ended either
+///   way.
+/// - One ends it and the other finds the two in dispute, or both find
+///   them in dispute: the contradiction is written, and nothing is ended.
+///   Both reads found that the two cannot both be gone by, and only one
+///   of them took the later statement to settle it.
+/// - The check says it stands, or cannot tell: nothing is written.
+///
+/// So nothing is ended that two reads did not end, and nothing is put in
+/// dispute that two reads did not find at odds. A bead that only the
+/// check ends or disputes, which no arrow was held of, stays as it was,
+/// whether or not the first read was shown it: its verdict says so.
 ///
 /// A check's verdict answers the check's question. `none` at a second read
 /// says that the bead stands: the source neither ends it nor is in dispute
@@ -2051,28 +2062,29 @@ pub fn second_judgment(shown: &Shown, checked: &Checked, held: &HeldArrows) -> J
             .get(at)
             .and_then(|standing| standing.arrow())
     };
-    let ended: Vec<BeadId> = match &held.chain {
-        Some((arrow, heads)) => {
-            let mut agreed: Vec<BeadId> = heads
-                .iter()
-                .copied()
-                .filter(|head| given(head) == Some(*arrow))
-                .collect();
-            agreed.sort_unstable();
-            agreed.dedup();
-            agreed
+    let held_arrow = held.chain.as_ref().map(|(arrow, _)| *arrow);
+    let held_heads: &[BeadId] = held.chain.as_ref().map_or(&[], |(_, heads)| heads);
+    let mut ended: Vec<BeadId> = Vec::new();
+    let mut disputed: Vec<BeadId> = Vec::new();
+    for head in held_heads {
+        match given(head) {
+            Some(arrow) if arrow.ends_currency() => ended.push(*head),
+            Some(_) => disputed.push(*head),
+            None => {}
         }
-        None => Vec::new(),
-    };
-    let disputed: Vec<BeadId> = held
-        .disputes
-        .iter()
-        .copied()
-        .filter(|other| given(other) == Some(Arrow::Contradicts))
-        .collect();
-    let chains: Vec<ChainWrite> = match (&held.chain, source) {
-        (Some((arrow, _)), Some(source)) if !ended.is_empty() => vec![ChainWrite {
-            arrow: *arrow,
+    }
+    for other in &held.disputes {
+        if given(other).is_some() {
+            disputed.push(*other);
+        }
+    }
+    for beads in [&mut ended, &mut disputed] {
+        beads.sort_unstable();
+        beads.dedup();
+    }
+    let chains: Vec<ChainWrite> = match (held_arrow, source) {
+        (Some(arrow), Some(source)) if !ended.is_empty() => vec![ChainWrite {
+            arrow,
             source,
             heads: ended.clone(),
             read_for: vec![source],
@@ -2114,8 +2126,8 @@ pub fn second_judgment(shown: &Shown, checked: &Checked, held: &HeldArrows) -> J
             }
         })
         .collect();
-    // An arrow of the check that is not written says so.
-    let held_arrow = held.chain.as_ref().map(|(arrow, _)| *arrow);
+    // An arrow of the check that is not the one written says so: one that
+    // was held of no bead, or that the first read gave another way.
     let verdicts = verdicts(&listing, &pairs, |pair| {
         let other = listing.beads[pair.other].bead_id;
         let written = match pair.arrow {
@@ -4088,26 +4100,10 @@ mod tests {
             )
         );
 
-        // Any other answer writes nothing but its verdict. One that would
-        // have ended the bead another way, or put it in dispute, says that
-        // it was not written. That the bead stands is a verdict of `none`:
-        // the check found neither an ending nor a dispute.
-        for (now, verdict, arrow, note) in [
-            (
-                "withdrawn",
-                Verdict::Leadsto,
-                Some(Arrow::Withdraws),
-                Some(VerdictNote::SecondReadDiffers),
-            ),
-            (
-                "disputed",
-                Verdict::Near,
-                Some(Arrow::Contradicts),
-                Some(VerdictNote::SecondReadDiffers),
-            ),
-            ("stands", Verdict::None, None, None),
-            ("unsure", Verdict::Unsure, None, None),
-        ] {
+        // A check to which the bead stands, or that cannot tell, writes
+        // nothing but its verdict. That the bead stands is a verdict of
+        // `none`: the check found neither an ending nor a dispute.
+        for (now, verdict) in [("stands", Verdict::None), ("unsure", Verdict::Unsure)] {
             let differs = check(&shown, &[("B1", now)], &held);
             assert!(
                 differs.chains.is_empty() && differs.edges.is_empty(),
@@ -4115,12 +4111,41 @@ mod tests {
             );
             assert_eq!(differs.verdicts.len(), 1);
             let said = &differs.verdicts[0];
-            assert_eq!(
-                (said.verdict, said.arrow, said.note),
-                (verdict, arrow, note),
-                "{now}"
-            );
+            assert_eq!((said.verdict, said.arrow, said.note), (verdict, None, None));
         }
+        // What is written is what both reads support. Both end the bead,
+        // and differ on whether something takes its place: it is ended,
+        // with the first read's arrow, and the check's verdict says its
+        // own arrow was not the one written.
+        let other_way = check(&shown, &[("B1", "withdrawn")], &held);
+        assert_eq!(other_way.chains, agreed.chains);
+        assert!(other_way.edges.is_empty());
+        assert_eq!(
+            (other_way.verdicts[0].arrow, other_way.verdicts[0].note),
+            (Some(Arrow::Withdraws), Some(VerdictNote::SecondReadDiffers))
+        );
+        // One read ends the bead and the other finds the two at odds
+        // without settling it: the contradiction is written, and nothing
+        // is ended.
+        let at_odds = check(&shown, &[("B1", "disputed")], &held);
+        assert!(at_odds.chains.is_empty());
+        assert_eq!(
+            at_odds.edges,
+            [EdgeWrite {
+                arrow: Arrow::Contradicts,
+                from: id(1),
+                to: id(3),
+                read_for: id(3),
+            }]
+        );
+        assert_eq!(
+            (
+                at_odds.verdicts[0].verdict,
+                at_odds.verdicts[0].arrow,
+                at_odds.verdicts[0].note
+            ),
+            (Verdict::Near, Some(Arrow::Contradicts), None)
+        );
         // An arrow that would end two beads is settled for each on its own:
         // the bead both reads end is ended, and the other stays current.
         let two = read_of(
@@ -4226,16 +4251,34 @@ mod tests {
         let dispute_only = check(&shown, &[("B1", "disputed"), ("B2", "stands")], &held);
         assert!(dispute_only.chains.is_empty());
         assert_eq!(dispute_only.edges, [dispute]);
-        // The arrow has to be the one that was held of that bead. A check
-        // that ends the bead it was said to contradict, or puts in dispute
-        // the one it was said to end, writes neither.
+        // A check that ends the bead the first read put in dispute, and
+        // puts in dispute the one it ended, agrees with it on neither
+        // ending. Of each, both reads found the two at odds: both
+        // contradictions are written, and nothing is ended.
         let crossed = check(&shown, &[("B1", "replaced"), ("B2", "disputed")], &held);
-        assert!(crossed.chains.is_empty() && crossed.edges.is_empty());
-        assert!(
+        assert!(crossed.chains.is_empty());
+        assert_eq!(
+            crossed.edges,
+            [
+                dispute,
+                EdgeWrite {
+                    arrow: Arrow::Contradicts,
+                    from: id(2),
+                    to: id(3),
+                    read_for: id(3),
+                }
+            ]
+        );
+        assert_eq!(
             crossed
                 .verdicts
                 .iter()
-                .all(|v| v.note == Some(VerdictNote::SecondReadDiffers))
+                .map(|v| (v.arrow, v.note))
+                .collect::<Vec<_>>(),
+            [
+                (Some(Arrow::Replaces), Some(VerdictNote::SecondReadDiffers)),
+                (Some(Arrow::Contradicts), None)
+            ]
         );
         // A statement may wait with a contradiction alone.
         let alone = HeldArrows {
@@ -4436,7 +4479,7 @@ mod tests {
         // revision it belongs to.
         assert_eq!(
             rev.to_string(),
-            "1d1918eb680e0eff1191350a140e5a3755102ed97854fb239f7b004646bc294c"
+            "70f4df983ef74dc0fc8003e3681a0888aa01a33c644b1ab94cf607fb05c67588"
         );
         // A judge and a reader on one binding are different readers.
         assert_ne!(rev, crate::read::binding_rev(&binding).unwrap());

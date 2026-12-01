@@ -34,16 +34,16 @@ types = [
 #
 # [judge]
 # binding = "small"
-# window_ms = 604800000      # how far apart in time two memories may be: 7 days
-# max_window_beads = 40      # memories shown beside the new ones, nearest in time first
+# max_window_beads = 48      # memories shown beside the new ones, nearest in time first
 # max_window_bytes = 64000   # and at most this much of their text
 # max_new_beads = 8          # new memories judged in one call
-# second_read = true         # read a replacement twice before it is written
+# second_read = true         # check a replacement or a contradiction before it is written
 #
-# Each line above shows the default. In a store that fills quickly, the 40
-# nearest memories lie much closer than 7 days, and max_window_beads, not
-# window_ms, sets how far the judge looks. Raising it widens the reach and
-# costs tokens in proportion.
+# Each line above shows the default. max_window_beads sets how far the
+# judge looks: the 48 nearest memories are shown however long ago they
+# were written. Raising it widens the reach and costs tokens in
+# proportion. To leave out memories older than some time as well, add
+# window_ms, in milliseconds: 604800000 is seven days.
 #
 # To have recall find memories by what they mean as well as by their words,
 # add an embedder: a model that gives each chunk a vector. It speaks the

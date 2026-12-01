@@ -839,8 +839,10 @@ fn a_second_read_that_differs_changes_nothing_and_both_verdicts_are_kept() {
     );
     assert_eq!(w.count("SELECT count(*) FROM core_memory.work"), 0);
 
-    // The same when it gives the other arrow that ends currency: the two
-    // reads do not agree.
+    // A check that ends the bead with the other arrow agrees that it is
+    // ended, and not on whether something takes its place. What both reads
+    // support is written: the bead is ended, with the first read's arrow,
+    // and the check's verdict says its own arrow was not the one written.
     bead(&mut w, &said("3", 20, "It is Friday. Decided."));
     let first = FnTransport(judge_saying(&[("Decided", "is on Thursday", "repl")]));
     assert_eq!(handled(round(&mut w, &first)).held, 1);
@@ -850,7 +852,7 @@ fn a_second_read_that_differs_changes_nothing_and_both_verdicts_are_kept() {
     // and what it said of that pair is kept as well.
     assert_eq!(
         (report.chains, report.window_beads, report.verdicts),
-        (0, 2, 2)
+        (1, 2, 2)
     );
     assert!(verdicts(&w).contains(&row(&[
         "The launch is on Thursday.",
@@ -860,7 +862,14 @@ fn a_second_read_that_differs_changes_nothing_and_both_verdicts_are_kept() {
         "withdraws",
         "second_read_differs"
     ])));
-    assert!(chain(&w).is_empty());
+    assert_eq!(
+        chain(&w),
+        [row(&[
+            "repl",
+            "It is Friday. Decided.",
+            "The launch is on Thursday."
+        ])]
+    );
 }
 
 #[test]
@@ -1144,15 +1153,17 @@ fn a_contradiction_waits_for_a_check_that_gives_it_again() {
         row(&[VENDOR, LEGAL, "none", "undirected", "", ""])
     );
     assert!(held(&w).is_empty());
-    // One that ends the account instead does not agree with the first
-    // read either, and says so.
+    // One that ends the account instead agrees that the two cannot both be
+    // gone by, and not that the later one settles it. What both reads
+    // support is written: the contradiction, and nothing is ended.
     let mut w = judging("second_read = true");
     bead(&mut w, &said("1", 0, VENDOR));
     bead(&mut w, &said("2", 9, LEGAL));
     assert_eq!(handled(round(&mut w, &FnTransport(&says))).held, 1);
     let ends = judge_saying(&[("does not renew", "renews by itself", "repl")]);
     let second = handled(round(&mut w, &FnTransport(ends)));
-    assert_eq!((second.edges, second.chains), (0, 0));
+    assert_eq!((second.edges, second.chains), (1, 0));
+    assert_eq!(w.count(disputes), 1);
     assert_eq!(
         verdicts(&w)[1],
         row(&[
@@ -1165,6 +1176,7 @@ fn a_contradiction_waits_for_a_check_that_gives_it_again() {
         ])
     );
     assert!(chain(&w).is_empty());
+    assert!(held(&w).is_empty());
 
     // With no second read, a contradiction is written at once, as it was.
     let mut w = judging("second_read = false");
