@@ -526,9 +526,16 @@ A migration never changes once released. The runner records a checksum of
 each one it applies and refuses a database whose history differs.
 
 2.0.0 released migrations 1 and 2, 2.1.0 migration 3, 2.2.0 migration 4 and
-2.3.0 migration 5, and they no longer change. 2.4.0 and 2.5.0 added none. A
-database created by a build from before 2.0.0 must be recreated, not
-migrated.
+2.3.0 migration 5, and they no longer change. 2.4.0 and 2.5.0 added none,
+and 2.6.0 released migrations 6 and 7. A database created by a build from
+before 2.0.0 must be recreated, not migrated.
+
+Migration 7 lets a contradiction wait for its check. It changes the
+primary key and two checks of `pending_chains`, which now holds a row for
+each kind of arrow a statement waits with, and the check that ties a
+verdict's note to its arrow, and it adds one index. No table, view, column
+or function is added or changed. Migration 6 is described under
+[What a source revised](#what-a-source-revised).
 
 Migration 4 adds `chunk_vectors` and lets the queue and the receipts hold
 embedding work (see [Finding the meaning](#finding-the-meaning)). It needs
