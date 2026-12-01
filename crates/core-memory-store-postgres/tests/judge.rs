@@ -93,6 +93,13 @@ fn said(id: &str, minutes: u32, text: &str) -> SourceEvent {
     said_in("acme", id, minutes, text)
 }
 
+/// A message written at `at`, whenever it is admitted.
+fn said_at(id: &str, at: &str, text: &str) -> SourceEvent {
+    let mut event = serde_json::to_value(said(id, 0, text)).unwrap();
+    event["occurred_at"]["at"] = json!(at);
+    serde_json::from_value(event).unwrap()
+}
+
 /// Admits a one-chunk message and returns its bead.
 fn bead(w: &mut World, event: &SourceEvent) -> BeadId {
     let (_, chunks) = w.accept(event);
@@ -153,8 +160,34 @@ fn answer(reply: Value) -> Result<ModelResponse, TransportError> {
     })
 }
 
-/// A judge that relates nothing, whatever it is shown.
+/// Whether a request is a check: it asks whether memories still stand,
+/// where a read asks what the new ones are related to.
+fn is_check(request: &ModelRequest) -> bool {
+    request.response_schema["properties"]
+        .get("standing")
+        .is_some()
+}
+
+/// The reply of a check: of each memory shown beside the new one, what
+/// `now` says of the new memory and it.
+fn checked(
+    request: &ModelRequest,
+    now: impl Fn(&Value, &Value) -> &'static str,
+) -> Result<ModelResponse, TransportError> {
+    let (listed, new) = shown(request);
+    let standing: Vec<Value> = listed
+        .iter()
+        .map(|memory| json!({"id": memory["id"], "now": now(&new[0], memory)}))
+        .collect();
+    answer(json!({"standing": standing}))
+}
+
+/// A judge that relates nothing, whatever it is shown, and to whose check
+/// everything stands.
 fn nothing(request: &ModelRequest) -> Result<ModelResponse, TransportError> {
+    if is_check(request) {
+        return checked(request, |_, _| "stands");
+    }
     let (_, new) = shown(request);
     answer(json!({
         "new": new.iter().map(|m| json!({"id": m["id"], "related": [], "unsure": []})).collect::<Vec<_>>(),
@@ -162,12 +195,45 @@ fn nothing(request: &ModelRequest) -> Result<ModelResponse, TransportError> {
     }))
 }
 
+/// What a check says of a statement and another memory, where a read gave
+/// them `arrow` from the statement's side.
+fn standing(arrow: &str) -> &'static str {
+    match arrow {
+        "repl" => "replaced",
+        "withdraws" => "withdrawn",
+        "!contradicts" => "disputed",
+        _ => "stands",
+    }
+}
+
 /// A judge that says what `relates` says: for each new memory, the pairs
 /// it relates, as `(text of the new memory, text of the other, arrow)`.
+/// Its check says the same of the same two memories, whichever of them it
+/// is shown as the new one.
 fn judge_saying(
     relates: &'static [(&'static str, &'static str, &'static str)],
 ) -> impl Fn(&ModelRequest) -> Result<ModelResponse, TransportError> + Send + Sync {
     move |request| {
+        if is_check(request) {
+            return checked(request, |new, other| {
+                let text = |memory: &Value| memory["text"].as_str().unwrap_or_default().to_string();
+                let (new, other) = (text(new), text(other));
+                relates
+                    .iter()
+                    .find_map(|(of, with, arrow)| {
+                        if new.contains(of) && other.contains(with) {
+                            Some(standing(arrow))
+                        } else if new.contains(with) && other.contains(of) {
+                            // Said from the other side: the statement the
+                            // check is about is the one that replaces.
+                            Some(standing(arrow.strip_suffix("-by").unwrap_or("")))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or("stands")
+            });
+        }
         let (listed, new) = shown(request);
         let all: Vec<Value> = listed.iter().chain(&new).cloned().collect();
         let entries: Vec<Value> = new
@@ -728,7 +794,9 @@ fn a_second_read_that_differs_changes_nothing_and_both_verdicts_are_kept() {
     bead(&mut w, &said("2", 9, "Maybe Friday would be better?"));
     let first = FnTransport(judge_saying(&[("Maybe Friday", "is on Thursday", "repl")]));
     assert_eq!(handled(round(&mut w, &first)).held, 1);
-    // Read again, the judge sees a question and not a decision.
+    // Asked whether Thursday still stands, the judge sees a question and
+    // not a decision: it stands. That is the check's answer to its own
+    // question, kept as a verdict of `none`.
     let second = FnTransport(judge_saying(&[("Maybe Friday", "is on Thursday", "see")]));
     let report = handled(round(&mut w, &second));
     assert_eq!(
@@ -754,15 +822,15 @@ fn a_second_read_that_differs_changes_nothing_and_both_verdicts_are_kept() {
             row(&[
                 "The launch is on Thursday.",
                 "Maybe Friday would be better?",
-                "near",
+                "none",
                 "undirected",
-                "see",
+                "",
                 ""
             ]),
         ]
     );
-    // Nothing is replaced, no arrow is held any more, and the second read
-    // wrote no relationship of its own.
+    // Nothing is replaced, no arrow is held any more, and the check wrote
+    // no relationship of its own.
     assert!(chain(&w).is_empty());
     assert_eq!(w.count("SELECT count(*) FROM core_memory.edges"), 0);
     assert_eq!(
@@ -820,7 +888,20 @@ fn a_second_read_is_shown_what_lay_between_the_two_statements() {
         let (listed, new) = shown(request);
         let all: Vec<Value> = listed.iter().chain(&new).cloned().collect();
         // A judge that reads the change of mind only where it can see what
-        // brought it about.
+        // brought it about, and whose check does the same.
+        if is_check(request) {
+            let explained = handle(&all, "half price").is_some();
+            return checked(request, |_, other| {
+                let waits = other["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("wait for the paperback"));
+                if waits && explained {
+                    "replaced"
+                } else {
+                    "stands"
+                }
+            });
+        }
         let (Some(wait), Some(price), Some(convinced)) = (
             handle(&all, "wait for the paperback"),
             handle(&all, "half price"),
@@ -984,6 +1065,180 @@ fn a_second_read_goes_ahead_without_a_bead_that_only_stood_between() {
             "The launch is on Thursday."
         ])]
     );
+}
+
+/// The arrows that wait for a check: the statement, the arrow and the
+/// memories it is about.
+fn held(w: &World) -> Vec<Vec<String>> {
+    rows(
+        w,
+        "SELECT (SELECT t.text FROM core_memory.chunk_text AS t WHERE t.chunk_id = p.source_bead),
+                p.arrow,
+                (SELECT string_agg(t.text, ' | ' ORDER BY t.text)
+                   FROM core_memory.chunk_text AS t WHERE t.chunk_id = ANY (p.head_beads))
+           FROM core_memory.pending_chains AS p
+          ORDER BY p.ordinal",
+    )
+}
+
+const VENDOR: &str = "The vendor says the contract renews by itself.";
+const LEGAL: &str = "Legal says it does not renew.";
+
+#[test]
+fn a_contradiction_waits_for_a_check_that_gives_it_again() {
+    let disputes = "SELECT count(*) FROM core_memory.edges WHERE arrow = '!contradicts'";
+    let says = judge_saying(&[("does not renew", "renews by itself", "!contradicts")]);
+    let mut w = judging("second_read = true");
+    bead(&mut w, &said("1", 0, VENDOR));
+    bead(&mut w, &said("2", 9, LEGAL));
+    // The first read gives it. Nothing is written but the verdict, which
+    // says that the arrow waits.
+    let first = handled(round(&mut w, &FnTransport(&says)));
+    assert_eq!((first.held, first.edges, first.verdicts), (1, 0, 1));
+    assert_eq!(w.count(disputes), 0);
+    assert_eq!(
+        verdicts(&w),
+        [row(&[
+            VENDOR,
+            LEGAL,
+            "near",
+            "undirected",
+            "!contradicts",
+            "awaits_second_read"
+        ])]
+    );
+    assert_eq!(held(&w), [row(&[LEGAL, "!contradicts", VENDOR])]);
+    // The check is asked whether the vendor's account still stands. It
+    // says the two cannot both hold, and the contradiction is written.
+    let second = handled(round(&mut w, &FnTransport(&says)));
+    assert_eq!(
+        (
+            second.second_read,
+            second.edges,
+            second.chains,
+            second.verdicts
+        ),
+        (true, 1, 0, 1)
+    );
+    assert_eq!(w.count(disputes), 1);
+    assert_eq!(
+        verdicts(&w)[1],
+        row(&[VENDOR, LEGAL, "near", "undirected", "!contradicts", ""])
+    );
+    assert!(held(&w).is_empty());
+    assert_eq!(w.count("SELECT count(*) FROM core_memory.work"), 0);
+    // Both statements stay current: a contradiction ends nothing.
+    assert!(chain(&w).is_empty());
+
+    // A check to which the account still stands writes nothing. The two
+    // are not in dispute, and no later read is shown them as if they were.
+    let mut w = judging("second_read = true");
+    bead(&mut w, &said("1", 0, VENDOR));
+    bead(&mut w, &said("2", 9, LEGAL));
+    assert_eq!(handled(round(&mut w, &FnTransport(&says))).held, 1);
+    let second = handled(round(&mut w, &FnTransport(nothing)));
+    assert_eq!((second.second_read, second.edges), (true, 0));
+    assert_eq!(w.count(disputes), 0);
+    assert_eq!(
+        verdicts(&w)[1],
+        row(&[VENDOR, LEGAL, "none", "undirected", "", ""])
+    );
+    assert!(held(&w).is_empty());
+    // One that ends the account instead does not agree with the first
+    // read either, and says so.
+    let mut w = judging("second_read = true");
+    bead(&mut w, &said("1", 0, VENDOR));
+    bead(&mut w, &said("2", 9, LEGAL));
+    assert_eq!(handled(round(&mut w, &FnTransport(&says))).held, 1);
+    let ends = judge_saying(&[("does not renew", "renews by itself", "repl")]);
+    let second = handled(round(&mut w, &FnTransport(ends)));
+    assert_eq!((second.edges, second.chains), (0, 0));
+    assert_eq!(
+        verdicts(&w)[1],
+        row(&[
+            VENDOR,
+            LEGAL,
+            "leadsto",
+            "later_to_earlier",
+            "repl",
+            "second_read_differs"
+        ])
+    );
+    assert!(chain(&w).is_empty());
+
+    // With no second read, a contradiction is written at once, as it was.
+    let mut w = judging("second_read = false");
+    bead(&mut w, &said("1", 0, VENDOR));
+    bead(&mut w, &said("2", 9, LEGAL));
+    let only = handled(round(&mut w, &FnTransport(&says)));
+    assert_eq!((only.held, only.edges), (0, 1));
+    assert_eq!(w.count(disputes), 1);
+}
+
+#[test]
+fn a_statement_that_ends_one_memory_and_contradicts_another_is_checked_once() {
+    const THURSDAY: &str = "The launch is on Thursday.";
+    const BOTH: &str = "Legal says it does not renew. The launch moves to Friday.";
+    let says = judge_saying(&[
+        ("moves to Friday", "is on Thursday", "repl"),
+        ("does not renew", "renews by itself", "!contradicts"),
+    ]);
+    let world = || {
+        let mut w = judging("second_read = true");
+        bead(&mut w, &said("1", 0, VENDOR));
+        let (thursday, _) = message(&mut w, &said("2", 3, THURSDAY));
+        bead(&mut w, &said("3", 9, BOTH));
+        let first = handled(round(&mut w, &FnTransport(&says)));
+        assert_eq!((first.held, first.edges, first.chains), (2, 0, 0));
+        (w, thursday)
+    };
+    let (mut w, _) = world();
+    // The statement waits with both arrows, and is owed one check.
+    assert_eq!(
+        held(&w),
+        [
+            row(&[BOTH, "repl", THURSDAY]),
+            row(&[BOTH, "!contradicts", VENDOR])
+        ]
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.work WHERE kind = 'second_read'"),
+        1
+    );
+    let second = handled(round(&mut w, &FnTransport(&says)));
+    assert_eq!(
+        (
+            second.second_read,
+            second.calls,
+            second.chains,
+            second.edges
+        ),
+        (true, 1, 1, 1)
+    );
+    assert_eq!(chain(&w), [row(&["repl", BOTH, THURSDAY])]);
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.edges WHERE arrow = '!contradicts'"),
+        1
+    );
+    assert!(held(&w).is_empty());
+    assert_eq!(w.count("SELECT count(*) FROM core_memory.work"), 0);
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.outbound_calls WHERE purpose = 'second_read'"),
+        1
+    );
+
+    // Erasing the memory one of the arrows is about takes that arrow with
+    // it. The statement still waits with the other, and is owed its check.
+    let (mut w, thursday) = world();
+    erase(&w, thursday);
+    assert_eq!(held(&w), [row(&[BOTH, "!contradicts", VENDOR])]);
+    let second = handled(round(&mut w, &FnTransport(&says)));
+    assert_eq!(
+        (second.second_read, second.chains, second.edges),
+        (true, 0, 1)
+    );
+    assert!(held(&w).is_empty());
+    assert_eq!(w.count("SELECT count(*) FROM core_memory.work"), 0);
 }
 
 #[test]
@@ -1963,6 +2218,89 @@ fn a_bead_that_arrives_late_meets_the_beads_after_it_and_no_pair_is_read_twice()
 }
 
 #[test]
+fn with_no_limit_in_time_the_nearest_beads_are_shown_however_long_ago() {
+    // One new bead to a read and the two nearest shown. No `window_ms`.
+    let mut w = judging("max_new_beads = 1\nmax_window_beads = 2\nmax_conflict_beads = 0");
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    let texts = |memories: &[Value]| -> Vec<String> {
+        memories
+            .iter()
+            .map(|m| m["text"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let read = |w: &mut World| {
+        handled(round(w, &transport));
+        let (listed, new) = shown(requests.lock().unwrap().last().unwrap());
+        (texts(&listed), texts(&new))
+    };
+    bead(&mut w, &said("a", 10, "a"));
+    bead(&mut w, &said("b", 20, "b"));
+    bead(&mut w, &said("c", 30, "c"));
+    assert_eq!(handled(round(&mut w, &transport)).calls, 0);
+    assert_eq!(read(&mut w), (vec!["a".to_string()], vec!["b".to_string()]));
+    assert_eq!(
+        read(&mut w),
+        (
+            vec!["a".to_string(), "b".to_string()],
+            vec!["c".to_string()]
+        )
+    );
+    // Forty days on, a message is still read with the two before it: how
+    // many are shown is the only limit.
+    bead(&mut w, &said_at("d", "2026-12-05T12:00:00Z", "d"));
+    assert_eq!(
+        read(&mut w),
+        (
+            vec!["b".to_string(), "c".to_string()],
+            vec!["d".to_string()]
+        )
+    );
+    // And one written long before them all, arriving late, with the two
+    // after it.
+    bead(&mut w, &said_at("e", "2026-09-01T12:00:00Z", "e"));
+    assert_eq!(
+        read(&mut w),
+        (
+            vec!["a".to_string(), "b".to_string()],
+            vec!["e".to_string()]
+        )
+    );
+}
+
+#[test]
+fn a_window_is_found_among_a_bounded_number_of_the_nearest_beads() {
+    // One bead shown, so the fifty nearest in time are read to find it.
+    let world = |waiting: u32| {
+        let mut w = judging("max_new_beads = 1\nmax_window_beads = 1\nmax_conflict_beads = 0");
+        let transport = FnTransport(nothing);
+        bead(&mut w, &said("a", 0, "a"));
+        assert_eq!(handled(round(&mut w, &transport)).calls, 0);
+        // The last message arrives first, then those written before it,
+        // which wait their own turn and are shown to nobody until then.
+        bead(&mut w, &said("z", 700, "z"));
+        w.clock.advance_millis(1);
+        for n in 0..waiting {
+            bead(&mut w, &said(&format!("m{n}"), 600 + n, "m"));
+        }
+        handled(round(&mut w, &transport))
+    };
+    // Forty wait between the two: the read goes past them and finds `a`.
+    let near = world(40);
+    assert_eq!((near.calls, near.verdicts), (1, 1));
+    // Sixty: the fifty nearest all wait, and the read stops there. The
+    // message is settled with nothing beside it, as when nothing is near.
+    let far = world(60);
+    assert_eq!(
+        (far.calls, far.verdicts, far.problem),
+        (0, 0, Some("nothing_to_compare"))
+    );
+}
+
+#[test]
 fn the_window_is_the_nearest_beads_up_to_its_limits_and_open_disputes_come_first() {
     let mut w = judging("max_new_beads = 1\nmax_window_beads = 3\nmax_conflict_beads = 2");
     let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
@@ -2462,7 +2800,7 @@ fn permit_request<'a>(
         purpose: Purpose::Judge,
         new,
         window: WindowOf::Near {
-            within_ms: 3_600_000,
+            within_ms: Some(3_600_000),
             max_beads: 10,
             max_bytes: 10_000,
             conflict_beads: 0,
@@ -2683,7 +3021,7 @@ fn the_end_of_a_judges_call_is_recorded_once() {
         &judged,
         core_memory_core::judge::Recording {
             id_key: &batch.id_key,
-            hold_chains: false,
+            hold: false,
         },
     );
     let finish = core_memory_core::store::JudgmentFinish {
@@ -2978,12 +3316,9 @@ fn the_engine_role_judges_and_cannot_rewrite_what_was_judged() {
         );
     }
     let transport = FnTransport(|request: &ModelRequest| {
-        let (listed, new) = shown(request);
-        if new.len() == 1 {
-            // The second read of the held arrow.
-            return answer(json!({"new": [{"id": "N1", "unsure": [], "related": [
-                {"to": listed[0]["id"], "arrow": "repl"}]}],
-                "names": []}));
+        if is_check(request) {
+            // The check of the held arrow.
+            return checked(request, |_, _| "replaced");
         }
         answer(json!({"new": [
             {"id": "N1", "related": [], "unsure": []},
@@ -3549,7 +3884,7 @@ fn a_reply_that_comes_after_its_lease_ran_out_stores_nothing_for_work_another_wo
             &judged,
             Recording {
                 id_key,
-                hold_chains: false,
+                hold: false,
             },
         );
         store
@@ -3601,7 +3936,7 @@ fn a_reply_that_comes_after_its_lease_ran_out_stores_nothing_for_work_another_wo
 
 #[test]
 fn a_late_second_read_settles_no_arrow_it_did_not_read() {
-    use core_memory_core::judge::{Names, second_judgment, validate};
+    use core_memory_core::judge::{second_judgment, validate_check};
     use core_memory_core::store::{CallResult, JudgmentFinish};
 
     let mut w = judging("second_read = true");
@@ -3614,9 +3949,10 @@ fn a_late_second_read_settles_no_arrow_it_did_not_read() {
     // Worker A claims the second read and is permitted.
     let a_claim = claim(&w, 4);
     let a_batch = w.store.claim_judgment(&a_claim).unwrap().unwrap();
-    let JudgeWork::SecondRead { arrow, heads, .. } = &a_batch.work else {
+    let JudgeWork::SecondRead { held: a_held, .. } = &a_batch.work else {
         panic!("not a second read: {:?}", a_batch.work);
     };
+    let (_, heads) = a_held.chain.as_ref().expect("an arrow that ends a bead");
     assert_eq!(heads.as_slice(), [h]);
     let a_new = [s];
     let mut request = permit_request(w.clock.now(), &reader, &a_new, &some_cost);
@@ -3654,14 +3990,12 @@ fn a_late_second_read_settles_no_arrow_it_did_not_read() {
 
     // A's reply arrives: its read of (S, H) agreed. It settles nothing it
     // did not read: the arrow of (S, H2) still waits for its own.
-    let a_judged = validate(
-        r#"{"new": [{"id": "N1", "unsure": [], "related": [
-               {"to": "B1", "arrow": "repl"}]}], "names": []}"#,
+    let a_checked = validate_check(
+        r#"{"standing": [{"id": "B1", "now": "replaced"}]}"#,
         &a_shown,
-        Names::MustBeFound,
     )
     .unwrap();
-    let a_write = second_judgment(&a_shown, &a_judged, (*arrow, heads));
+    let a_write = second_judgment(&a_shown, &a_checked, a_held);
     let a_finished = w
         .store
         .finish_judgment(&JudgmentFinish {
@@ -4271,4 +4605,85 @@ fn the_tables_keep_a_chain_growing_at_its_head_whoever_writes_to_them() {
         told.contains("inside the text of each of its chunks"),
         "{told}"
     );
+}
+
+#[test]
+fn version_7_changes_the_rules_of_held_arrows_and_nothing_else_a_host_sees() {
+    let db = core_memory_store_postgres::testing::TestDb::create_at(6);
+    let mut client = db.connect();
+    let names: Vec<String> = client
+        .query(
+            "SELECT c.relname::text FROM pg_catalog.pg_class AS c
+              WHERE c.relnamespace = 'core_memory'::regnamespace AND c.relkind IN ('r', 'v')
+             UNION
+             SELECT p.proname::text FROM pg_catalog.pg_proc AS p
+              WHERE p.pronamespace = 'core_memory'::regnamespace",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let before = common::fingerprint(&mut client, &names);
+    assert!(before.len() > 200, "{}", before.len());
+
+    db.migrate();
+
+    // No table, view or function is added, and every column, right, view
+    // and function is as it was. What changes are four rules, each named:
+    // a statement may wait with a contradiction beside the arrow that
+    // would end beads, and a contradiction's verdict may say that it
+    // waits.
+    let after = common::fingerprint(&mut client, &names);
+    let named = |lines: Vec<&String>| -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| line.split(' ').take(3).collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    assert_eq!(
+        named(before.iter().filter(|line| !after.contains(line)).collect()),
+        [
+            "constraint pending_chains pending_chains_arrow_check",
+            "constraint pending_chains pending_chains_head_beads_check",
+            "constraint pending_chains pending_chains_pkey",
+            "constraint verdicts verdicts_check3",
+        ]
+    );
+    assert_eq!(
+        named(after.iter().filter(|line| !before.contains(line)).collect()),
+        [
+            "constraint pending_chains pending_chains_arrow_check",
+            "constraint pending_chains pending_chains_head_beads_check",
+            "constraint pending_chains pending_chains_pkey",
+            "constraint verdicts verdicts_note_arrow_check",
+        ]
+    );
+    let relations = client
+        .query_one(
+            "SELECT count(*) FROM pg_catalog.pg_class AS c
+              WHERE c.relnamespace = 'core_memory'::regnamespace AND c.relkind IN ('r', 'v')
+                AND NOT c.relname = ANY ($1)",
+            &[&names],
+        )
+        .unwrap()
+        .get::<_, i64>(0);
+    assert_eq!(relations, 0);
+    // The rules themselves: a statement waits with one row for each kind
+    // of arrow, and a contradiction is one of the kinds.
+    let rule = |client: &mut postgres::Client, name: &str| -> String {
+        client
+            .query_one(
+                "SELECT pg_catalog.pg_get_constraintdef(k.oid) FROM pg_catalog.pg_constraint AS k
+                  WHERE k.conrelid = 'core_memory.pending_chains'::regclass AND k.conname = $1",
+                &[&name],
+            )
+            .unwrap()
+            .get(0)
+    };
+    assert_eq!(
+        rule(&mut client, "pending_chains_pkey"),
+        "PRIMARY KEY (source_bead, arrow)"
+    );
+    assert!(rule(&mut client, "pending_chains_arrow_check").contains("'!contradicts'"));
 }

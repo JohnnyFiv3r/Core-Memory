@@ -307,3 +307,66 @@ pub fn behind_a_migration<T: Send>(db: &TestDb, what: &str, call: impl FnOnce() 
         waiting.join().unwrap()
     })
 }
+
+/// Everything a host can see of the tables, views and functions of
+/// `core_memory` named in `names`: columns, rules, rights and definitions.
+pub fn fingerprint(client: &mut postgres::Client, names: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (what, sql) in [
+        (
+            "column",
+            "SELECT c.relname || '.' || a.attname || ' ' ||
+                    pg_catalog.format_type(a.atttypid, a.atttypmod) || ' ' || a.attnotnull::text
+                    || ' ' || coalesce(a.attstattarget::text, 'default')
+               FROM pg_catalog.pg_attribute AS a
+               JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
+              WHERE c.relnamespace = 'core_memory'::regnamespace AND a.attnum > 0
+                AND NOT a.attisdropped AND c.relkind IN ('r', 'v') AND c.relname = ANY ($1)",
+        ),
+        (
+            "relation",
+            "SELECT c.relname || ' ' || c.relkind::text || ' ' || c.relrowsecurity::text || ' '
+                    || coalesce(c.reloptions::text, '') || ' ' || coalesce(c.relacl::text, '')
+                    || ' ' || CASE WHEN c.relkind = 'v'
+                                   THEN pg_catalog.pg_get_viewdef(c.oid) ELSE '' END
+               FROM pg_catalog.pg_class AS c
+              WHERE c.relnamespace = 'core_memory'::regnamespace
+                AND c.relkind IN ('r', 'v') AND c.relname = ANY ($1)",
+        ),
+        (
+            "constraint",
+            "SELECT c.relname || ' ' || k.conname || ' ' || pg_catalog.pg_get_constraintdef(k.oid)
+               FROM pg_catalog.pg_constraint AS k
+               JOIN pg_catalog.pg_class AS c ON c.oid = k.conrelid
+              WHERE c.relnamespace = 'core_memory'::regnamespace AND c.relname = ANY ($1)",
+        ),
+        (
+            "trigger",
+            "SELECT c.relname || ' ' || pg_catalog.pg_get_triggerdef(t.oid)
+               FROM pg_catalog.pg_trigger AS t
+               JOIN pg_catalog.pg_class AS c ON c.oid = t.tgrelid
+              WHERE c.relnamespace = 'core_memory'::regnamespace AND NOT t.tgisinternal
+                AND c.relname = ANY ($1)",
+        ),
+        (
+            "policy",
+            "SELECT p.tablename || ' ' || p.policyname || ' ' || p.roles::text || ' ' || p.cmd
+                    || ' ' || coalesce(p.qual, '') || ' ' || coalesce(p.with_check, '')
+               FROM pg_catalog.pg_policies AS p
+              WHERE p.schemaname = 'core_memory' AND p.tablename = ANY ($1)",
+        ),
+        (
+            "function",
+            "SELECT p.proname || ' ' || pg_catalog.pg_get_functiondef(p.oid) || ' '
+                    || coalesce(p.proacl::text, '')
+               FROM pg_catalog.pg_proc AS p
+              WHERE p.pronamespace = 'core_memory'::regnamespace AND p.proname = ANY ($1)",
+        ),
+    ] {
+        for row in client.query(sql, &[&names]).unwrap() {
+            out.push(format!("{what} {}", row.get::<_, String>(0)));
+        }
+    }
+    out.sort();
+    out
+}

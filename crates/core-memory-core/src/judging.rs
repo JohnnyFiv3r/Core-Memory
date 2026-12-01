@@ -13,23 +13,28 @@
 //!
 //! Nothing here logs or returns a bead's text or a model's.
 
-use core_memory_contract::{Arrow, BeadId, CallId, ReaderRef, Sha256Digest, Timestamp};
+use core_memory_contract::{BeadId, CallId, ReaderRef, Sha256Digest, Timestamp};
 
 use crate::engine::Engine;
 use crate::error::{ConfigError, EngineError};
 use crate::ident::is_identifier;
 use crate::judge::{
-    Fault, JudgeConfig, Judged, Names, RUBRIC_REV, Recording, Rejected, content_bytes,
-    judge_binding_rev, judgment, render, second_judgment, validate,
+    Checked, Fault, JudgeConfig, Judged, Names, RUBRIC_REV, Recording, Rejected, content_bytes,
+    judge_binding_rev, judgment, render, render_check, second_judgment, validate, validate_check,
 };
 use crate::model::{BindingConfig, ModelRequest, ModelTransport, Usage};
 use crate::read::repair;
 use crate::reader::{DEFER_MS, Failure, LEASE_MARGIN_MS, asked_again, counted, failure};
 use crate::store::{
-    CallResult, JudgeBatch, JudgeClaim, JudgePermit, JudgePermitRequest, JudgeSettle, JudgeWork,
-    JudgmentFinish, JudgmentFinished, JudgmentWrite, LeasedBead, Purpose, Sending, Shown, Store,
-    WindowOf, Withheld, WorkItem, WorkNext, WorkUpdate, tokens_in,
+    CallResult, HeldArrows, JudgeBatch, JudgeClaim, JudgePermit, JudgePermitRequest, JudgeSettle,
+    JudgeWork, JudgmentFinish, JudgmentFinished, JudgmentWrite, LeasedBead, Purpose, Sending,
+    Shown, Store, WindowOf, Withheld, WorkItem, WorkNext, WorkUpdate, tokens_in,
 };
+
+/// How far apart in time the new beads of one read may lie when the window
+/// has no limit in time: half of seven days, as it was while seven days was
+/// the window. Beads further apart are read in turn.
+const READ_TOGETHER_WITHIN_MS: u64 = 302_400_000;
 
 /// A judge ready to run: its settings and its binding, validated.
 #[derive(Debug, Clone)]
@@ -84,7 +89,9 @@ impl CompiledJudge {
         )?;
         // A year in milliseconds is far more than any window, and keeps
         // sums of times well inside what a timestamp holds.
-        within("window_ms", settings.window_ms, 1, 366 * 86_400_000)?;
+        if let Some(window_ms) = settings.window_ms {
+            within("window_ms", window_ms, 1, 366 * 86_400_000)?;
+        }
         if settings.max_attempts == 0 {
             return Err(ConfigError::new("judge.max_attempts must be 1 or more"));
         }
@@ -192,7 +199,7 @@ impl JudgeReport {
         self.reply_faults.sort();
     }
 
-    fn stored(&mut self, finished: JudgmentFinished, judged: &Judged) {
+    fn stored(&mut self, finished: JudgmentFinished, names_rejected: u32) {
         self.judged = finished.judged;
         self.verdicts = finished.verdicts;
         self.edges = finished.edges;
@@ -201,7 +208,7 @@ impl JudgeReport {
         self.chains_dropped = finished.chains_dropped;
         self.groups = finished.groups;
         self.names = finished.names;
-        self.names_rejected = judged.names_rejected;
+        self.names_rejected = names_rejected;
         self.dropped = finished.dropped;
     }
 }
@@ -216,9 +223,15 @@ struct Reading<'a> {
     /// The lease the claim set on them. Whatever settles their work names
     /// it, so a worker whose lease ran out changes nothing.
     lease: Timestamp,
-    /// For a second read: the arrow that is held and the beads it would
-    /// end.
-    held: Option<(Arrow, &'a [BeadId])>,
+    /// For a check: the arrows that are held, and the beads they are
+    /// about.
+    held: Option<&'a HeldArrows>,
+}
+
+/// What a valid reply says: a read's, or a check's.
+enum Said {
+    Read(Judged),
+    Check(Checked),
 }
 
 impl Reading<'_> {
@@ -299,8 +312,13 @@ impl Engine {
             max_new: judge.settings.max_new_beads,
             max_attempts: judge.settings.max_attempts,
             // Any two beads this far from one bead are within the window
-            // of each other.
-            within_ms: judge.settings.window_ms / 2,
+            // of each other. A window with no limit in time holds whatever
+            // is nearest, so beads far apart are read in turn: the later
+            // one meets the earlier as a stored bead.
+            within_ms: judge
+                .settings
+                .window_ms
+                .map_or(READ_TOGETHER_WITHIN_MS, |window_ms| window_ms / 2),
             // A chunk's bead waits for its read only if something reads.
             wait_for_reads_ms: self
                 .reader
@@ -319,17 +337,13 @@ impl Engine {
                 lease: claim.lease_until,
                 held: None,
             },
-            JudgeWork::SecondRead {
-                source,
-                arrow,
-                heads,
-            } => Reading {
+            JudgeWork::SecondRead { source, held } => Reading {
                 judge,
                 batch: &batch,
                 purpose: Purpose::SecondRead,
                 leased: vec![*source],
                 lease: claim.lease_until,
-                held: Some((*arrow, heads)),
+                held: Some(held),
             },
         };
         let mut report = JudgeReport {
@@ -362,8 +376,19 @@ impl Engine {
             })
         };
         let new: Vec<BeadId> = reading.leased.iter().map(|bead| bead.bead_id).collect();
+        // A check has instructions and a reply of its own.
+        let max_output_tokens = judge.binding.max_output_tokens;
+        let ask = |shown: &Shown| match reading.held {
+            Some(_) => render_check(shown, max_output_tokens),
+            None => render(shown, max_output_tokens),
+        };
+        let read_reply = |reply: &str, shown: &Shown, names: Names| match reading.held {
+            Some(_) => validate_check(reply, shown).map(Said::Check),
+            None => validate(reply, shown, names).map(Said::Read),
+        };
+        let held_beads = reading.held.map(HeldArrows::beads).unwrap_or_default();
         let window = match reading.held {
-            Some((_, heads)) => WindowOf::Held(heads),
+            Some(_) => WindowOf::Held(&held_beads),
             None => WindowOf::Near {
                 within_ms: settings.window_ms,
                 max_beads: settings.max_window_beads,
@@ -383,7 +408,7 @@ impl Engine {
             reader: &judge.reader_ref,
             attempt: 1,
             repairs: None,
-            sending: &|shown| costs(&render(shown, judge.binding.max_output_tokens), shown),
+            sending: &|shown| costs(&ask(shown), shown),
             budget: judge.binding.budget,
             at: now,
         };
@@ -416,7 +441,7 @@ impl Engine {
         let shown_new: Vec<BeadId> = shown.new.iter().map(|bead| bead.bead_id).collect();
         let shown_window: Vec<BeadId> = shown.window.iter().map(|bead| bead.bead_id).collect();
 
-        let request = render(&shown, judge.binding.max_output_tokens);
+        let request = ask(&shown);
         let response = match transport.send(&judge.binding, &request) {
             Ok(response) => response,
             Err(e) => {
@@ -440,13 +465,13 @@ impl Engine {
             }
         };
         report.count(&response.usage);
-        let rejected = match validate(&response.text, &shown, Names::MustBeFound) {
-            Ok(judged) => {
+        let rejected = match read_reply(&response.text, &shown, Names::MustBeFound) {
+            Ok(said) => {
                 return self.store_judgment(
                     store,
                     reading,
                     (call_id, response.usage),
-                    (&shown, &judged),
+                    (&shown, &said),
                     aside,
                     report,
                 );
@@ -524,12 +549,12 @@ impl Engine {
             }
         };
         report.count(&response.usage);
-        match validate(&response.text, &shown, Names::DropUnfound) {
-            Ok(judged) => self.store_judgment(
+        match read_reply(&response.text, &shown, Names::DropUnfound) {
+            Ok(said) => self.store_judgment(
                 store,
                 reading,
                 (repair_call, response.usage),
-                (&shown, &judged),
+                (&shown, &said),
                 Vec::new(),
                 report,
             ),
@@ -575,26 +600,31 @@ impl Engine {
         store: &mut dyn Store,
         reading: &Reading<'_>,
         (call_id, usage): (CallId, Usage),
-        (shown, judged): (&Shown, &Judged),
+        (shown, said): (&Shown, &Said),
         work: Vec<WorkUpdate>,
         report: &mut JudgeReport,
     ) -> Result<(), EngineError> {
         let id_key = &reading.batch.id_key;
-        let (write, settles) = match reading.held {
-            Some(held) => (
-                second_judgment(shown, judged, held),
+        // A check is read as one only where arrows are held. With none
+        // held it would settle nothing.
+        let nothing_held = HeldArrows::default();
+        let (write, settles, names_rejected) = match said {
+            Said::Check(checked) => (
+                second_judgment(shown, checked, reading.held.unwrap_or(&nothing_held)),
                 shown.new.first().map(|source| source.bead_id),
+                0,
             ),
-            None => (
+            Said::Read(judged) => (
                 judgment(
                     shown,
                     judged,
                     Recording {
                         id_key,
-                        hold_chains: reading.judge.settings.second_read,
+                        hold: reading.judge.settings.second_read,
                     },
                 ),
                 None,
+                judged.names_rejected,
             ),
         };
         let finished = self.finish_judgment(
@@ -609,7 +639,7 @@ impl Engine {
                 work,
             },
         )?;
-        report.stored(finished, judged);
+        report.stored(finished, names_rejected);
         Ok(())
     }
 
@@ -817,7 +847,15 @@ max_output_tokens = 2000
                 judge.settings.max_new_beads,
                 judge.settings.max_window_beads
             ),
-            (8, 40)
+            (8, 48)
+        );
+        // How many memories are shown is the only limit on how far back
+        // they lie, unless a limit in time is set.
+        assert_eq!(judge.settings.window_ms, None);
+        let limited = engine("binding = \"careful\"\nwindow_ms = 604800000", "").unwrap();
+        assert_eq!(
+            limited.judge().unwrap().settings.window_ms,
+            Some(604_800_000)
         );
 
         let refused = |judge: &str, binding: &str| engine(judge, binding).unwrap_err();
@@ -835,8 +873,8 @@ max_output_tokens = 2000
             ("max_window_bytes = 0", "judge.max_window_bytes"),
             ("window_ms = 0", "judge.window_ms"),
             (
-                "max_conflict_beads = 41",
-                "judge.max_conflict_beads must be 0 to 40",
+                "max_conflict_beads = 49",
+                "judge.max_conflict_beads must be 0 to 48",
             ),
             ("max_attempts = 0", "judge.max_attempts"),
         ] {

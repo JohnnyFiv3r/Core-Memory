@@ -16,9 +16,9 @@ use core_memory_contract::{
 };
 use core_memory_core::StoreError;
 use core_memory_core::store::{
-    ChainWrite, Change, JudgeBatch, JudgeClaim, JudgePermit, JudgePermitRequest, JudgeWork,
-    JudgmentFinish, JudgmentFinished, JudgmentWrite, LeasedBead, Purpose, ScopeState, Sending,
-    Shown, ShownBead, ShownContent, WindowOf, Withheld,
+    ChainWrite, Change, DisputeWrite, HeldArrows, JudgeBatch, JudgeClaim, JudgePermit,
+    JudgePermitRequest, JudgeWork, JudgmentFinish, JudgmentFinished, JudgmentWrite, LeasedBead,
+    Purpose, ScopeState, Sending, Shown, ShownBead, ShownContent, WindowOf, Withheld,
 };
 use postgres::GenericClient;
 use postgres::types::Json;
@@ -314,6 +314,10 @@ fn between<C: GenericClient>(
 /// it, at most.
 const NAMED_PER_BEAD: usize = 4;
 
+/// How many beads are read, nearest in time first, for each bead a window
+/// may show. A window with no limit in time is found among these.
+const SCAN_PER_SHOWN: u32 = 50;
+
 /// The beads near the new ones that a judge may be shown, most wanted
 /// first: the beads of open disputes, then the beads of the events the new
 /// beads' sources name, then by distance in time.
@@ -477,20 +481,32 @@ fn near<C: GenericClient>(
     // The beads between the new ones, then those before and after them,
     // nearest first. Chosen by time alone, among beads that may be shown
     // and are not waiting to be judged themselves.
+    //
+    // A stretch with no limit in time could be read to the end of the
+    // workspace, where the beads nearest in time may not be shown: those of
+    // a paused scope, or tool calls no model has read. So no more than
+    // `scan` beads are read, nearest first, and the window is taken from
+    // those. Where they may be shown, the first `max_beads` are enough and
+    // the read stops there.
+    let scan = at_most(max_beads.saturating_mul(SCAN_PER_SHOWN));
     let stretch = |tx: &mut C,
                    range: &str,
+                   nearest: &str,
                    order: &str,
-                   low: OffsetDateTime,
-                   high: OffsetDateTime|
+                   low: Option<OffsetDateTime>,
+                   high: Option<OffsetDateTime>|
      -> Result<Vec<(Uuid, OffsetDateTime)>, StoreError> {
         let rows = tx
             .query(
                 &format!(
                     "SELECT b.bead_id, b.time_at
-                       FROM core_memory.beads AS b
+                       FROM (SELECT b.*
+                               FROM core_memory.beads AS b
+                              WHERE b.workspace_id = $1 AND {range}
+                              ORDER BY {nearest}
+                              LIMIT $9) AS b
                        JOIN core_memory.scopes AS s ON s.scope = b.scope
-                      WHERE b.workspace_id = $1 AND {range}
-                        AND b.state = 'live' AND b.kind IN ('chunk', 'tool')
+                      WHERE b.state = 'live' AND b.kind IN ('chunk', 'tool')
                         AND b.bead_id <> ALL ($4)
                         AND s.state = 'active'
                         AND EXISTS (
@@ -517,31 +533,39 @@ fn near<C: GenericClient>(
                     &at_most(max_beads),
                     &new_ids,
                     &rev,
+                    &scan,
                 ],
             )
             .map_err(backend)?;
         Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
     };
+    // A side with no limit is open: `NULL` stands for the end of time on
+    // that side, and the index still leads the read from the other.
+    const LOW: &str = "coalesce($2::timestamptz, '-infinity')";
+    const HIGH: &str = "coalesce($3::timestamptz, 'infinity')";
     let between = stretch(
         tx,
-        "b.time_at >= $2 AND b.time_at <= $3",
+        &format!("b.time_at >= {LOW} AND b.time_at <= {HIGH}"),
+        "b.time_at DESC, b.seq DESC",
         "b.seq DESC",
-        from,
-        to,
+        Some(from),
+        Some(to),
     )?;
     let before = stretch(
         tx,
-        "b.time_at >= $2 AND b.time_at < $3",
+        &format!("b.time_at >= {LOW} AND b.time_at < {HIGH}"),
         "b.time_at DESC, b.seq DESC",
-        moved(from, within_ms, false),
-        from,
+        "b.time_at DESC, b.seq DESC",
+        within_ms.map(|within_ms| moved(from, within_ms, false)),
+        Some(from),
     )?;
     let after = stretch(
         tx,
-        "b.time_at > $2 AND b.time_at <= $3",
+        &format!("b.time_at > {LOW} AND b.time_at <= {HIGH}"),
         "b.time_at, b.seq",
-        to,
-        moved(to, within_ms, true),
+        "b.time_at, b.seq",
+        Some(to),
+        within_ms.map(|within_ms| moved(to, within_ms, true)),
     )?;
     for (id, _) in between {
         want(&mut wanted, id);
@@ -621,6 +645,24 @@ impl PostgresStore {
         for kind in [Purpose::Judge, Purpose::SecondRead] {
             set_aside_spent(&mut tx, kind, claim.max_attempts, claim.now)?;
         }
+        // Every held arrow is owed its check. Erasing a bead removes the
+        // held arrows that were about it, and the check of their statement
+        // with them. Where that statement still waits with an arrow about
+        // other beads, the check is owed again.
+        tx.execute(
+            "INSERT INTO core_memory.work
+                 (kind, item_id, event_id, workspace_id, scope, state, not_before, enqueued_at)
+             SELECT DISTINCT 'second_read', b.bead_id, b.event_id, b.workspace_id, b.scope,
+                    'ready', $1::timestamptz, $1::timestamptz
+               FROM core_memory.pending_chains AS p
+               JOIN core_memory.beads AS b ON b.bead_id = p.source_bead
+              WHERE NOT EXISTS (
+                    SELECT 1 FROM core_memory.work AS w
+                     WHERE w.kind = 'second_read' AND w.item_id = p.source_bead)
+             ON CONFLICT (kind, item_id) DO NOTHING",
+            &[&claim.now.0],
+        )
+        .map_err(backend)?;
         tx.commit().map_err(backend)?;
 
         let mut tx = write_transaction(self.client()?)?;
@@ -695,28 +737,32 @@ impl PostgresStore {
         // current in its chain is not. Arrows that share a bead are read
         // in the order they were held, so a chain is written from its
         // oldest statement on. One whose earlier neighbour was set aside
-        // as failed does not wait for it.
+        // as failed does not wait for it. A statement may wait with an
+        // arrow that ends beads and with contradictions: one check settles
+        // them all, and it waits while any of them does.
         loop {
             let Some(row) = tx
                 .query_opt(
                     &format!(
                         "SELECT w.item_id
                            FROM core_memory.work AS w
-                           LEFT JOIN core_memory.pending_chains AS p
-                             ON p.source_bead = w.item_id
                           WHERE w.workspace_id = $2 AND w.kind = 'second_read' AND {DUE}
                             AND NOT EXISTS (
                                 SELECT 1
-                                  FROM core_memory.pending_chains AS e
+                                  FROM core_memory.pending_chains AS p
+                                  JOIN core_memory.pending_chains AS e
+                                    ON e.workspace_id = p.workspace_id
+                                   AND e.ordinal < p.ordinal
+                                   AND e.source_bead <> p.source_bead
                                   JOIN core_memory.work AS ew
                                     ON ew.kind = 'second_read' AND ew.item_id = e.source_bead
-                                 WHERE e.workspace_id = p.workspace_id
-                                   AND e.ordinal < p.ordinal AND ew.state <> 'failed'
+                                 WHERE p.source_bead = w.item_id AND ew.state <> 'failed'
                                    AND (e.source_bead = ANY (p.head_beads)
                                         OR p.source_bead = ANY (e.head_beads)
                                         OR e.head_beads && p.head_beads))
-                          ORDER BY p.ordinal NULLS FIRST, w.not_before, w.enqueued_at,
-                                   w.item_id
+                          ORDER BY (SELECT min(p.ordinal) FROM core_memory.pending_chains AS p
+                                     WHERE p.source_bead = w.item_id) NULLS FIRST,
+                                   w.not_before, w.enqueued_at, w.item_id
                           LIMIT 1
                             FOR UPDATE OF w SKIP LOCKED"
                     ),
@@ -727,8 +773,8 @@ impl PostgresStore {
                 break;
             };
             let source: Uuid = row.get(0);
-            let Some(held) = tx
-                .query_opt(
+            let rows = tx
+                .query(
                     "SELECT p.arrow, p.head_beads,
                             (SELECT bool_and(b.state = 'live') FROM core_memory.beads AS b
                               WHERE b.bead_id = p.source_bead OR b.bead_id = ANY (p.head_beads)),
@@ -745,41 +791,54 @@ impl PostgresStore {
                               WHERE e.from_bead = p.source_bead
                                 AND e.arrow IN ('repl', 'withdraws'))
                        FROM core_memory.pending_chains AS p
-                      WHERE p.source_bead = $1",
-                    &[&source],
-                )
-                .map_err(backend)?
-            else {
-                // The arrow is no longer held, so its second read is no
-                // longer owed.
-                tx.execute(
-                    "DELETE FROM core_memory.work WHERE kind = 'second_read' AND item_id = $1",
+                      WHERE p.source_bead = $1
+                      ORDER BY p.ordinal",
                     &[&source],
                 )
                 .map_err(backend)?;
-                continue;
-            };
-            let arrow = arrow_named(held.get(0))?;
-            let heads: Vec<Uuid> = held.get(1);
-            let live = held.get::<_, Option<bool>>(2).unwrap_or(false);
-            let ended: bool = held.get(3);
-            let carried = held
-                .get::<_, Option<&str>>(4)
-                .map(arrow_named)
-                .transpose()?;
-            let ends = usize::try_from(held.get::<_, i64>(5)).unwrap_or(usize::MAX);
-            let room = carried
-                .is_none_or(|carried| carried == arrow && ends.saturating_add(heads.len()) <= 2);
-            if !live || ended || !room {
-                // The arrow can no longer be written: a bead it is about
-                // was replaced or withdrawn meanwhile, or its source ended
-                // beads with an arrow it cannot join. No second read is
-                // made for it, and its first verdict keeps its note.
-                tx.execute(
-                    "DELETE FROM core_memory.pending_chains WHERE source_bead = $1",
-                    &[&source],
-                )
-                .map_err(backend)?;
+            let mut waiting = HeldArrows::default();
+            for held in &rows {
+                let arrow = arrow_named(held.get(0))?;
+                let heads: Vec<Uuid> = held.get(1);
+                let live = held.get::<_, Option<bool>>(2).unwrap_or(false);
+                // A contradiction ends nothing, so nothing that became of
+                // its beads since keeps it from being written. An arrow
+                // that ends beads can no longer be written once a bead it
+                // is about was replaced or withdrawn meanwhile, or its
+                // source ended beads with an arrow it cannot join. No check
+                // is made for it then, and its first verdict keeps its
+                // note.
+                let writable = live
+                    && (arrow.disputes() || {
+                        let ended: bool = held.get(3);
+                        let carried = held
+                            .get::<_, Option<&str>>(4)
+                            .map(arrow_named)
+                            .transpose()?;
+                        let ends = usize::try_from(held.get::<_, i64>(5)).unwrap_or(usize::MAX);
+                        let room = carried.is_none_or(|carried| {
+                            carried == arrow && ends.saturating_add(heads.len()) <= 2
+                        });
+                        !ended && room
+                    });
+                if !writable {
+                    tx.execute(
+                        "DELETE FROM core_memory.pending_chains
+                          WHERE source_bead = $1 AND arrow = $2",
+                        &[&source, &arrow.as_str()],
+                    )
+                    .map_err(backend)?;
+                    continue;
+                }
+                let heads: Vec<BeadId> = heads.into_iter().map(BeadId).collect();
+                if arrow.disputes() {
+                    waiting.disputes = heads;
+                } else {
+                    waiting.chain = Some((arrow, heads));
+                }
+            }
+            if waiting.chain.is_none() && waiting.disputes.is_empty() {
+                // No arrow is held any longer, so no check is owed.
                 tx.execute(
                     "DELETE FROM core_memory.work WHERE kind = 'second_read' AND item_id = $1",
                     &[&source],
@@ -797,8 +856,7 @@ impl PostgresStore {
                         bead_id: BeadId(source),
                         attempts: attempts.get(&source).copied().unwrap_or(1),
                     },
-                    arrow,
-                    heads: heads.into_iter().map(BeadId).collect(),
+                    held: waiting,
                 },
             }));
         }
@@ -1610,6 +1668,13 @@ fn store_judgment(
         .iter()
         .filter(|n| is_owed(&n.read_for) && is_valid(&n.a_bead) && is_valid(&n.b_bead))
         .collect();
+    // The contradictions that wait for their check, where both statements
+    // may still be written about.
+    let disputes: Vec<&DisputeWrite> = j
+        .disputes
+        .iter()
+        .filter(|d| is_owed(&d.read_for) && is_valid(&d.source) && is_valid(&d.other))
+        .collect();
     // A group keeps the members that may still be written about. A new
     // bead that is no longer owed a judgment is not one of them.
     let groups: Vec<(Option<BeadId>, BeadId, Vec<Uuid>)> = j
@@ -1634,7 +1699,8 @@ fn store_judgment(
     // place, each group bead with its edges, and each name link.
     let chain_rows: usize = chains.iter().map(|c| c.heads.len().max(1)).sum();
     let group_rows: usize = groups.iter().map(|(_, _, members)| 1 + members.len()).sum();
-    let count = 1 + verdicts.len() + edges.len() + chain_rows + group_rows + names.len();
+    let count =
+        1 + verdicts.len() + edges.len() + chain_rows + disputes.len() + group_rows + names.len();
     let take = i32::try_from(count).map_err(|_| corrupt("a judgment is too large to store"))?;
     let first = begin_workspace_write(tx, f.workspace, Some(take))?
         .ok_or_else(|| corrupt("a workspace gave no change number"))?;
@@ -1720,7 +1786,8 @@ fn store_judgment(
     for row in &tx
         .query(
             "SELECT source_bead, head_beads FROM core_memory.pending_chains
-              WHERE workspace_id = $2 AND (source_bead = ANY ($1) OR head_beads && $1)",
+              WHERE workspace_id = $2 AND arrow IN ('repl', 'withdraws')
+                AND (source_bead = ANY ($1) OR head_beads && $1)",
             &[&involved, &f.workspace],
         )
         .map_err(backend)?
@@ -1829,6 +1896,52 @@ fn store_judgment(
         for head in heads {
             fates.insert((source, head), fate);
         }
+    }
+
+    // ---- contradictions that wait ----
+    // One row holds every bead a statement is said to contradict. A row is
+    // never changed, so one that gains a bead is written again. The check
+    // is owed from now, and is the one that settles an arrow of the same
+    // statement that ends beads.
+    for dispute in &disputes {
+        let source = dispute.source.0;
+        let mut others: Vec<Uuid> = tx
+            .query_opt(
+                "DELETE FROM core_memory.pending_chains
+                  WHERE source_bead = $1 AND arrow = '!contradicts'
+              RETURNING head_beads",
+                &[&source],
+            )
+            .map_err(backend)?
+            .map(|row| row.get(0))
+            .unwrap_or_default();
+        if !others.contains(&dispute.other.0) {
+            others.push(dispute.other.0);
+        }
+        tx.execute(
+            "INSERT INTO core_memory.pending_chains
+                 (source_bead, workspace_id, arrow, head_beads, ordinal, call_id, proposed_at)
+             VALUES ($1, $2, '!contradicts', $3, $4, $5, $6)",
+            &[
+                &source,
+                &f.workspace,
+                &others,
+                &numbers.take()?,
+                &f.call_id.0,
+                &f.at.0,
+            ],
+        )
+        .map_err(backend)?;
+        tx.execute(
+            "INSERT INTO core_memory.work
+                 (kind, item_id, event_id, workspace_id, scope, state, not_before, enqueued_at)
+             SELECT 'second_read', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready', $2, $2
+               FROM core_memory.beads AS b WHERE b.bead_id = $1
+             ON CONFLICT (kind, item_id) DO NOTHING",
+            &[&source, &f.at.0],
+        )
+        .map_err(backend)?;
+        finished.held += 1;
     }
 
     // ---- verdicts ----

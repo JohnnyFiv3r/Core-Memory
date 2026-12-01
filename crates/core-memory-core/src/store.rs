@@ -668,14 +668,39 @@ pub struct JudgeBatch {
 pub enum JudgeWork {
     /// New beads to read against the window.
     Window(Vec<LeasedBead>),
-    /// An arrow that ends currency, which a first read gave, to be read
-    /// again without it.
+    /// The arrows a first read gave one statement that wait for their
+    /// check: a second read, made without the first, of whether the beads
+    /// they are about still stand.
     SecondRead {
         source: LeasedBead,
-        arrow: Arrow,
-        /// The beads the first read would end with it: one or two.
-        heads: Vec<BeadId>,
+        held: HeldArrows,
     },
+}
+
+/// The arrows of one statement that are held until a check gives them
+/// again: the one that would end beads, and the contradictions.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HeldArrows {
+    /// The arrow that replaces or withdraws, and the beads the first read
+    /// would end with it: one or two.
+    pub chain: Option<(Arrow, Vec<BeadId>)>,
+    /// The beads the first read said the statement contradicts.
+    pub disputes: Vec<BeadId>,
+}
+
+impl HeldArrows {
+    /// Every bead a held arrow is about, each once: those it would end,
+    /// then those it would be in dispute with.
+    pub fn beads(&self) -> Vec<BeadId> {
+        let mut beads: Vec<BeadId> = Vec::new();
+        let ended = self.chain.iter().flat_map(|(_, heads)| heads.iter());
+        for bead in ended.chain(self.disputes.iter()) {
+            if !beads.contains(bead) {
+                beads.push(*bead);
+            }
+        }
+        beads
+    }
 }
 
 /// How a judge's claim chooses its work.
@@ -701,16 +726,20 @@ pub struct JudgeClaim {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowOf<'a> {
     /// The beads of the workspace near the new ones, chosen by time alone:
-    /// those whose time lies within `within_ms` of the new beads, before
-    /// or after, nearest first, up to `max_beads` of them and `max_bytes`
-    /// of content. A bead that is itself waiting to be judged is left out:
+    /// those before or after the new beads, nearest first, up to
+    /// `max_beads` of them and `max_bytes` of content, and no further than
+    /// `within_ms` from the new beads where that is set. With no limit in
+    /// time the nearest are shown however long ago they were. The store
+    /// reads a bounded number of beads to find them, so a window may come
+    /// up short where most of the beads nearest in time may not be shown.
+    /// A bead that is itself waiting to be judged is left out:
     /// it meets the new ones when its own turn comes, so no pair is read
     /// twice. So is a bead this judge has already read with every new
     /// bead. Up to `conflict_beads` beads of open disputes come first,
     /// whatever their time: two beads that contradict each other, or of
     /// which one says the other is wrong, while both are current.
     Near {
-        within_ms: u64,
+        within_ms: Option<u64>,
         max_beads: u32,
         max_bytes: u64,
         conflict_beads: u32,
@@ -719,15 +748,17 @@ pub enum WindowOf<'a> {
     /// is shown, or nothing is: if one may not be shown, the answer is
     /// [`JudgePermit::NothingToJudge`] and names it.
     These(&'a [BeadId]),
-    /// For the second read of a held arrow: the beads it would end, and
-    /// with them the beads its first read showed that lie between those
-    /// and the arrow's source in time. A change of mind is often said in
+    /// For the check of held arrows: the beads they are about, and with
+    /// them the beads their first read showed that lie between those and
+    /// the arrows' source in time. A change of mind is often said in
     /// words that only the message between the two explains, and a read of
     /// the two alone cannot give the arrow again. What the first read
-    /// showed from before the earlier of them, or after the later, is left
-    /// out: it is a second read of one arrow, not of the window.
+    /// showed from before the earliest of them, or after the latest, is
+    /// left out: it is a check of those arrows, not a read of the window.
+    /// They come in the order of their times, so that nothing in the order
+    /// says which of them an arrow is held for.
     ///
-    /// The beads the arrow would end are shown, every one, or nothing is,
+    /// The beads the arrows are about are shown, every one, or nothing is,
     /// as with [`WindowOf::These`]: the read is about them. Each of the
     /// others is decided on its own, and one that may no longer be shown is
     /// left out.
@@ -833,6 +864,17 @@ pub struct EdgeWrite {
     pub read_for: BeadId,
 }
 
+/// A contradiction a first read gave, to hold for its check. One that is
+/// not held is an [`EdgeWrite`] like any other relationship.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisputeWrite {
+    /// The later of the two statements in time. Its check is shown both.
+    pub source: BeadId,
+    pub other: BeadId,
+    /// The new bead whose pair said so.
+    pub read_for: BeadId,
+}
+
 /// An arrow that ends currency, to store or to hold for its second read:
 /// a later statement that replaces or withdraws one or two beads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -887,6 +929,8 @@ pub struct JudgmentWrite {
     pub verdicts: Vec<VerdictWrite>,
     pub edges: Vec<EdgeWrite>,
     pub chains: Vec<ChainWrite>,
+    /// The contradictions of a first read that wait for their check.
+    pub disputes: Vec<DisputeWrite>,
     pub groups: Vec<GroupWrite>,
     pub names: Vec<NameLinkWrite>,
 }
@@ -913,9 +957,9 @@ pub struct JudgmentFinish<'a> {
     pub usage: Option<Usage>,
     /// What to store. `None` unless the reply was valid.
     pub judgment: Option<&'a JudgmentWrite>,
-    /// For a second read with a valid reply: the source whose held arrow
-    /// this read settles. The arrow is written if `judgment` holds it, and
-    /// dropped otherwise.
+    /// For a check with a valid reply: the source whose held arrows it
+    /// settles. Each is written if `judgment` holds it, and dropped
+    /// otherwise.
     pub settles: Option<BeadId>,
     pub reader: &'a ReaderRef,
     /// What to do with the work of beads that were not judged.

@@ -143,6 +143,31 @@ fn judge(request: &ModelRequest) -> Result<ModelResponse, TransportError> {
             .unwrap()
             .to_string()
     };
+    // A check asks whether each memory beside the new one still stands.
+    // The note stands no longer once another says it replaces it.
+    if request.response_schema["properties"]
+        .get("standing")
+        .is_some()
+    {
+        let mine = said(&new[0]);
+        let standing: Vec<Value> = listed
+            .iter()
+            .map(|other| {
+                let replaced = mine.contains("replaces the note")
+                    && said(other).contains("No date on this one.")
+                    && other["current"] != false;
+                json!({"id": other["id"], "now": if replaced { "replaced" } else { "stands" }})
+            })
+            .collect();
+        return Ok(ModelResponse {
+            text: json!({"standing": standing}).to_string(),
+            usage: Usage {
+                input_tokens: 400,
+                output_tokens: 30,
+                ..Usage::default()
+            },
+        });
+    }
     let mut names = Vec::new();
     let mut entries = Vec::new();
     for (n, memory) in new.iter().enumerate() {
