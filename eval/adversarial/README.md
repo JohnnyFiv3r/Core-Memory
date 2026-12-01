@@ -44,7 +44,8 @@ sometimes the case is what needs changing.
 | not English | Spanish and German |
 | shape | a log line, a bare link |
 
-**18 threads for the judge**, 45 messages and 31 scored pairs: a goal
+**21 threads for the judge**, 108 messages and 50 scored pairs. The first
+18 are two or three messages each, 45 messages and 31 pairs: a goal
 withdrawn, a correction, a fact confirmed after doubt, two statements that
 cannot both be right, a question and its answer, one name for two people,
 the same words about unrelated matters, a problem with its fix and result, a
@@ -60,14 +61,33 @@ the messages carry an expected type too. The runs recorded below had the
 first 15 threads and 26 pairs, until J16 was added for the second run of
 revision 4; none has J17 or J18 yet.
 
+**Three long threads**, J19 to J21, are 63 messages and 19 pairs. In a
+short thread every relationship lies between neighbours, so those threads
+cannot tell a judge that reads what develops from one that pairs each
+message with the next. These can: the two ends of what they score stand
+apart, with other talk between them.
+
+| Thread | What it scores |
+|---|---|
+| J19, two friends, 26 messages | a maybe that rests on what the other said of herself sixteen messages earlier; a plan spoken of again and not carried out; an answer that only follows its question; a state that changes a day later; a joke that relates to nothing |
+| J20, a team's three days, 23 messages | an offer carried out the next morning and what came of it; a problem and its end a day later; two dates that move; an answer that waited two days; a reply that answers nothing; a plan to book that is not yet done |
+| J21, two conversations of one person, 14 messages | a refusal at work whose reason was said in the family's conversation; a party that moves; a complaint made twice; a reply that agrees |
+
+They were written for rubric revision 6, which tells the judge to read the
+memories as one account and to look first for what a memory takes up from
+far off. No run recorded below has them, and a run with them reads more
+than those runs did.
+
 Each case for the reader stands ten days from the next, and each thread
 twenty days from the next, farther apart than the judge's seven-day window:
 the reader's cases are compared with nothing, and each thread is judged on
 its own.
 
-**It spends real money, very little:** the reader reads 108 messages, eight
-to a call, and the judge reads 18 threads, with a second read of each
-replacement or withdrawal it gives. Expect about $1.
+**It spends real money, very little:** the reader reads 171 messages, eight
+to a call, and the judge reads 21 threads, with a second read of each
+replacement or withdrawal it gives. A run cost about $1 before the long
+threads were added. With them it reads more, and no run has measured how
+much.
 
 ## Running it
 

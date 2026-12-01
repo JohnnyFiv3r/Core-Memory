@@ -100,7 +100,24 @@ fn bead(w: &mut World, event: &SourceEvent) -> BeadId {
     BeadId(chunks[0].0)
 }
 
-/// What a request shows the judge: the listed memories and the new ones.
+/// The memories of a request whose handles begin with `prefix`: `B` for
+/// those already stored, `N` for the new ones. They are shown as one list
+/// in the order of their times.
+fn memories_of(shown: &Value, prefix: &str) -> Vec<Value> {
+    shown["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|memory| {
+            memory["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(prefix))
+        })
+        .cloned()
+        .collect()
+}
+
+/// What a request shows the judge: the stored memories and the new ones.
 fn shown(request: &ModelRequest) -> (Vec<Value>, Vec<Value>) {
     let user: Value = serde_json::from_str(
         request
@@ -110,10 +127,7 @@ fn shown(request: &ModelRequest) -> (Vec<Value>, Vec<Value>) {
             .unwrap(),
     )
     .unwrap();
-    (
-        user["listed"].as_array().unwrap().clone(),
-        user["new"].as_array().unwrap().clone(),
-    )
+    (memories_of(&user, "B"), memories_of(&user, "N"))
 }
 
 /// The handle of the memory whose text holds `part`.
@@ -1478,7 +1492,7 @@ fn a_call_that_fails_is_recorded_and_a_bead_the_judge_declines_alone_is_set_asid
         declined(),
         nothing(&ModelRequest {
             system: String::new(),
-            user: r#"{"listed":[],"new":[{"id":"N1"}]}"#.into(),
+            user: r#"{"memories":[{"id":"N1"}],"new":["N1"]}"#.into(),
             response_schema: Value::Null,
             enforce_schema: true,
             max_output_tokens: 0,

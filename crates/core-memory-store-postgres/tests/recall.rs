@@ -101,9 +101,12 @@ fn bead(w: &mut World, event: &SourceEvent) -> BeadId {
 fn judge(w: &mut World, relates: &'static [(&'static str, &'static str, &'static str)]) {
     let transport = FnTransport(move |request: &ModelRequest| {
         let user: Value = serde_json::from_str(&request.user).unwrap();
-        let listed = user["listed"].as_array().unwrap();
-        let new = user["new"].as_array().unwrap();
-        let all: Vec<&Value> = listed.iter().chain(new).collect();
+        let memories = user["memories"].as_array().unwrap();
+        let new: Vec<&Value> = memories
+            .iter()
+            .filter(|m| m["id"].as_str().is_some_and(|id| id.starts_with('N')))
+            .collect();
+        let all: Vec<&Value> = memories.iter().collect();
         let handle = |part: &str| {
             all.iter()
                 .find(|m| m["text"].as_str().is_some_and(|t| t.contains(part)))

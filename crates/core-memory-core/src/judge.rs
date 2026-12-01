@@ -46,7 +46,15 @@ use crate::store::{
 /// statement can be part of a whole of which it is not a piece.
 /// Revision 5: a memory shows `revision_of`, the earlier version of it that
 /// its source replaced, when that is in the lists.
-pub const RUBRIC_REV: u32 = 5;
+/// Revision 6: the judge reads the memories as one account, in the order of
+/// their times, and looks for what develops in it before it looks at
+/// neighbours: what a later memory takes up from an earlier one, however
+/// far back. Under revision 5 a judge paired each message with the one
+/// before it and left the far pairs out. An arrow that says something was
+/// done needs a memory that says so, saying a thing again confirms nothing,
+/// and an answer that only follows its question takes no arrow. The
+/// memories are shown as one list, the new ones among the stored.
+pub const RUBRIC_REV: u32 = 6;
 /// Revision of the reply validator. Part of every binding revision.
 /// Revision 3 reads arrows, whatever their case.
 /// Revision 4: a name is found loosely as a reader's quote is (reader
@@ -97,26 +105,51 @@ fn arrow_named(code: &str) -> Option<(Arrow, bool)> {
     })
 }
 
-const SYSTEM_PROMPT: &str = r#"You compare memories kept for one person or one team. A memory system stores every message, document, record and tool call exactly as it was written, in pieces called memories. Your reading adds how memories relate to each other. Later readers follow these relationships from one memory to the ones that complete it, explain it or replace it, so a wrong relationship does more harm than a missing one.
+const SYSTEM_PROMPT: &str = r#"You read memories kept for one person or one team, and say how they relate. A memory system stores every message, document, record and tool call exactly as it was written, in pieces called memories. Someone who later finds one memory follows your relationships from it to the memories it takes up, came of, carries out, answers or replaces, and relies on them. Nothing else tells them: the store keeps the order of a conversation, and not what in it led to what. So a relationship that says more than its two memories establish does more harm than a missing one.
 
-You are given two lists. "listed" memories (B1, B2, ...) are already stored. "new" memories (N1, N2, ...) are the ones to judge. Compare each new memory with every listed memory, and with every new memory that has a smaller number. Do not compare two listed memories with each other.
+You are given "memories", in the order of their times, and "new", the ids of the ones to judge. A memory whose id begins with N is new. One whose id begins with B is already stored. Judge each new memory against every B memory, and against every new memory that has a smaller number. Do not judge two B memories against each other.
 
 What a memory shows:
-- "at": when it was written or took place. "at_precision" is "approximate" when the source gave only a date or a coarser time, and "arrival" when the time is only when the memory was stored. Memories do not always arrive in the order things happened, and the lists are not a timeline: go by the times and the words.
+- "at": when it was written or took place. "at_precision" is "approximate" when the source gave only a date or a coarser time, and "arrival" when the time is only when the memory was stored. Memories do not always arrive in the order things happened, so a new memory may stand before stored ones.
 - "from": the connection it came through. "source": the kind of source. "by": who wrote it, and "role": their part in a conversation, where the source says.
-- "message" and "part": memories with the same "message" are pieces of one message, and "part" is the piece's place in it. "thread" and "session": memories that share one belong to one conversation or one working session. "reply_to" and "parent": the memories it answers or belongs under, when they are in the lists. "revision_of": the earlier version of the same document or record, which its source replaced with this one, when it is in the lists. Relate the two for what they say.
+- "message" and "part": memories with the same "message" are pieces of one message, and "part" is the piece's place in it. "thread" and "session": memories that share one belong to one conversation or one working session. "reply_to" and "parent": the memories it answers or belongs under, when they are shown. "revision_of": the earlier version of the same document or record, which its source replaced with this one, when it is shown. Relate the two for what they say.
 - "type": the kind of statement an earlier reading found in it, if any.
 - "current": false means a later memory has already replaced or withdrawn it. "chain": the arrow by which it has already replaced or withdrawn another memory. "group": memories with the same group are already recorded as parts of one memory.
 - "text": its exact words. A call of a tool by an AI agent is shown as "tool", "action", "outcome" and "status" instead: a short record of what the call did.
 
-The relationships are arrows, each of one of four kinds. Name the arrow from the new memory's side: the sentence "the new memory <arrow> the other" must be true. Most arrows have two names, one for each way, so the name you give says which way it runs. The arrows of NEAR, and "same-memory", have one name and no direction.
+How to read
+
+First read all the memories through in order, as one account of what was said and done, and keep track of who is speaking. Then find what develops in it. Relationships are where something develops:
+- A later memory takes up something said earlier: a fact, a detail, a skill, a name, an offer or a request, which it builds on, gives as its reason or acts on. A memory that takes something for granted ("the budget we agreed", "as you suggested", "that outage") points back to the memory where it was said.
+- A goal, a plan, a promise, a request or a question, and what became of it: worked out further, carried out, changed, dropped, answered.
+- A problem, what was tried, what fixed it and what the fix led to.
+- A fact that changes: a date, a place, a figure, an owner, a choice, whether something holds.
+- More said of one particular thing an earlier memory is about: what it needs, where it is, what it costs.
+- An account that its author carries on over several memories.
+- Two accounts that cannot both hold.
+
+The two ends of a development often stand far apart: with other talk between them, in another conversation, on another day. A reader cannot find those by reading on, and a judge that goes from each memory to the one beside it misses them. So for each new memory, ask first what it takes up from anywhere before it, and what anywhere after it takes it up, however far. Then judge the memories beside it in the same way: what develops between neighbours counts as much.
+
+For each development that a new memory is part of, find the other memory and check what the two establish:
+- Who says it. What one person says of another's plans, views or actions is the speaker's statement, not the other person's.
+- Whether it happened. A plan, an offer, a wish, a promise or a "maybe" is not the thing done, and agreeing to do something is not doing it. An arrow that says something was done, or came about, needs a memory that says so.
+- Whether it is one particular thing: the same person, project, purchase, event or decision, and not only the same subject.
+Then give the pair the arrow that says what the two establish, and no more. Named from the later memory's side, it is usually:
+- The later one takes the earlier up as its reason: "cause-by". As what had to be so first: "enabled-by". As where its fact came from: "source". It only refers back to it: "see".
+- It carries the earlier plan or request out: "implem". Says more of the plan: "pt-of" or "attr-of". Changes it: "repl". Drops it: "withdraws". Answers a question that waited: "answers".
+- It proposes a way out of the earlier problem: "issolution". Reports what an action or a fix led to: "result-of". Reports the problem over: "repl".
+- It changes the earlier fact: "repl". Says more of the same thing: "attr-of" or "isnotefor". Carries on its author's account: "same-memory". Cannot both hold with it: "!contradicts".
+
+The arrows
+
+Each arrow is of one of four kinds. Name the arrow from the new memory's side: the sentence "the new memory <arrow> the other" must be true. Most arrows have two names, one for each way, so the name you give says which way it runs. The arrows of NEAR, and "same-memory", have one name and no direction.
 
 LEADS TO: what one describes follows from what the other describes, and came after it in what happened.
-- "cause": the new memory causes the other. "cause-by": it is caused by the other. What one describes brought about what the other describes: a request and what was done about it, a problem and what it set off.
-- "result": the new memory results in the other. "result-of": it was a result of the other. What came of an action, a fix, a tool call or a test.
+- "cause": the new memory causes the other. "cause-by": it is caused by the other. What one describes brought about what the other describes: a request and what was done about it, a problem and what it set off, something a person said and the offer, plan or decision that someone gives it as the reason for.
+- "result": the new memory results in the other. "result-of": it was a result of the other. What came of an action, a fix, a tool call or a test, as a memory reports it.
 - "enables": the new memory enables the other. "enabled-by": it is enabled by the other. One had to be in place for the other to happen.
-- "implem": the new memory implements the other. "implorg": it was implemented by the other. A step that carries out a decision, a plan or a request.
-- "repl": the new memory replaces the other. "repl-by": it is replaced by the other. A later statement on the very matter the other states, which a reader should now go by instead: a changed date, a new owner, a corrected figure, a reversed decision, a move to a new address. The one replaced is no longer current.
+- "implem": the new memory implements the other. "implorg": it was implemented by the other. A step that carries out a decision, a plan or a request, reported as taken. Saying that it will be done, agreeing to do it or saying how carries nothing out: more about a plan is a part or an attribute of it.
+- "repl": the new memory replaces the other. "repl-by": it is replaced by the other. A later statement on the very matter the other states, which a reader should now go by instead: a changed date, a new owner, a corrected figure, a reversed decision, a move to a new address, a fault reported gone. The one replaced is no longer current.
 - "withdraws": the new memory withdraws the other. "withdrawn-by": it is withdrawn by the other. A later statement that takes back what the other states and puts nothing in its place: a goal given up, an offer taken back. The one withdrawn is no longer current.
 That one mentions the other, or replies to it, is not LEADS TO. A question and its answer are not LEADS TO: the answer tells what already was, and the question did not bring it about.
 
@@ -132,12 +165,12 @@ EXPRESSES: one states something of the other, without being a part of it and wit
 - "def": the other defines what the new memory names. "def-of": the new memory is the definition of what the other names.
 - "source": the other is the source of what the new memory says: where it came from, who said it first. "source-of": the new memory is the source of the other.
 - "solution": the other is a potential solution to a problem the new memory states. "issolution": the new memory is a potential solution to a problem the other states.
-- "answers": the new memory answers a question the other asks. "answered-by": the new memory asks a question the other answers.
-- "confirms": the new memory says again what the other says, after time has passed or after it was put in doubt. "confirmed-by": the other confirms the new memory. Both stay current.
+- "answers": the new memory answers a question the other asks. "answered-by": the new memory asks a question the other answers. For a question that waited: its answer comes after other messages, on another day, in another conversation or from another source. An answer that directly follows its question in one conversation takes no arrow.
+- "confirms": the new memory says that what the other states holds: after it was checked, after it was put in doubt, or when what it expected came about. "confirmed-by": the other confirms the new memory. Both stay current. A memory that only says a thing again, or says something like it, confirms nothing.
 
 NEAR: the two are close. These arrows have no direction.
-- "see": see also. Both are about one particular matter, thing or occasion, so that someone recalling either would want the other, and none of the arrows above holds.
-- "sim": similar to. The two say much the same of different matters, or of one matter without one confirming the other.
+- "see": see also. Both are about one particular matter, thing or occasion, so that someone who has either would want the other, and none of the arrows above holds. A shared subject, pastime, feeling or person is not one particular matter.
+- "sim": similar to. The two say much the same of different matters, so that one sheds light on the other: two reports of one kind of fault, two customers with one complaint. Two people who share a taste, and one person who says a thing twice, are not this.
 - "!contradicts": the two cannot both hold, and neither replaces or withdraws the other: two accounts that differ, or one that says the other is wrong without settling it. Both stay current, and the contradiction stays open.
 - "!confuse": don't confuse with. The two are easily taken to be about one person, thing or matter, by a shared name or the same words, and they are not.
 
@@ -145,9 +178,9 @@ Two statements that give different values for one fact (a date, a figure, a plac
 
 Only a current memory is replaced or withdrawn, and only a current memory replaces or withdraws. If one shows "current": false, a later memory has already taken its place: judge against that one, and give this pair another answer.
 
-A conversation is not a chain of relationships. That one message answers, thanks, praises or reacts to another, or comes next in the same conversation, is already recorded ("reply_to", "thread", "session", and the times) and is not a relationship by itself. Relate two messages of one conversation only for what they say.
+What the order already says. The order of a conversation is stored, and so is what each message replies to. That one message answers, acknowledges, thanks, agrees with, praises or reacts to the one before it, or comes next in the same conversation, is not a relationship, and the pair takes no arrow for it. What two neighbouring messages say may still be related, as any two memories may: one reports what came of the other, gives its cause, carries it out, changes it, proposes a way out of its problem, or carries on the same account. Those pairs take their arrows.
 
-Give a pair one arrow: the one a reader most needs. If more than one holds, take one that replaces or withdraws, else "same-memory", else another of LEADS TO, else one of CONTAINS, else one of EXPRESSES, else one of NEAR. Most pairs have no relationship at all. A shared word, a shared person or a shared general topic is not one. When you can see that two memories may be related and cannot tell whether or how, put the pair under "unsure". Do not use NEAR for doubt, and do not guess.
+Give a pair one arrow: the one a reader most needs. If more than one holds, take one that replaces or withdraws, else "same-memory", else another of LEADS TO, else one of CONTAINS, else one of EXPRESSES, else one of NEAR. Most pairs have no relationship, and a new memory need not have any. A shared word, a shared person or a shared general topic is not one. Distance is never a reason to leave a pair out, and standing side by side is never by itself a reason to relate two memories. When two memories are plainly about one particular matter and you cannot tell which stronger arrow holds, give "see". When you cannot tell whether they are about the same matter at all, put the pair under "unsure". Do not use NEAR for that doubt, and do not guess.
 
 Your answer is checked against these limits:
 - A memory replaces or withdraws at most two others, and all with one arrow. A memory is replaced or withdrawn at most once.
@@ -267,8 +300,8 @@ pub fn judge_binding_rev(binding: &BindingConfig) -> Result<Sha256Digest, serde_
     )
 }
 
-/// The beads of one call in the order a judge is shown them: the window,
-/// then the new beads.
+/// The beads of one call in the order of their handles: the window, then
+/// the new beads.
 struct Listing<'a> {
     beads: Vec<&'a ShownBead>,
     /// How many of them are window beads.
@@ -396,6 +429,13 @@ fn names_event(reference: &ObjectRef, from: &EventKey, target: &EventKey) -> boo
 
 /// Builds the request for one read. Bead text goes in as JSON string data
 /// under handles: `B1..` for the window, `N1..` for the new beads.
+///
+/// The beads are written as one list in the order of their times, the new
+/// ones among the others, so that a judge reads what happened in the order
+/// it happened: a new bead that arrived late stands where its time puts
+/// it, before the stored beads that came after it. The handles say which
+/// are new, and the list after it names them again, as the ones the reply
+/// must have an entry for.
 pub fn render(shown: &Shown, max_output_tokens: u32) -> ModelRequest {
     let listing = Listing::of(shown);
     let beads = &listing.beads;
@@ -415,7 +455,7 @@ pub fn render(shown: &Shown, max_output_tokens: u32) -> ModelRequest {
     let sessions = Handles::assign('W', beads.iter().filter_map(shared(session)), 2);
     let groups = Handles::assign('G', beads.iter().filter_map(|b| b.group), 1);
 
-    let mut lists = [Vec::new(), Vec::new()];
+    let mut memories = Vec::with_capacity(beads.len());
     for (index, bead) in beads.iter().enumerate() {
         let mut fields = Fields::new();
         fields.put("id", json!(listing.handle(index)));
@@ -493,15 +533,21 @@ pub fn render(shown: &Shown, max_output_tokens: u32) -> ModelRequest {
                 fields.put("status", json!(status.as_str()));
             }
         }
-        lists[usize::from(listing.is_new(index))].push(fields.end());
+        memories.push(((bead.time_at, bead.seq, index), fields.end()));
     }
-    let [listed, new] = lists;
+    // The window and the new beads each come in the order of their times.
+    // Sorted together, a bead keeps its place among those of its own time.
+    memories.sort_by_key(|(order, _)| *order);
+    let memories: Vec<String> = memories.into_iter().map(|(_, memory)| memory).collect();
+    let new: Vec<String> = (listing.window..beads.len())
+        .map(|index| listing.handle(index))
+        .collect();
     ModelRequest {
         system: SYSTEM_PROMPT.to_string(),
         user: format!(
-            "{{\"listed\":[\n{}\n],\n\"new\":[\n{}\n]}}",
-            listed.join(",\n"),
-            new.join(",\n")
+            "{{\"memories\":[\n{}\n],\n\"new\":{}}}",
+            memories.join(",\n"),
+            json!(new)
         ),
         response_schema: reply_schema(),
         enforce_schema: true,
@@ -823,8 +869,8 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
         let compared = match (listing.window, new_count) {
             (0, 1) => "no memory: it is the only one".to_string(),
             (0, _) => "another new memory".to_string(),
-            (window, 1) => format!("a listed memory, B1..B{window}"),
-            (window, _) => format!("a listed memory, B1..B{window}, or another new memory"),
+            (window, 1) => format!("a stored memory, B1..B{window}"),
+            (window, _) => format!("a stored memory, B1..B{window}, or another new memory"),
         };
         let mut answers: BTreeMap<usize, Said> = BTreeMap::new();
         // The same, for the new beads after this one.
@@ -1805,7 +1851,7 @@ mod tests {
 
         let user: Value = serde_json::from_str(&request.user).unwrap();
         assert_eq!(
-            user["listed"],
+            user["memories"],
             json!([
                 {"id": "B1", "at": "2026-10-26T07:33:20Z", "from": "S1", "source": "transcript",
                  "by": "A1", "role": "user", "message": "M1", "part": "1 of 2", "thread": "T1",
@@ -1815,11 +1861,6 @@ mod tests {
                  "by": "A1", "role": "user", "message": "M1", "part": "2 of 2", "thread": "T1",
                  "chain": "repl", "group": "G1",
                  "text": "Second half of the same message."},
-            ])
-        );
-        assert_eq!(
-            user["new"],
-            json!([
                 {"id": "N1", "at": "2026-10-26T07:42:20Z", "at_precision": "approximate",
                  "from": "S2", "source": "transcript", "reply_to": ["B1", "B2"],
                  "text": "Agreed. I'll take OPS-412."},
@@ -1829,16 +1870,76 @@ mod tests {
                  "outcome": "48 passed and 3 failed", "status": "failed"},
             ])
         );
+        // The ones to judge are named again, after the list.
+        assert_eq!(user["new"], json!(["N1", "N2"]));
         // Each memory starts with its handle and is on a line of its own.
         let lines: Vec<&str> = request.user.lines().collect();
         assert!(lines[1].starts_with(r#"{"id":"B1","at":"#), "{}", lines[1]);
-        assert!(lines[6].starts_with(r#"{"id":"N2","at":"#), "{}", lines[6]);
+        assert!(lines[4].starts_with(r#"{"id":"N2","at":"#), "{}", lines[4]);
+        assert_eq!(lines[6], r#""new":["N1","N2"]}"#);
         // What the source calls its scopes, people and threads stays here.
         for name in ["acme-slack", "acme-mail", "U17", "C042", "slack/T01"] {
             assert!(!request.user.contains(name), "{name}");
         }
         // What is sent is counted as the content shown, not its framing.
         assert_eq!(content_bytes(&shown), (39 + 32 + 26 + 4 + 29 + 22) as u64);
+    }
+
+    #[test]
+    fn a_judge_reads_the_memories_in_the_order_of_their_times() {
+        // The first new bead is older than the second stored one: it
+        // arrived late. It is shown where its time puts it, so that what
+        // happened reads in the order it happened, and it keeps the handle
+        // of a new bead. Two beads of one time stand in the order they were
+        // stored.
+        let shown = read_of(
+            vec![
+                bead(1, 0, "The launch is on Thursday."),
+                bead(2, 20, "Priya Raman owns it."),
+            ],
+            vec![
+                bead(3, 10, "The launch moves to Friday."),
+                bead(4, 20, "Priya agrees."),
+            ],
+        );
+        let user: Value = serde_json::from_str(&render(&shown, 2_000).user).unwrap();
+        let order: Vec<&str> = user["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|memory| memory["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(order, ["B1", "N1", "B2", "N2"]);
+        assert_eq!(user["new"], json!(["N1", "N2"]));
+        // What a reply may say of them does not depend on the order shown:
+        // a new bead is judged against every stored one.
+        let said = reply(
+            &shown,
+            vec![json!({"id": "N1", "unsure": [], "related": [
+                {"to": "B1", "arrow": "repl"}, {"to": "B2", "arrow": "see"}]})],
+        );
+        assert_eq!(judged(&said, &shown).unwrap().pairs.len(), 5);
+    }
+
+    #[test]
+    fn the_instructions_say_how_to_read_and_what_an_arrow_may_claim() {
+        // What revision 6 turns on. Each is a rule a judge under revision 5
+        // broke: it paired neighbours and left far pairs out, called a
+        // promise said again carried out, and called a thing said twice
+        // confirmed.
+        for rule in [
+            "in the order of their times",
+            "First read all the memories through in order, as one account",
+            "however far. Then judge the memories beside it in the same way",
+            "A plan, an offer, a wish, a promise or a \"maybe\" is not the thing done",
+            "Saying that it will be done, agreeing to do it or saying how carries nothing out",
+            "A memory that only says a thing again, or says something like it, confirms nothing",
+            "An answer that directly follows its question in one conversation takes no arrow",
+            "Distance is never a reason to leave a pair out, and standing side by side is never by itself",
+            "Those pairs take their arrows",
+        ] {
+            assert!(SYSTEM_PROMPT.contains(rule), "{rule}");
+        }
     }
 
     #[test]
@@ -1873,9 +1974,18 @@ mod tests {
                 .contains("\"revision_of\": the earlier version")
         );
         let user: Value = serde_json::from_str(&request.user).unwrap();
-        assert_eq!(user["new"][0]["revision_of"], json!(["B1"]));
-        assert!(user["new"][1].get("revision_of").is_none());
-        assert!(user["listed"][1].get("revision_of").is_none());
+        let memory = |id: &str| {
+            user["memories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|memory| memory["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(memory("N1")["revision_of"], json!(["B1"]));
+        assert!(memory("N2").get("revision_of").is_none());
+        assert!(memory("B2").get("revision_of").is_none());
     }
 
     #[test]
@@ -2053,7 +2163,7 @@ mod tests {
         for part in [
             "unexpected field \"because\" at the top level",
             "new[0].id must be one of N1..N2",
-            "N1 related[1]: `to` must be a listed memory, B1..B2, or another new memory",
+            "N1 related[1]: `to` must be a stored memory, B1..B2, or another new memory",
             "N1 related[2]: \"follows\" is not one of the arrows the instructions list",
             "N1 related[3]: unexpected field \"rel\"",
             "N1 related[3]: `arrow` must be one of the arrows the instructions list",
@@ -2075,7 +2185,7 @@ mod tests {
             {"id": "N2", "related": [{"to": "N2", "arrow": "see"}], "unsure": []},
         ]}));
         assert!(
-            second.contains("`to` must be a listed memory, B1..B2, or another new memory"),
+            second.contains("`to` must be a stored memory, B1..B2, or another new memory"),
             "{second}"
         );
     }
@@ -3258,7 +3368,7 @@ mod tests {
         // revision it belongs to.
         assert_eq!(
             rev.to_string(),
-            "2f1d8102b7a12b0b9206db8efba3e710547f79216d8d299980b3af498bcccc7c"
+            "d6b353003217f8d3bb9f676bff0d28ee6e6d09b284d60284b48ea29c26e3c190"
         );
         // A judge and a reader on one binding are different readers.
         assert_ne!(rev, crate::read::binding_rev(&binding).unwrap());
