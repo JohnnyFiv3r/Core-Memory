@@ -28,7 +28,7 @@ silicon), so no Rust toolchain is needed:
 
 ```bash
 uv tool install core-memory     # or: pipx install core-memory
-core-memory --version           # core-memory 2.6.1
+core-memory --version           # core-memory 2.6.2
 ```
 
 The engine needs PostgreSQL 15 or newer. The package holds only the command:
@@ -1195,9 +1195,9 @@ schema.
 the `links` view and changes no table, so it takes a moment on a store of
 any size. 2.4.0 and 2.5.0 added none, so each runs on a 2.3.0 database as
 it is. 2.6.0 released migrations 6 and 7: run `core-memory migrate` from
-the new build before its engines start. 2.6.1 added none, so it runs on a
-2.6.0 database as it is. A database created by a build from before 2.0.0
-must be recreated, not migrated.
+the new build before its engines start. 2.6.1 and 2.6.2 added none, so
+each runs on a 2.6.0 database as it is. A database created by a build from
+before 2.0.0 must be recreated, not migrated.
 
 Migration 6 adds the `revisions` table, the `revised_beads` view and two
 indexes on `events`, and records what the events already stored say of
