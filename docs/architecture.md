@@ -1188,6 +1188,17 @@ keeps the order of a conversation, so someone who finds a memory can read
 on from it. Nothing but a relationship leads to the other end of a
 development that stands far off, with other talk between.
 
+Since rubric revision 10 it is also told that what prompts a memory is
+often not what it is about. Someone is talked round, and the decision they
+give up was made earlier; someone is asked how a piece of work is going,
+and the goal they report on was set earlier. The memory beside the new one
+explains why it was said, and a judge that relates the two may stop there:
+on one host's judge a change of mind was related to the remark that brought
+it about and not to the decision it changed, so nothing was replaced, and
+a report of progress was related to nothing before the question it
+answered. The instructions ask for both ends, and say that a report of slow
+progress ends nothing.
+
 Revision 5 told the judge to compare each new memory with every other, and
 that most pairs have no relationship. A judge under it went from each
 message to the one beside it. Read over a long conversation, it joined

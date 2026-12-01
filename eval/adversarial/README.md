@@ -44,7 +44,7 @@ sometimes the case is what needs changing.
 | not English | Spanish and German |
 | shape | a log line, a bare link |
 
-**27 threads for the judge**, 126 messages and 59 scored pairs. The first
+**28 threads for the judge**, 132 messages and 63 scored pairs. The first
 18 are two or three messages each, 45 messages and 31 pairs: a goal
 withdrawn, a correction, a fact confirmed after doubt, two statements that
 cannot both be right, a question and its answer, one name for two people,
@@ -86,7 +86,8 @@ it" that reverses the decision in words only the message between explains.
 A replacement is written after a check gives it again, so `score.md`
 shows two things for these: the arrow of the first read, and after `→`
 whether it was written. In J25 the first and third messages use the same
-word, "wait", for opposite choices.
+word, "wait", for opposite choices, and a second pair scores that taking
+up an offer is not counted as the thing done.
 
 **Two threads where nothing is replaced and nothing contradicts**, J26 and
 J27, six messages and five pairs. In one a speaker sets a drawback beside a
@@ -95,6 +96,14 @@ hers. In the other someone is advised against a plan and keeps it. A judge
 that takes a second opinion for a contradiction, or advice for a change of
 plan, gets these wrong, and a contradiction that is written is shown to
 every later read.
+
+**One report on a goal**, J28, six messages and three pairs. A goal is set,
+other talk follows, and five days later someone asks how it is going and is
+told: slowly. The question explains why the answer was said. The goal it
+reports on stands five days back, and a judge that stops at the question
+leaves it out. The first pair is right when the answer is related to the
+goal by any arrow that does not end it: going slowly is not giving up. Only
+the run of rubric revision 10 below has J28.
 
 Each case for the reader stands ten days from the next, and each thread
 twenty days from the next, and the judge is given a window of seven days
@@ -107,7 +116,7 @@ which no arrow should join, and each of the reader's cases costs a judge's
 call. `JUDGE_WINDOW_MS` also takes a number of milliseconds.
 
 **It spends real money, very little:** the reader reads 189 messages, eight
-to a call, and the judge reads 27 threads, with a check of each
+to a call, and the judge reads 28 threads, with a check of each
 replacement, withdrawal or contradiction it gives. Three runs at once cost
 $1.02 with 21 of the threads, and a little more with all 27.
 
@@ -526,3 +535,38 @@ before it.
   (J03.2 and J03.3) were given `cause` again, as under revision 7. And the
   booking that was put off (J20.22) was given `implem` of the plan to
   book, which says it was carried out.
+
+**2026-12-01, what prompts a memory (rubric revision 10)** ($0.46). Opus
+5.5 at effort medium, one run of all 28 threads with a window of seven
+days. Revision 10 tells the judge that what prompts a memory is often not
+what it is about, and to relate a memory to the decision or goal it
+changes or reports on as well as to what prompted it.
+
+| | Revision 8, 27 threads | Revision 10, 28 threads |
+|---|---|---|
+| Scored pairs right | 57 of 59 | 63 of 63 |
+| Arrows held for a check | 18 | 18 |
+| Written after their check | 17 | 17 |
+| Other memories the checks answered for | 80 | 80 |
+| Of those, ended or put in dispute by the check | none | none |
+| Judge's replies turned down | none of 50 | none of 50 |
+| Judge's cost | $0.49 | $0.44 |
+
+- **The report on a goal was related to the goal** (J28): `attr-of`, and
+  nothing was ended. It was not related to what made her want the goal,
+  two messages before it, which the case reports and does not count.
+- **An offer taken up was not taken for the thing done** (the new pair of
+  J25), and every change of mind was written, as before.
+- **The two pairs that went wrong under revision 8 came out right.** The
+  question and its answer (J03) took no arrow. The booking that was put
+  off (J20.22) was given `attr-of` of the plan to book, where it had been
+  `implem`: revision 10 says that a report of how a plan is going says
+  more of it. One run each, so neither is shown to hold.
+- **The one held arrow not written** was outside what the cases score:
+  the marathon given up (J01) was held to withdraw the training plan as
+  well as the goal, and the check could not tell of the plan.
+- **This run does not show that the revision helps.** This judge already
+  related such a report to its goal under revision 9, when it was shown
+  the two reads a host had found the fault in. The gain was measured on
+  that host's judge, in repeated runs. What this run shows is that the
+  revision cost nothing here.
