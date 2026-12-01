@@ -6,8 +6,8 @@ use core_memory_contract::{
     Abstention, BeadId, CallId, CatalogRef, Checkpoint, CheckpointReceipt, ChunkFacets, ChunkId,
     ChunkReadRecord, ChunkRecord, ChunkerRef, CompressorRef, ErasureRecord, EventDetails, EventId,
     EventKey, EventRecord, IdKey, ProfileRef, ReadDecision, ReadSpan, ReaderRef, RecallAnswer,
-    SearchAnswer, Sha256Digest, SpanKind, TimeBasis, Timestamp, ToolCallDetails, ToolOutcomeRecord,
-    ToolStatus, TypeRef,
+    RevisionRecord, SearchAnswer, Sha256Digest, SpanKind, TimeBasis, Timestamp, ToolCallDetails,
+    ToolOutcomeRecord, ToolStatus, TypeRef,
 };
 use core_memory_core::store::{
     AdmissionCommit, AdmissionWrite, BeadsOf, CallFinish, CallFinished, Change, CheckpointAdvance,
@@ -647,6 +647,240 @@ pub(crate) fn begin_write<C: GenericClient>(
     .transpose()
 }
 
+/// Records what a source says its events replace, now that a new event of
+/// it is stored: what replaces the new event, and what the new event
+/// replaces.
+///
+/// - An event whose `revision_of` names a revision replaces it. One that
+///   names an object replaces every revision of it.
+/// - A version of an editable record replaces the versions before it.
+/// - Between two revisions of one object, where the statement does not say
+///   which is the newer, the later replaces the earlier: later by the time
+///   the events are ordered by, and then by arrival. That is every pair of
+///   versions of an editable record, and a revision that names its own
+///   object without naming a revision of it. An older version that arrives
+///   late never ends a newer one.
+///
+/// A statement holds whenever both events are stored, so it is acted on
+/// here whichever of them arrived first: the events of an object may come
+/// in any order, and the same ones end up replaced. An event is replaced at
+/// most once, and never by one it replaced itself, through any number of
+/// others: of events that name each other in a ring, the first stored
+/// stays.
+///
+/// It is the source's own statement, read from the fields the source
+/// filled in. Nothing is read from the text and no model is asked, so this
+/// is not a relationship: a judge still says how two memories relate.
+///
+/// The caller holds the workspace, and the new event is already written.
+fn write_revisions(
+    tx: &mut Transaction<'_>,
+    w: &AdmissionWrite<'_>,
+    event_seq: i64,
+) -> Result<(), StoreError> {
+    let scope = w.key.scope.as_str();
+    let pointer = w.details.structure.revision_of.as_ref();
+    let number = |tx: &mut Transaction<'_>, rows: usize| -> Result<i64, StoreError> {
+        let count = i32::try_from(rows).map_err(|_| corrupt("an event revises too many events"))?;
+        begin_write(tx, scope, Some(count))?
+            .and_then(|writing| writing.first_seq)
+            .ok_or_else(|| corrupt("an active scope's workspace gave no change number"))
+    };
+
+    // ---- what replaces the new event ----
+    // It arrived after what replaces it: a later version of its editable
+    // record, or an event that names it. Of several, the next in time.
+    let mut replacers: Vec<(OffsetDateTime, i64, Uuid)> = Vec::new();
+    if let Some(first) = w.revises {
+        // The next edit after it, read from the edits in the order of their
+        // time, and the record's first version where its source dates that
+        // later. The record is named as events_edits_idx names it, by its
+        // source and ID as one value, so that index is the one used.
+        let rows = tx
+            .query(
+                "(SELECT x.time_at, x.seq, x.event_id
+                    FROM core_memory.events AS x
+                   WHERE x.scope = $1 AND x.state = 'live' AND x.engine_assigned_revision
+                     AND (x.source_ns || E'\\x1F' || x.external_id)
+                         = ($3::text || E'\\x1F' || $4::text)
+                     AND (x.time_at, x.seq) > ($5, $6)
+                   ORDER BY x.time_at, x.seq
+                   LIMIT 1)
+                 UNION ALL
+                 (SELECT x.time_at, x.seq, x.event_id
+                    FROM core_memory.events AS x
+                   WHERE x.event_id = $2 AND x.state = 'live'
+                     AND (x.time_at, x.seq) > ($5, $6))",
+                &[
+                    &scope,
+                    &first.0,
+                    &w.key.source_ns,
+                    &w.key.external_id,
+                    &w.time_at.0,
+                    &event_seq,
+                ],
+            )
+            .map_err(backend)?;
+        replacers.extend(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))));
+    }
+    // The condition on `info` is the index's own, so the lookup costs what
+    // the events that name anything cost, not what the scope holds.
+    let row = tx
+        .query_opt(
+            "SELECT x.time_at, x.seq, x.event_id
+               FROM core_memory.events AS x
+              WHERE x.scope = $1 AND x.state = 'live' AND x.event_id <> $2
+                AND x.info #> '{structure,revision_of}' IS NOT NULL
+                AND (x.info #>> '{structure,revision_of,external_id}') = $4
+                AND coalesce(x.info #>> '{structure,revision_of,source_ns}',
+                             x.source_ns) = $3
+                AND coalesce((x.info #>> '{structure,revision_of,revision}') = $7::text,
+                             (x.info #>> '{structure,revision_of,revision}') IS NULL)
+                -- Of its own object, unless it names the revision, it
+                -- replaces only what is older.
+                AND (NOT (x.source_ns = $3 AND x.external_id = $4)
+                     OR (x.info #>> '{structure,revision_of,revision}') IS NOT NULL
+                     OR (x.time_at, x.seq) > ($5, $6))
+              ORDER BY x.time_at, x.seq
+              LIMIT 1",
+            &[
+                &scope,
+                &w.event_id.0,
+                &w.key.source_ns,
+                &w.key.external_id,
+                &w.time_at.0,
+                &event_seq,
+                &w.key.revision,
+            ],
+        )
+        .map_err(backend)?;
+    replacers.extend(row.map(|r| (r.get(0), r.get(1), r.get(2))));
+    replacers.sort();
+    if let Some((_, _, replacer)) = replacers.first() {
+        let seq = number(tx, 1)?;
+        tx.execute(
+            "INSERT INTO core_memory.revisions
+                 (workspace_id, seq, scope, event_id, revises, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            &[
+                &w.workspace,
+                &seq,
+                &scope,
+                replacer,
+                &w.event_id.0,
+                &w.captured_at.0,
+            ],
+        )
+        .map_err(backend)?;
+    }
+
+    // ---- what the new event replaces ----
+    // Never an event that replaced this one, through any number of others:
+    // that would close a ring.
+    const NO_RING: &str = "NOT EXISTS (
+            WITH RECURSIVE up (e) AS (
+                SELECT r.event_id FROM core_memory.revisions AS r WHERE r.revises = $2
+              UNION
+                SELECT r.event_id FROM up
+                  JOIN core_memory.revisions AS r ON r.revises = up.e)
+            SELECT 1 FROM up WHERE up.e = o.event_id)";
+    const NOT_REPLACED: &str = "NOT EXISTS (SELECT 1 FROM core_memory.revisions AS r
+                                             WHERE r.revises = o.event_id)";
+    let mut replaced: Vec<(i64, Uuid)> = Vec::new();
+    if let Some(first) = w.revises {
+        // The versions of its editable record before it. Every version but
+        // the newest has been replaced already, so the few edits just
+        // before it are all there is to read, and the first version.
+        let rows = tx
+            .query(
+                &format!(
+                    "SELECT o.seq, o.event_id
+                       FROM ((SELECT o.seq, o.event_id
+                                FROM core_memory.events AS o
+                               WHERE o.scope = $1 AND o.state = 'live'
+                                 AND o.engine_assigned_revision
+                                 AND (o.source_ns || E'\\x1F' || o.external_id)
+                                     = ($3::text || E'\\x1F' || $4::text)
+                                 AND (o.time_at, o.seq) < ($5, $6)
+                               ORDER BY o.time_at DESC, o.seq DESC
+                               LIMIT 8)
+                             UNION ALL
+                             (SELECT o.seq, o.event_id
+                                FROM core_memory.events AS o
+                               WHERE o.event_id = $7 AND o.state = 'live'
+                                 AND (o.time_at, o.seq) < ($5, $6))) AS o
+                      WHERE o.event_id <> $2 AND {NOT_REPLACED} AND {NO_RING}"
+                ),
+                &[
+                    &scope,
+                    &w.event_id.0,
+                    &w.key.source_ns,
+                    &w.key.external_id,
+                    &w.time_at.0,
+                    &event_seq,
+                    &first.0,
+                ],
+            )
+            .map_err(backend)?;
+        replaced.extend(rows.iter().map(|r| (r.get(0), r.get(1))));
+    }
+    if let Some(named) = pointer {
+        // What its revision_of names. Of its own object, unless it names
+        // the revision, only what is older.
+        let rows = tx
+            .query(
+                &format!(
+                    "SELECT o.seq, o.event_id
+                       FROM core_memory.events AS o
+                      WHERE o.scope = $1 AND o.state = 'live' AND o.event_id <> $2
+                        AND o.source_ns = $3 AND o.external_id = $4
+                        AND ($5::text IS NULL OR o.revision = $5)
+                        AND (NOT (o.source_ns = $6 AND o.external_id = $7)
+                             OR $5::text IS NOT NULL
+                             OR (o.time_at, o.seq) < ($8, $9))
+                        AND {NOT_REPLACED} AND {NO_RING}"
+                ),
+                &[
+                    &scope,
+                    &w.event_id.0,
+                    &named.source_ns.as_deref().unwrap_or(&w.key.source_ns),
+                    &named.external_id,
+                    &named.revision,
+                    &w.key.source_ns,
+                    &w.key.external_id,
+                    &w.time_at.0,
+                    &event_seq,
+                ],
+            )
+            .map_err(backend)?;
+        replaced.extend(rows.iter().map(|r| (r.get(0), r.get(1))));
+    }
+    // In the order they were admitted, each once.
+    replaced.sort();
+    replaced.dedup();
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    let replaced: Vec<Uuid> = replaced.into_iter().map(|(_, event)| event).collect();
+    let first_seq = number(tx, replaced.len())?;
+    tx.execute(
+        "INSERT INTO core_memory.revisions
+             (workspace_id, seq, scope, event_id, revises, created_at)
+         SELECT $1, $2 + n - 1, $3, $4, o, $5
+           FROM UNNEST($6::uuid[]) WITH ORDINALITY AS u (o, n)",
+        &[
+            &w.workspace,
+            &first_seq,
+            &scope,
+            &w.event_id.0,
+            &w.captured_at.0,
+            &replaced,
+        ],
+    )
+    .map_err(backend)?;
+    Ok(())
+}
+
 /// A transaction that writes. The workspace lock and the schema check both
 /// rely on each statement seeing what committed before it, whatever the
 /// database's default isolation level is.
@@ -1269,6 +1503,8 @@ impl PostgresStore {
             }
         }
 
+        write_revisions(&mut tx, w, event_seq)?;
+
         let checkpoint = match w.checkpoint {
             None => None,
             Some(offered) => match advance(&mut tx, scope, offered, w.captured_at)? {
@@ -1404,6 +1640,10 @@ impl PostgresStore {
                          SELECT j.seq FROM core_memory.erasures AS j
                           WHERE j.workspace_id = $1 AND j.seq > $2
                             AND ($3::text IS NULL OR j.scope = $3)
+                         UNION ALL
+                         SELECT v.seq FROM core_memory.revisions AS v
+                          WHERE v.workspace_id = $1 AND v.seq > $2
+                            AND ($3::text IS NULL OR v.scope = $3)
                          {judged}
                      ) AS changes
                      ORDER BY seq
@@ -1680,6 +1920,35 @@ impl PostgresStore {
                 Change::Erasure {
                     scope: row.get(2),
                     erasure,
+                },
+            );
+        }
+
+        // ---- what a source revised ----
+        // IDs only, so a row is exported whatever has become of its events.
+        let rows = tx
+            .query(
+                "SELECT seq, scope, event_id, revises, created_at
+                   FROM core_memory.revisions
+                  WHERE workspace_id = $1 AND seq > $2 AND seq <= $3
+                    AND ($4::text IS NULL OR scope = $4)
+                  ORDER BY seq",
+                &[&workspace, &after, &last, &scope],
+            )
+            .map_err(backend)?;
+        for row in &rows {
+            let revision = RevisionRecord {
+                event_id: EventId(row.get::<_, Uuid>(2)),
+                revises: EventId(row.get::<_, Uuid>(3)),
+                workspace: workspace.to_string(),
+                seq: to_u64(row.get(0), "change number")?,
+                created_at: Timestamp(row.get::<_, OffsetDateTime>(4)),
+            };
+            changes.insert(
+                revision.seq,
+                Change::Revision {
+                    scope: row.get(1),
+                    revision,
                 },
             );
         }

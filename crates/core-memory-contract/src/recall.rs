@@ -61,7 +61,10 @@ pub struct RecallRequest {
     /// from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<String>>,
-    /// Most matches to return, from 1 to 50. 10 if not given.
+    /// Most matches to return, from 1 to 50. 10 if not given. A match
+    /// that is no longer current gives its place to what stands in for it,
+    /// or to the next match where that is in the answer already, unless
+    /// `include_ended` asks for such matches too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
     /// Steps to take along the judge's arrows from each match, from 0 to 2.
@@ -311,7 +314,7 @@ pub enum RecallVia {
         distance: Option<f32>,
     },
     /// It is the current end of the chain that replaced or withdrew a
-    /// match.
+    /// match, or of the versions its source replaced it with.
     Successor { of: BeadId },
     /// It was reached from a match along `steps` arrows.
     Linked { steps: u32 },
@@ -330,13 +333,21 @@ pub struct RecalledBead {
     pub time_basis: TimeBasis,
     #[serde(flatten)]
     pub via: RecallVia,
-    /// No `repl` or `withdraws` arrow points at it. A bead stays current
-    /// until one does: a contradiction does not end it.
+    /// No `repl` or `withdraws` arrow points at it, and its source has
+    /// sent no later version of its event. A bead stays current until one
+    /// of those ends it: a contradiction does not.
     pub current: bool,
-    /// The bead whose arrow ended it, when it is not current and that bead
-    /// is in a scope the caller may recall from.
+    /// The bead that ended it, when it is not current and that bead is in
+    /// a scope the caller may recall from: the bead whose arrow ended it,
+    /// or else the bead that stands in its place in the version its source
+    /// replaced it with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_by: Option<BeadId>,
+    /// Its source sent a later version of its event: one that names it as
+    /// what it revises, or an edit of the same record. The source said so
+    /// in the event's own fields; no model read it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revised: bool,
     /// A judge said another current bead contradicts it, and both are
     /// current: the dispute is open.
     pub disputed: bool,
@@ -575,6 +586,7 @@ mod tests {
             via: RecallVia::Linked { steps: 2 },
             current: true,
             ended_by: None,
+            revised: false,
             disputed: false,
             type_key: None,
             chunks: Vec::new(),
@@ -584,6 +596,9 @@ mod tests {
         assert_eq!(value["via"], "linked");
         assert_eq!(value["steps"], 2);
         assert!(value.get("text_omitted").is_none());
+        // Said only of a bead whose source revised it, so an answer written
+        // before the key existed reads as it did.
+        assert!(value.get("revised").is_none());
         let back: RecalledBead = serde_json::from_value(value).unwrap();
         assert_eq!(back, bead);
     }

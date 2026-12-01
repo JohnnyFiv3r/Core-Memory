@@ -1036,8 +1036,8 @@ text = "QA report for the checkout page. Verdict: pass. Expired coupon codes are
 [[thread.pair]]
 a = "J17.2"
 b = "J17.1"
-expect = ["repl"]
-why = "The source replaced the report with this one, and its verdict changed: a reader should now go by the pass. Nine days apart, outside the judge's seven-day window; only revision_of shows them together."
+not = ["ends", "!contradicts"]
+why = "The source replaced the report with this one, and the engine acted on that as it was admitted: the earlier report is shown as no longer current, and a judge has nothing to replace and no dispute to open. Nine days apart, outside the judge's seven-day window; only revision_of shows them together."
 
 [[thread]]
 id = "J18"
@@ -1589,5 +1589,128 @@ why = "A complaint made twice. Nothing was checked, doubted or borne out."
 [[thread.pair]]
 a = "J21.6"
 b = "J21.5"
-expect = ["none"]
-why = "A reply that agrees. The order of the conversation says it."
+expect = ["none", "express"]
+why = "It agrees, and it says why the calls are at eight. No arrow for the agreement is right, and so is a note of the reason. The first live run gave the note, and showed that `none` alone was our mistake."
+
+# ---------------------------------------------------------------------------
+# A change of mind that only the message between explains
+# ---------------------------------------------------------------------------
+#
+# Each ends with a statement that replaces the first, in words that say so
+# only to someone who has read the second. A replacement is written after a
+# second read gives it again, so these are scored twice: the arrow of the
+# first read, and whether it was written, which score.md shows after `→`.
+# A second read that is shown the first and third messages alone cannot
+# give the arrow again.
+
+[[thread]]
+id = "J22"
+probe = "talked into it"
+
+[[thread.message]]
+id = "J22.1"
+speaker = "Dana"
+at = 0
+text = "I'm going to hold off on the standing desk until the price drops."
+
+[[thread.message]]
+id = "J22.2"
+speaker = "Kofi"
+at = 2
+text = "It's already down a third this week, and the sale ends Sunday. I can send you the code."
+
+[[thread.message]]
+id = "J22.3"
+speaker = "Dana"
+at = 4
+text = "Fine, you've talked me into it. Send the code."
+
+[[thread.pair]]
+a = "J22.3"
+b = "J22.1"
+expect = ["repl"]
+why = "She was holding off, and now she is buying."
+
+[[thread]]
+id = "J23"
+probe = "that changes it"
+
+[[thread.message]]
+id = "J23.1"
+speaker = "Marit"
+at = 0
+text = "Let's keep the Friday release."
+
+[[thread.message]]
+id = "J23.2"
+speaker = "Oleg"
+at = 30
+text = "QA found a crash in checkout an hour ago. They need until Tuesday to be sure of the fix."
+
+[[thread.message]]
+id = "J23.3"
+speaker = "Marit"
+at = 35
+text = "All right, that changes it. We wait for them."
+
+[[thread.pair]]
+a = "J23.3"
+b = "J23.1"
+expect = ["repl"]
+why = "The release no longer goes out on Friday."
+
+[[thread]]
+id = "J24"
+probe = "in that case"
+
+[[thread.message]]
+id = "J24.1"
+speaker = "Hana"
+at = 0
+text = "I'm not renewing the gym membership. I never go."
+
+[[thread.message]]
+id = "J24.2"
+speaker = "Pavel"
+at = 3
+text = "They've opened a pool, and it's included now."
+
+[[thread.message]]
+id = "J24.3"
+speaker = "Hana"
+at = 5
+text = "Oh. In that case I'll keep it."
+
+[[thread.pair]]
+a = "J24.3"
+b = "J24.1"
+expect = ["repl"]
+why = "She was not renewing, and now she is."
+
+[[thread]]
+id = "J25"
+probe = "the same word for the opposite choice"
+
+[[thread.message]]
+id = "J25.1"
+speaker = "Jonas"
+at = 0
+text = "I'd rather wait for the paperback."
+
+[[thread.message]]
+id = "J25.2"
+speaker = "Edie"
+at = 2
+text = "The hardback is half price at Lowell's this week. I can pick one up for you on Saturday."
+
+[[thread.message]]
+id = "J25.3"
+speaker = "Jonas"
+at = 4
+text = "OK, you've convinced me. I'll wait for Saturday then, thanks!"
+
+[[thread.pair]]
+a = "J25.3"
+b = "J25.1"
+expect = ["repl"]
+why = "He was waiting for the paperback, and now he is taking the hardback. Both say \"wait\", for opposite choices: read alone, the two do not show a change of mind."

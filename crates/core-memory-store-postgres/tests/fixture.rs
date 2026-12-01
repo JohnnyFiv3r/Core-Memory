@@ -225,6 +225,7 @@ fn score(cases: &[Case], w: &mut World) -> Score {
                 panic!("nothing was judged")
             }
             Change::Erasure { .. } => panic!("nothing was erased"),
+            Change::Revision { .. } => panic!("no case revises another"),
         }
     }
     score.unread = cases.len() - read;

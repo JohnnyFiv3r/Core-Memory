@@ -38,8 +38,8 @@ pub use record::{
     CatalogRef, ChunkFacets, ChunkReadRecord, ChunkRecord, ChunkerRef, CompressorRef, EntityKind,
     ErasureRecord, EventDetails, EventRecord, IdentifierMatch, Lengths, MAX_ACTION_CHARS,
     MAX_OUTCOME_CHARS, ProfileRef, RECORD_CONTRACT, ReadDecision, ReadSpan, ReaderRef, Record,
-    RecordBody, RecordKind, SourceType, SpanKind, TextSpan, TimeBasis, ToolCallDetails,
-    ToolOutcomeRecord, ToolStatus,
+    RecordBody, RecordKind, RevisionRecord, SourceType, SpanKind, TextSpan, TimeBasis,
+    ToolCallDetails, ToolOutcomeRecord, ToolStatus,
 };
 pub use relation::{
     Arrow, ArrowOrigin, BeadKind, BeadRecord, COLUMNS_REV, Direction, EdgeRecord, EdgeType,

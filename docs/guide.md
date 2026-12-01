@@ -191,6 +191,79 @@ The position advances in the same transaction as the event, and only from
 `checkpoint_conflict` with the stored sequence, and the event is not stored.
 After a restart the reader asks `GET /v1/checkpoints` where to resume.
 
+## Versions of one thing
+
+A source often sends the same thing again: a report attached a second time,
+a record edited, a plan redrafted. Say so, and the earlier version stops
+taking a place in answers. Name it in the new event:
+
+```json
+{"scope": "acme", "source_ns": "docs", "external_id": "qa-report-4",
+ "structure": {"revision_of": {"external_id": "qa-report-3"}},
+ "content": {"text": "QA report: every page passes."}}
+```
+
+The engine then treats `qa-report-3` as replaced by `qa-report-4`. No model
+is asked and nothing is read from the text: it is your source's own
+statement, and the engine acts on it as it admits the event.
+
+- **The earlier version is ended, all of it.** Every chunk of it stops
+  being current, however long it is. Use `revision_of` only for a version
+  that replaces the whole of the earlier one. For something that adds to
+  it or answers it, use `reply_to` or `parent`: those are shown to the
+  judge and end nothing.
+- **It is kept.** The earlier version stays stored. A recall that matches
+  it answers with the version in force, and returns the old one too with
+  `include_ended`, marked `current: false` and `revised: true`.
+- **It takes one place.** However many versions of a thing match a
+  question, the answer holds the one in force once, and the places the
+  others would have taken go to the next matches.
+- **Versions make a chain.** Each version names the one before it, and a
+  word of the first is answered by the last. An event is replaced once: a
+  later event that names a version already replaced ends nothing more.
+- **The order they arrive in does not matter.** A statement holds whenever
+  both events are stored. An event that arrives after one that names it is
+  replaced as it arrives. What is never stored is never replaced, and an
+  event that names it replaces nothing. An event that was erased says
+  nothing more.
+- **Name another source's object by its source.** `source_ns` in the
+  reference names it; without it, the event's own source is meant. The
+  object is always in the event's own scope.
+- **Name a revision, or the whole object.** With `revision`, only that
+  revision is replaced. Without it, every revision of the object that
+  nothing has replaced yet.
+- **An editable record does this by itself.** A profile with
+  `editable = true` admits the same `external_id` with new content as a
+  new revision of the record, and each version replaces the ones before
+  it.
+- **An older version that arrives late does not end a newer one.** Where
+  the statement does not say which of two versions of one object is the
+  newer, the engine goes by the time the events are ordered by: the
+  source's own (`occurred_at`) where it gave one, and otherwise when each
+  arrived. That is every pair of versions of an editable record, and a
+  revision that names its own object without naming a revision of it. Give
+  a change feed's events their source's time, and a late older state is
+  replaced by the newer one already stored, not the other way round.
+- **It cannot be taken back.** Stored rows do not change. If a version was
+  named by mistake, send its content again as a new event.
+- **Erasing the newer version does not bring the older back.** The engine
+  keeps the two IDs, and the older version stays replaced.
+
+There are two ways to shape the versions of one thing, and they fail
+differently when a version never arrives:
+
+| | Each version its own object | One object, a revision for each version |
+|---|---|---|
+| The events | `external_id` differs for each; `revision_of` names the version before | one `external_id`, with a `revision` for each; `revision_of` names the object |
+| A version in between never arrives | the chain is broken there: nothing says the version before the gap was replaced | the next version to arrive replaces every earlier one |
+| What an admission reads | the one event named | every revision of the object, so name the revision before where an object has very many |
+
+A revision said only in words, such as "ignore my earlier note", is not
+this. That is for the [judge](#judging-how-memories-relate) to read.
+
+It is exported as a `revision` record: the event that was replaced and the
+event that replaced it.
+
 ## Reading with a model
 
 The engine calls no model until you configure one. Add a reader and the
@@ -477,12 +550,16 @@ What it says is stored as IDs and fixed words, never as text:
 Code decides nothing here but what the judge is shown, and it goes by time
 and by what a source names: an event's `revision_of`, `reply_to` or
 `parent` brings the beads of the event it names into the judge's view,
-however long ago it was. It never proposes a pair or an edge.
+however long ago it was. It never proposes a pair or an edge. What a source
+says it replaced is ended without the judge, as
+[Versions of one thing](#versions-of-one-thing) says; the judge is still
+shown it, and still says how the two relate.
 
 A replacement or a withdrawal changes what a reader takes as current, so it
 is not written on one reading. The two statements are read a second time,
-alone, without the first answer, and the arrow is written only if the
-second reading gives it again. Either way both verdicts are kept. Those
+with what the first reading showed between them and without its answer,
+and the arrow is written only if the second reading gives it again. Either
+way both verdicts are kept. Those
 that share a statement are settled in the order they were given, so a chain
 given in one reading is written from its oldest statement on. Turn this off
 with `second_read = false`.
@@ -544,8 +621,16 @@ bead's event key, and what a judge said of it:
   be told from an assistant's. An event whose source named no one has no
   `actor`.
 - **What is current.** A match that a later statement replaced or withdrew
-  is answered by that later statement, marked as its successor. Ask with
-  `include_ended` to see the old one too, marked `current: false`.
+  is answered by that later statement, marked as its successor. So is a
+  match whose source has sent a later version of it: see
+  [Versions of one thing](#versions-of-one-thing). Ask with
+  `include_ended` to see the old one too, marked `current: false`, and
+  `revised: true` where its source replaced it.
+- **Places.** `limit` is how many places the answer has. A match that is
+  no longer current gives its place to what stands in for it, or to the
+  next match where that is already in the answer, so replaced versions do
+  not crowd out other things. With `include_ended` they take places as any
+  match does.
 - **Disputes.** A bead is `disputed` while the judge says another current
   statement contradicts it.
 - **Arrows.** Beads the judge related to the matches, up to `follow` steps
@@ -592,8 +677,9 @@ needs `recall` for it as for a recall. What differs:
 - **IDs only.** Each hit is a bead's ID, its rank, which search found it
   and, by meaning, its distance. No text comes with it.
 - **No arrows, and nothing answered for.** A match that was replaced or
-  withdrawn is returned as any other. `core_memory.bead_state` says what
-  is current, and `core_memory.links` what a judge related.
+  withdrawn is returned as any other. `core_memory.bead_state` and
+  `core_memory.revised_beads` say what is current, and `core_memory.links`
+  what a judge related.
 
 **Searching some chunks only.** A caller that may read only part of a
 scope, or that wants to search again within what an earlier search found,
@@ -858,20 +944,39 @@ commit in `seq` order, so a reader that pages by
 A system that shares the engine's database reads what the engine stored
 where it is, and keeps no copy of it. A correction or an erasure is
 therefore visible to it the moment the engine commits it, and there is
-nothing to deliver, replay or reconcile. Three views save it from repeating
+nothing to deliver, replay or reconcile. Four views save it from repeating
 rules the engine owns:
 
 | View | One row for | Columns |
 |---|---|---|
 | `core_memory.bead_state` | each live bead | `workspace_id`, `seq`, `bead_id`, `scope`, `kind`, `event_id`, `chunk_id`, `created_by`, `time_at`, `time_basis`; `current`; `ended_by` and `ended_with`, the bead whose arrow ended it and that arrow (`repl` or `withdraws`); `disputed`; `type_key`, the type its chunk was last read as |
 | `core_memory.bead_text` | each chunk of a live bead's text | `workspace_id`, `bead_id`, `scope`, `ordinal`, `chunk_id`, `text` |
+| `core_memory.revised_beads` | each live bead whose source sent a later version of its event | `workspace_id`, `seq`, `bead_id`, `scope`; `revised_by`, the event that replaced its event; `stands_in`, the bead of that event that stands in its place |
 | `core_memory.links` | each end of each relationship a judge wrote | `workspace_id`, `seq`, `bead_id`; `other_bead`, the bead at the other end; `says`, the relationship as it reads from this bead (`replaces`, `is replaced by`); `arrow` and `edge_type`; `outward`, whether the arrow is said of this bead |
 
 They apply recall's rules. A bead is current while no `repl` or `withdraws`
-arrow points at it. A current bead is disputed while a `!contradicts` arrow
-joins it to another live, current bead. To answer with what holds now,
-follow `ended_by` from an ended bead until a current one: a chain never
-branches, so it has one end.
+arrow points at it and its source has sent no later version of its event.
+A current bead is disputed while a `!contradicts` arrow joins it to another
+live, current bead. To answer with what holds now, follow `ended_by` from
+an ended bead until a current one: a chain never branches, so it has one
+end.
+
+`bead_state` says what a judge's arrows say, and is as it was before the
+engine acted on a source's revisions: it reads the same tables, so the
+grants you gave for it still hold and its answers do not change under you.
+The revisions are in `revised_beads`. Join the two for the whole rule:
+
+```sql
+SELECT s.bead_id,
+       s.current AND r.bead_id IS NULL AS current,
+       coalesce(s.ended_by, r.stands_in) AS ended_by
+  FROM core_memory.bead_state AS s
+  LEFT JOIN core_memory.revised_beads AS r USING (bead_id);
+```
+
+`revised_beads` reads `beads`, `revisions` and `chunks`, so a role that
+reads it needs `SELECT` and a policy on `core_memory.revisions` too. A
+role without them is refused the view and keeps everything it had.
 
 `links` has every relationship twice, once for each of its two beads, so
 "what is related to this bead" is one lookup by `bead_id` whichever way
@@ -1073,6 +1178,23 @@ the `links` view and changes no table, so it takes a moment on a store of
 any size. 2.4.0 and 2.5.0 added none, so each runs on a 2.3.0 database as
 it is. A database created by a build from before 2.0.0 must be recreated,
 not migrated.
+
+Migration 6 adds the `revisions` table, the `revised_beads` view and two
+indexes on `events`, and records what the events already stored say of
+[their own versions](#versions-of-one-thing). It reads every live event
+that names one once, so it takes longer on a large store than the
+migrations before it: 21 seconds for 500,000 events of which 300,000 were
+versions of something. Afterwards a recall no longer returns a version its
+source replaced, and an export has `revision` records that a reader paging
+by `seq` meets as new. Every table, view and function that was there before
+is as it was, `bead_state` included, so what a host already reads or calls
+is untouched.
+
+The engine turns PostgreSQL's just-in-time compiler off for its own
+sessions (`SET jit = off`). On a server that has it on, which is the
+default where PostgreSQL was built with it, the engine's searches of a
+large store spent far longer compiling than running. Nothing else about
+the server changes, and other sessions keep their setting.
 
 The migration that adds vectors (4) needs no extension and changes nothing
 for an engine with no `[embedder]`. To compare vectors, install pgvector
