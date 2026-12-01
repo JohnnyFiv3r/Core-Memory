@@ -1508,6 +1508,64 @@ fn chunks_of_one_memory_become_a_group_and_a_later_part_joins_it() {
 }
 
 #[test]
+fn an_account_told_message_after_message_is_one_group_from_one_call() {
+    let mut w = judging("");
+    // Four messages of one account, and a stored message that began it.
+    bead(&mut w, &said("1", 0, "Opening: the migration plan."));
+    handled(round(&mut w, &FnTransport(nothing)));
+    for (id, minutes, text) in [
+        ("2", 5, "Second: we copy the tables."),
+        ("3", 6, "Third: we replay the log."),
+        ("4", 7, "Fourth: we switch readers."),
+        ("5", 8, "Fifth: we retire the old store."),
+    ] {
+        bead(&mut w, &said(id, minutes, text));
+    }
+    // The judge joins each to the one it carries on from, and says no
+    // more than that.
+    let calls = Mutex::new(0_u32);
+    let says = judge_saying(&[
+        ("Second", "Opening", "same-memory"),
+        ("Third", "Second", "same-memory"),
+        ("Fourth", "Third", "same-memory"),
+        ("Fifth", "Fourth", "same-memory"),
+    ]);
+    let transport = FnTransport(|request: &ModelRequest| {
+        *calls.lock().unwrap() += 1;
+        says(request)
+    });
+    let report = handled(round(&mut w, &transport));
+    // One call, with nothing to repair: what is joined is one memory.
+    assert_eq!(*calls.lock().unwrap(), 1);
+    assert_eq!((report.new_beads, report.groups), (4, 1));
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT count(*)::text FROM core_memory.edges AS e
+               JOIN core_memory.beads AS g ON g.bead_id = e.from_bead AND g.kind = 'group'
+              WHERE e.arrow = 'consists'",
+        ),
+        [["5"]]
+    );
+    // Every two of the five that the read was about are one memory: the
+    // four new ones with the stored one, and with each other.
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT verdict, count(*)::text FROM core_memory.verdicts
+              WHERE arrow = 'same-memory' GROUP BY verdict",
+        ),
+        [["contains", "10"]]
+    );
+    assert_eq!(
+        w.count(
+            "SELECT count(*) FROM core_memory.verdicts WHERE arrow IS DISTINCT FROM 'same-memory'"
+        ),
+        0
+    );
+}
+
+#[test]
 fn a_part_of_a_whole_is_an_edge_and_makes_no_group() {
     let mut w = judging("");
     let agenda = bead(&mut w, &said("1", 0, "Agenda: budget, hiring, offsite."));

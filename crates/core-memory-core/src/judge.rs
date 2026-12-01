@@ -73,7 +73,11 @@ use crate::store::{
 /// leave the held arrow out, and leaving it out counted as a no. A
 /// contradiction waits for the check as well. And a new memory joins a
 /// group through any one of its memories.
-pub const RUBRIC_REV: u32 = 8;
+/// Revision 9: `same-memory` joins, and the instructions say so. What it
+/// joins, directly or through other memories, is one memory, and it need
+/// not be given between every two of them. Under revision 8 that held
+/// only for a group already recorded.
+pub const RUBRIC_REV: u32 = 9;
 /// Revision of the reply validator. Part of every binding revision.
 /// Revision 3 reads arrows, whatever their case.
 /// Revision 4: a name is found loosely as a reader's quote is (reader
@@ -88,7 +92,13 @@ pub const RUBRIC_REV: u32 = 8;
 /// group is part of the group, and need not be given with each of its
 /// memories. The reply of a check is validated by rules of its own: an
 /// answer for every memory shown beside the new one.
-pub const JUDGE_VALIDATOR_REV: u32 = 7;
+/// Revision 8: the same holds among memories that belong to no group.
+/// Memories joined by `same-memory` answers are one group, whichever of
+/// them each answer names. Revision 7 wanted the answer between every two
+/// new memories of a group, and refused an account told as one is told,
+/// each memory joined to the one it carries on from. Only two groups that
+/// are already recorded are not joined into one.
+pub const JUDGE_VALIDATOR_REV: u32 = 8;
 
 const BINDING_REV_DOMAIN: &str = "core-memory/judge-binding-rev/v1";
 const MAX_REPORTED_ERRORS: usize = 20;
@@ -213,8 +223,8 @@ A new memory is often related to others shown, sometimes to several and in more 
 
 Your answer is checked against these limits:
 - A memory replaces or withdraws at most two others, and all with one arrow. A memory is replaced or withdrawn at most once.
-- If a new memory is "same-memory" with two other memories, those two must be "same-memory" with each other, or already share a group.
-- A new memory joins a group through any one of its memories: "same-memory" with one of them makes it part of that memory, and you need not list the rest.
+- "same-memory" joins. Memories you join with it, directly or through one another, are recorded as one memory, together with the group of any of them, so join only what is one. You need not give it between every two of them: once for each memory that carries the account on is enough.
+- Two groups that are already recorded are not joined into one.
 
 Names. When a new memory and another memory use different names for the same person, organization, project, place or thing, and the memories themselves make clear that it is the same one, add the two names to "names". Copy each name exactly as it stands in its memory's text. A tool call has no text to copy a name from.
 
@@ -1235,49 +1245,50 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
         return Err(problems.rejected());
     }
 
-    // A group is one memory. A new bead said to be part of one memory with
-    // any bead of a group is part of that group, and so is one memory with
-    // each of its beads and with every other new bead that joins it. It
-    // can be read no other way, so the judge need not list them all.
-    let joined: Vec<BTreeSet<BeadId>> = said
-        .iter()
-        .map(|answers| {
-            let same = |said: &SaidOf| {
-                said.arrows
-                    .iter()
-                    .any(|(arrow, _)| *arrow == Arrow::SameMemory)
-            };
-            answers
-                .iter()
-                .flatten()
-                .filter(|(_, said)| same(said))
-                .filter_map(|(other, _)| listing.beads[*other].group)
-                .collect()
-        })
-        .collect();
-    for position in 0..new_count {
+    // `same-memory` joins. Memories joined by it, directly or through one
+    // another, are one memory, and so are the beads of a group that is
+    // already recorded. So every two of them that this read is about, the
+    // later-listed of which is new, are one memory, whether or not the
+    // reply says so of those two: it can be read no other way. A judge
+    // that ties an account together memory by memory need not list every
+    // two of its memories again.
+    let mut joins = Joins::of(&listing);
+    let mut tied: Vec<usize> = Vec::new();
+    for (position, answers) in said.iter().enumerate() {
         let new = listing.window + position;
-        let in_group = |other: usize| match listing.beads[other].group {
-            Some(group) => joined[position].contains(&group),
-            None => {
-                listing.is_new(other)
-                    && !joined[other - listing.window].is_disjoint(&joined[position])
+        for (other, said) in answers.iter().flatten() {
+            if said
+                .arrows
+                .iter()
+                .any(|(arrow, _)| *arrow == Arrow::SameMemory)
+            {
+                joins.join(*other, new);
+                tied.push(new);
             }
-        };
-        let others: Vec<usize> = (0..new).filter(|other| in_group(*other)).collect();
-        let Some(answers) = &mut said[position] else {
+        }
+    }
+    // Only what this reply tied: a new bead a judge says nothing of is
+    // given nothing, whatever group it was shown in.
+    let tied: BTreeSet<usize> = tied.into_iter().map(|bead| joins.find(bead)).collect();
+    for (position, answers) in said.iter_mut().enumerate() {
+        let new = listing.window + position;
+        let memory = joins.find(new);
+        let Some(answers) = answers.as_mut().filter(|_| tied.contains(&memory)) else {
             continue;
         };
-        for other in others {
+        for other in (0..new).filter(|other| joins.find(*other) == memory) {
             let says = Says::Arrow(Arrow::SameMemory, false);
-            if let Err(both) = answers.entry(other).or_default().add(says) {
+            // The one thing that cannot be said beside it is `unsure`:
+            // the arrow has no direction to be given twice.
+            if answers.entry(other).or_default().add(says).is_err() {
                 problems.push(
                     Fault::Group,
                     format!(
-                        "{} is same-memory with a memory of the group {} belongs to, and so with \
-                         {} as well, but gives it {both}",
-                        listing.handle(new),
+                        "{} and {} are joined into one memory by the same-memory answers, \
+                         and {} lists {} as `unsure`: keep one of the two",
                         listing.handle(other),
+                        listing.handle(new),
+                        listing.handle(new),
                         listing.handle(other),
                     ),
                 );
@@ -1562,11 +1573,48 @@ fn chains_of(listing: &Listing<'_>, pairs: &[PairSaid], problems: &mut Problems)
         .collect()
 }
 
-/// The groups a reply's `same-memory` arrows amount to. A group is only
-/// what the judge affirmed pair by pair, or what was already one group:
-/// nothing becomes part of a memory by way of a third bead.
+/// Which beads of a call are one memory: those a group already records,
+/// and those a reply joins with `same-memory`, through any number of
+/// others.
+struct Joins {
+    set: Vec<usize>,
+}
+
+impl Joins {
+    /// The groups the beads were shown in, before anything a reply says.
+    fn of(listing: &Listing<'_>) -> Self {
+        let mut joins = Joins {
+            set: (0..listing.beads.len()).collect(),
+        };
+        let mut first_of_group: BTreeMap<BeadId, usize> = BTreeMap::new();
+        for (index, bead) in listing.beads.iter().enumerate() {
+            if let Some(group) = bead.group {
+                let first = *first_of_group.entry(group).or_insert(index);
+                joins.join(first, index);
+            }
+        }
+        joins
+    }
+
+    fn find(&mut self, mut index: usize) -> usize {
+        while self.set[index] != index {
+            self.set[index] = self.set[self.set[index]];
+            index = self.set[index];
+        }
+        index
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.find(a), self.find(b));
+        self.set[a.max(b)] = a.min(b);
+    }
+}
+
+/// The groups a reply's `same-memory` arrows amount to. What they join is
+/// one memory: the beads they name, the groups those belong to, and
+/// whatever joins those in turn. Two groups that are already recorded are
+/// never made one, since a bead belongs to one group.
 fn groups_of(listing: &Listing<'_>, pairs: &[PairSaid], problems: &mut Problems) -> Vec<GroupSaid> {
-    let total = listing.beads.len();
     let contains: Vec<&PairSaid> = pairs
         .iter()
         .filter(|pair| pair.arrow == Some(Arrow::SameMemory))
@@ -1574,101 +1622,35 @@ fn groups_of(listing: &Listing<'_>, pairs: &[PairSaid], problems: &mut Problems)
     if contains.is_empty() {
         return Vec::new();
     }
-    // Beads joined by this reply, or already in one group, are one set.
-    let mut set: Vec<usize> = (0..total).collect();
-    fn find(set: &mut [usize], mut index: usize) -> usize {
-        while set[index] != index {
-            set[index] = set[set[index]];
-            index = set[index];
-        }
-        index
-    }
-    let join = |set: &mut Vec<usize>, a: usize, b: usize| {
-        let (a, b) = (find(set, a), find(set, b));
-        set[a.max(b)] = a.min(b);
-    };
-    let mut first_of_group: BTreeMap<BeadId, usize> = BTreeMap::new();
-    for (index, bead) in listing.beads.iter().enumerate() {
-        if let Some(group) = bead.group {
-            let first = *first_of_group.entry(group).or_insert(index);
-            join(&mut set, first, index);
-        }
-    }
+    let mut joins = Joins::of(listing);
     for pair in &contains {
-        join(&mut set, pair.other, pair.new);
+        joins.join(pair.other, pair.new);
     }
     let mut members_of: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for index in 0..total {
-        let root = find(&mut set, index);
-        members_of.entry(root).or_default().push(index);
+    for index in 0..listing.beads.len() {
+        members_of.entry(joins.find(index)).or_default().push(index);
     }
-    let touched: BTreeSet<usize> = contains
-        .iter()
-        .map(|pair| find(&mut set, pair.new))
-        .collect();
-    let same: BTreeSet<(usize, usize)> =
-        contains.iter().map(|pair| (pair.other, pair.new)).collect();
+    let touched: BTreeSet<usize> = contains.iter().map(|pair| joins.find(pair.new)).collect();
     let mut groups = Vec::new();
     for root in touched {
         let Some(members) = members_of.remove(&root) else {
             continue;
         };
-        // Every pair of the set that was read must have been called parts
-        // of one memory. A pair is read when its later-listed bead is new.
-        let mut apart = Vec::new();
-        for (k, &later) in members.iter().enumerate() {
-            for &earlier in &members[..k] {
-                if listing.is_new(later) && !same.contains(&(earlier, later)) {
-                    apart.push(format!(
-                        "{} and {}",
-                        listing.handle(earlier),
-                        listing.handle(later)
-                    ));
-                }
-            }
-        }
-        if !apart.is_empty() {
-            apart.truncate(4);
-            problems.push(
-                Fault::Group,
-                format!(
-                    "{} are tied into one memory by other same-memory answers, but are not \
-                 same-memory with each other; answer them same-memory as well, or change the \
-                 answers that tie them",
-                    apart.join("; ")
-                ),
-            );
-        }
         let existing: BTreeSet<BeadId> = members
             .iter()
             .filter_map(|member| listing.beads[*member].group)
             .collect();
-        let listed: Vec<usize> = members
-            .iter()
-            .copied()
-            .filter(|member| !listing.is_new(*member))
-            .collect();
         if existing.len() > 1 {
-            problems.push(
-                Fault::Group,
-                format!(
-                    "{} already belong to different groups and cannot be made one memory",
-                    listing.handles(members.iter().copied())
-                ),
-            );
-        } else if listed.len() > 1
-            && listed
+            let grouped = members
                 .iter()
-                .any(|member| listing.beads[*member].group.is_none())
-        {
-            // Two listed beads were not compared here, so nothing says
-            // they are one memory unless a group already does.
+                .copied()
+                .filter(|member| listing.beads[*member].group.is_some());
             problems.push(
                 Fault::Group,
                 format!(
-                    "{} are not recorded as parts of one memory, so a new memory cannot be \
-                 same-memory with all of them; keep the one it belongs with",
-                    listing.handles(listed)
+                    "{} already belong to different groups, which the same-memory answers \
+                     would make one: keep those that join one of the groups",
+                    listing.handles(grouped)
                 ),
             );
         }
@@ -3139,13 +3121,22 @@ mod tests {
     }
 
     #[test]
-    fn a_group_is_only_what_was_affirmed_pair_by_pair() {
+    fn same_memory_joins_and_what_it_joins_is_one_group() {
         let contains = |to: &str| json!({"to": to, "arrow": "same-memory"});
         let entry =
             |id: &str, related: Vec<Value>| json!({"id": id, "related": related, "unsure": []});
         let shown = shown_with(2, 3);
 
-        // Three new beads and one listed bead, every pair affirmed.
+        let same_memory = |judged: &Judged| -> Vec<(usize, usize)> {
+            judged
+                .pairs
+                .iter()
+                .filter(|pair| pair.arrow == Some(Arrow::SameMemory))
+                .map(|pair| (pair.other, pair.new))
+                .collect()
+        };
+        // Two new beads and one listed bead, every two of them said to be
+        // one memory.
         let whole = judged(
             &reply(
                 &shown,
@@ -3192,8 +3183,11 @@ mod tests {
             ]
         );
 
-        // Tied together by a third bead, and not with each other.
-        let tied = problems(
+        // The same group said the way an account is told, each memory tied
+        // to the one it carries on from. What is joined is one memory, so
+        // the two new beads are one memory with each other as well, and
+        // the reply need not say so. It is the reply above.
+        let tied = judged(
             &reply(
                 &shown,
                 vec![
@@ -3203,26 +3197,75 @@ mod tests {
                 ],
             ),
             &shown,
+        )
+        .unwrap();
+        assert_eq!((&tied.groups, &tied.pairs), (&whole.groups, &whole.pairs));
+        assert_eq!(same_memory(&tied), [(1, 2), (1, 3), (2, 3)]);
+        // A chain of three new beads is one memory from end to end.
+        let chain = judged(
+            &reply(
+                &shown,
+                vec![
+                    entry("N1", vec![]),
+                    entry("N2", vec![contains("N1")]),
+                    entry("N3", vec![contains("N2")]),
+                ],
+            ),
+            &shown,
+        )
+        .unwrap();
+        assert_eq!(
+            chain.groups,
+            [GroupSaid {
+                existing: None,
+                members: vec![2, 3, 4]
+            }]
         );
-        assert!(
-            tied.contains("N1 and N2 are tied into one memory"),
-            "{tied}"
-        );
-        // Two listed beads were not compared here, and nothing says they
-        // are one memory.
-        let both = problems(
+        assert_eq!(same_memory(&chain), [(2, 3), (2, 4), (3, 4)]);
+        // A new bead that carries on from two stored beads makes the three
+        // one memory. Nothing is said of the two stored beads as a pair:
+        // that was read when they arrived, and the reply has no such pair.
+        let both = judged(
             &reply(
                 &shown,
                 vec![entry("N1", vec![contains("B1"), contains("B2")])],
             ),
             &shown,
+        )
+        .unwrap();
+        assert_eq!(
+            both.groups,
+            [GroupSaid {
+                existing: None,
+                members: vec![0, 1, 2]
+            }]
         );
-        assert!(
-            both.contains("B1, B2 are not recorded as parts of one memory"),
-            "{both}"
-        );
+        assert_eq!(same_memory(&both), [(0, 2), (1, 2)]);
+        // What is joined cannot also be something the reply cannot tell
+        // of, or is told apart from.
+        for (other, fault, says) in [
+            (
+                json!({"id": "N3", "related": [contains("N2")], "unsure": ["N1"]}),
+                Fault::Group,
+                "N1 and N3 are joined into one memory by the same-memory answers, and N3 lists N1 as `unsure`",
+            ),
+            (
+                json!({"id": "N3", "unsure": [],
+                       "related": [contains("N2"), {"to": "N1", "arrow": "!confuse"}]}),
+                Fault::Relationship,
+                "\"!confuse\" says the two are not about one thing",
+            ),
+        ] {
+            let said = json!({"new": [
+                {"id": "N1", "related": [], "unsure": []},
+                {"id": "N2", "related": [contains("N1")], "unsure": []},
+                other], "names": []});
+            let refused = validate(&said.to_string(), &shown, Names::MustBeFound).unwrap_err();
+            assert_eq!(refused.faults, [fault]);
+            assert!(refused.problems[0].contains(says), "{:?}", refused.problems);
+        }
 
-        // Unless a group already does. Then the new bead joins that group.
+        // A new bead joins a group that is already recorded.
         let mut grouped = shown_with(3, 1);
         grouped.window[0].group = Some(id(90));
         grouped.window[1].group = Some(id(90));
@@ -3249,14 +3292,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(one.groups, joins.groups);
-        let same_memory = |judged: &Judged| -> Vec<(usize, usize)> {
-            judged
-                .pairs
-                .iter()
-                .filter(|pair| pair.arrow == Some(Arrow::SameMemory))
-                .map(|pair| (pair.other, pair.new))
-                .collect()
-        };
         assert_eq!(same_memory(&one), [(0, 3), (1, 3)]);
         assert_eq!(same_memory(&one), same_memory(&joins));
         // What it says of another bead of the group stands beside that.
@@ -3284,7 +3319,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(doubted.faults, [Fault::Group]);
         assert!(
-            doubted.problems[0].contains("gives it an arrow and `unsure`"),
+            doubted.problems[0].contains("and N1 lists B2 as `unsure`: keep one of the two"),
             "{:?}",
             doubted.problems
         );
@@ -3315,9 +3350,8 @@ mod tests {
             same_memory(&both_join),
             [(0, 3), (1, 3), (0, 4), (1, 4), (3, 4)]
         );
-        // A bead still joins by what is said of it, not by way of another
-        // new bead.
-        let through = problems(
+        // So is one that joins it by way of the other new bead.
+        let through = judged(
             &reply(
                 &two,
                 vec![
@@ -3326,14 +3360,13 @@ mod tests {
                 ],
             ),
             &two,
-        );
-        assert!(
-            through.contains("B1 and N2; B2 and N2 are tied into one memory"),
-            "{through}"
-        );
-        // A group is not widened by a listed bead outside it, and two
-        // groups are not made one.
-        let outside = problems(
+        )
+        .unwrap();
+        assert_eq!(through.groups, both_join.groups);
+        assert_eq!(same_memory(&through), same_memory(&both_join));
+        // A stored bead outside the group joins it with the new bead that
+        // carries on from both.
+        let outside = judged(
             &reply(
                 &grouped,
                 vec![entry(
@@ -3342,11 +3375,17 @@ mod tests {
                 )],
             ),
             &grouped,
+        )
+        .unwrap();
+        assert_eq!(
+            outside.groups,
+            [GroupSaid {
+                existing: Some(id(90)),
+                members: vec![0, 1, 2, 3]
+            }]
         );
-        assert!(
-            outside.contains("are not recorded as parts of one memory"),
-            "{outside}"
-        );
+        // Two groups that are already recorded are not made one: a bead
+        // belongs to one group.
         grouped.window[2].group = Some(id(91));
         let merged = problems(
             &reply(
@@ -3647,16 +3686,21 @@ mod tests {
 
     #[test]
     fn what_is_wrong_with_a_reply_is_told_in_few_words() {
-        // Many new beads tied into one memory by same-memory answers that
-        // do not hold among themselves, and many handles to name in one
-        // problem.
-        let window: Vec<ShownBead> = (1..=40).map(|n| bead(n, i64::from(n), "x")).collect();
+        // Many new beads, each joined to one stored bead and each unsure
+        // of the new bead before it, which the joins make one memory with
+        // it: a problem for every one of them.
+        let mut window: Vec<ShownBead> = (1..=40).map(|n| bead(n, i64::from(n), "x")).collect();
         let new: Vec<ShownBead> = (41..=72).map(|n| bead(n, i64::from(n), "y")).collect();
-        let shown = Shown { window, new };
+        let mut shown = Shown {
+            window: window.clone(),
+            new,
+        };
         let entries: Vec<Value> = (1..=32)
             .map(|n| {
+                let unsure: Vec<String> =
+                    (n > 1).then(|| format!("N{}", n - 1)).into_iter().collect();
                 json!({"id": format!("N{n}"),
-                       "related": [{"to": "B1", "arrow": "same-memory"}], "unsure": []})
+                       "related": [{"to": "B1", "arrow": "same-memory"}], "unsure": unsure})
             })
             .collect();
         let told = judged(&json!({"new": entries, "names": []}), &shown).unwrap_err();
@@ -3668,7 +3712,12 @@ mod tests {
                 problem.len()
             );
         }
-        // A list of handles names a few and counts the rest.
+        // A list of handles names a few and counts the rest: thirty
+        // stored beads of two groups, joined by one new bead.
+        for (n, bead) in window.iter_mut().take(30).enumerate() {
+            bead.group = Some(id(if n < 15 { 90 } else { 91 }));
+        }
+        shown.window = window;
         let contains: Vec<Value> = (1..=30)
             .map(|n| json!({"to": format!("B{n}"), "arrow": "same-memory"}))
             .collect();
@@ -3678,7 +3727,9 @@ mod tests {
         );
         let told = problems(&said, &shown);
         assert!(
-            told.contains("B1, B2, B3, B4, B5, B6, B7, B8 and 22 more are not recorded"),
+            told.contains(
+                "B1, B2, B3, B4, B5, B6, B7, B8 and 22 more already belong to different groups"
+            ),
             "{told}"
         );
         // However long what the model wrote, a problem quoting it is short.
@@ -4479,7 +4530,7 @@ mod tests {
         // revision it belongs to.
         assert_eq!(
             rev.to_string(),
-            "70f4df983ef74dc0fc8003e3681a0888aa01a33c644b1ab94cf607fb05c67588"
+            "0478a1e5f517d4d19fef9e90b88aa333d895af5b5643206527b338021bf7f439"
         );
         // A judge and a reader on one binding are different readers.
         assert_ne!(rev, crate::read::binding_rev(&binding).unwrap());
