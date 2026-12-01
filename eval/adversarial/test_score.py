@@ -198,7 +198,7 @@ class OneChunkExportsScoreAsTheyAlwaysDid(unittest.TestCase):
     def test_every_section_of_a_one_run_report_is_unchanged(self):
         code, out, err = score(run("adversarial-1", fuller=True))
         self.assertEqual((code, err), (0, ""))
-        for section in ("written, ending currency", "also said, unscored", "linked", "linked to nothing"):
+        for section in ("written after a check", "also said, unscored", "linked", "linked to nothing"):
             self.assertIn(section, out)
         self.assertEqual(out, golden("one_run.md"))
 
@@ -293,6 +293,43 @@ class ACaseMessageStoredAsSeveralChunksIsRefused(unittest.TestCase):
         details = self.refused(records, cases)
         self.assertEqual(len(details), 10)
         self.assertNotIn("more", "".join(details))
+
+    def test_a_check_is_reported_by_what_it_answered(self):
+        """From rubric revision 8 a second read is a check: its verdict says
+        whether a memory still stands, and `none` says that it does."""
+        judge = {"judge": {"rubric_rev": 8}}
+        records = run("adversarial-1")
+        held = lambda earlier, later, arrow, said: dict(
+            verdict("adversarial-1", earlier, later, said, arrow, "later_to_earlier" if said == "leadsto" else "undirected"),
+            note="awaits_second_read", **judge)
+        again = lambda earlier, later, arrow, said: dict(
+            verdict("adversarial-1", earlier, later, said, arrow,
+                    "later_to_earlier" if said == "leadsto" else "undirected", read_no=2), **judge)
+        records += [
+            # A replacement the check gave again, and which was written.
+            held("b1", "c1", "repl", "leadsto"),
+            again("b1", "c1", "repl", "leadsto"),
+            {"record_kind": "edge", "from_bead": "adversarial-1:c1", "to_bead": "adversarial-1:b1", "arrow": "repl"},
+            # A contradiction to which the check said the memory stands.
+            held("a1", "c1", "!contradicts", "near"),
+            again("a1", "c1", None, "none"),
+            # A memory no arrow was held of, which the check would have ended.
+            again("a1", "R11", "withdraws", "leadsto"),
+        ]
+        code, out, err = score(records)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("## The checks", out)
+        self.assertIn("| adversarial-1 | 2 | 1 | 1 | 1 | 1 |", out)
+        self.assertIn("- adversarial-1: c and a: first read `!contradicts`, check stands", out)
+        self.assertIn("- adversarial-1: R1 and a: no arrow was held, check withdrawn", out)
+        self.assertIn("- b → c: right. Said repl-by; check: replaced; right: repl", out.replace("**wrong**", "right"))
+        self.assertIn("- written after a check: c repl b", out)
+
+    def test_an_export_from_before_checks_has_no_checks_to_report(self):
+        code, out, err = score(run("adversarial-1", fuller=True))
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("## The checks", out)
+        self.assertIn("second read: cause", out)
 
     def test_the_refusal_holds_no_message_text(self):
         cases, records = split_threads(1)

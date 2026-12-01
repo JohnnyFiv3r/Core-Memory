@@ -44,7 +44,7 @@ sometimes the case is what needs changing.
 | not English | Spanish and German |
 | shape | a log line, a bare link |
 
-**25 threads for the judge**, 120 messages and 54 scored pairs. The first
+**27 threads for the judge**, 126 messages and 59 scored pairs. The first
 18 are two or three messages each, 45 messages and 31 pairs: a goal
 withdrawn, a correction, a fact confirmed after doubt, two statements that
 cannot both be right, a question and its answer, one name for two people,
@@ -83,20 +83,33 @@ far off.
 **Four changes of mind**, J22 to J25, are three messages each: a decision,
 what someone says to it, and a reply such as "Fine, you've talked me into
 it" that reverses the decision in words only the message between explains.
-A replacement is written after a second read gives it again, so `score.md`
+A replacement is written after a check gives it again, so `score.md`
 shows two things for these: the arrow of the first read, and after `→`
 whether it was written. In J25 the first and third messages use the same
 word, "wait", for opposite choices.
 
-Each case for the reader stands ten days from the next, and each thread
-twenty days from the next, farther apart than the judge's seven-day window:
-the reader's cases are compared with nothing, and each thread is judged on
-its own.
+**Two threads where nothing is replaced and nothing contradicts**, J26 and
+J27, six messages and five pairs. In one a speaker sets a drawback beside a
+merit she has already given, and advises against a decision that is not
+hers. In the other someone is advised against a plan and keeps it. A judge
+that takes a second opinion for a contradiction, or advice for a change of
+plan, gets these wrong, and a contradiction that is written is shown to
+every later read.
 
-**It spends real money, very little:** the reader reads 183 messages, eight
-to a call, and the judge reads 25 threads, with a second read of each
-replacement or withdrawal it gives. Three runs at once cost $1.02 with 21
-of the threads, and a little more with all 25.
+Each case for the reader stands ten days from the next, and each thread
+twenty days from the next, and the judge is given a window of seven days
+(`window_ms`): the reader's cases are compared with nothing, and each
+thread is judged on its own. The engine itself has no limit in time since
+version 2.6, and shows a judge the nearest memories however old they are.
+`JUDGE_WINDOW_MS=none` runs the cases that way: every case is then read
+beside the 48 memories before it, from threads it has nothing to do with,
+which no arrow should join, and each of the reader's cases costs a judge's
+call. `JUDGE_WINDOW_MS` also takes a number of milliseconds.
+
+**It spends real money, very little:** the reader reads 189 messages, eight
+to a call, and the judge reads 27 threads, with a check of each
+replacement, withdrawal or contradiction it gives. Three runs at once cost
+$1.02 with 21 of the threads, and a little more with all 27.
 
 ## Running it
 
@@ -145,8 +158,11 @@ every run. Each repeat costs what one run does.
   arrow of it, either way), `ends` (a replacement or withdrawal, either
   way), `none` or `unsure`. A pair with no verdict, because the judge was
   never shown it or every reply about it was rejected, counts apart, never
-  as a no. A verdict of the second read, and an arrow that ends currency
-  and was written, are shown beside it.
+  as a no. What the check answered, and an arrow that waited for it and
+  was written, are shown beside it. `score.md` also has a table of the
+  checks: how many arrows were held, how many their check gave again, and
+  every memory a check would have ended or put in dispute that no read
+  had.
   Runs before rubric revision 4 were scored with the codes and labels of
   their time (`supersedes:retract` and so on); their findings below keep
   those words.

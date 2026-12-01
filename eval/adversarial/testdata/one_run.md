@@ -26,7 +26,7 @@ The expected answers are ours (cases.toml), not a benchmark's.
 - also said, unscored: c → a: enabled-by
 - names Alice = Alicia: linked
 - “budget” linked to nothing: right
-- written, ending currency: b repl c
+- written after a check: b repl c
 
 ## Every name link
 
