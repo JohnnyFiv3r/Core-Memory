@@ -555,8 +555,9 @@ shown it, and still says how the two relate.
 
 A replacement or a withdrawal changes what a reader takes as current, so it
 is not written on one reading. The two statements are read a second time,
-alone, without the first answer, and the arrow is written only if the
-second reading gives it again. Either way both verdicts are kept. Those
+with what the first reading showed between them and without its answer,
+and the arrow is written only if the second reading gives it again. Either
+way both verdicts are kept. Those
 that share a statement are settled in the order they were given, so a chain
 given in one reading is written from its oldest statement on. Turn this off
 with `second_read = false`.

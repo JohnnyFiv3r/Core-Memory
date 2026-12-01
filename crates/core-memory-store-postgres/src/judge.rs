@@ -267,6 +267,49 @@ fn unread_with(new: &str, rev: &str) -> String {
     )
 }
 
+/// The beads of a held arrow's first read that lie between the arrow's
+/// source and the beads it would end, in the order of their times. Chosen
+/// by time alone, among the beads that read showed: its window and the
+/// beads that were new with the source.
+fn between<C: GenericClient>(
+    tx: &mut C,
+    workspace: &str,
+    sources: &[Uuid],
+) -> Result<Vec<Uuid>, StoreError> {
+    let rows = tx
+        .query(
+            "SELECT b.bead_id, b.time_at, b.seq,
+                    b.bead_id = p.source_bead OR b.bead_id = ANY (p.head_beads)
+               FROM core_memory.pending_chains AS p
+               JOIN core_memory.judge_reads AS r ON r.call_id = p.call_id
+               JOIN core_memory.beads AS b
+                 ON b.bead_id = ANY (r.window_beads || r.new_beads || p.head_beads)
+              WHERE p.workspace_id = $1 AND p.source_bead = ANY ($2)
+                AND b.workspace_id = $1
+              ORDER BY b.time_at, b.seq",
+            &[&workspace, &sources],
+        )
+        .map_err(backend)?;
+    let placed: Vec<(Uuid, (OffsetDateTime, i64), bool)> = rows
+        .iter()
+        .map(|row| (row.get(0), (row.get(1), row.get(2)), row.get(3)))
+        .collect();
+    // The stretch the arrow spans: from the earliest to the latest of its
+    // own beads.
+    let ends = placed
+        .iter()
+        .filter(|(_, _, own)| *own)
+        .map(|(_, at, _)| *at);
+    let (Some(from), Some(to)) = (ends.clone().min(), ends.max()) else {
+        return Ok(Vec::new());
+    };
+    Ok(placed
+        .into_iter()
+        .filter(|(_, at, own)| !own && *at > from && *at < to)
+        .map(|(id, _, _)| id)
+        .collect())
+}
+
 /// How many beads of the events a new bead's source names are shown with
 /// it, at most.
 const NAMED_PER_BEAD: usize = 4;
@@ -877,15 +920,33 @@ impl PostgresStore {
         // The beads beside them, most wanted first. Each is decided on its
         // own: a bead is shown only while its scope is active and has
         // granted the destination.
-        let (wanted, limits) = match request.window {
+        // `must` of them, the first, are shown or nothing is.
+        let named = |these: &[BeadId]| {
+            let mut wanted: Vec<Uuid> = Vec::with_capacity(these.len());
+            for bead in these {
+                if !asked.contains(&bead.0) && !wanted.contains(&bead.0) {
+                    wanted.push(bead.0);
+                }
+            }
+            wanted
+        };
+        let (wanted, limits, must) = match request.window {
             WindowOf::These(these) => {
-                let mut wanted: Vec<Uuid> = Vec::with_capacity(these.len());
-                for bead in these {
-                    if !asked.contains(&bead.0) && !wanted.contains(&bead.0) {
-                        wanted.push(bead.0);
+                let wanted = named(these);
+                let all = wanted.len();
+                (wanted, None, all)
+            }
+            WindowOf::Held(heads) => {
+                let mut wanted = named(heads);
+                let heads = wanted.len();
+                // What the first read showed between the arrow's beads.
+                // That read was within the limits of a read.
+                for bead in between(&mut tx, request.workspace, &asked)? {
+                    if !asked.contains(&bead) && !wanted.contains(&bead) {
+                        wanted.push(bead);
                     }
                 }
-                (wanted, None)
+                (wanted, None, heads)
             }
             WindowOf::Near {
                 max_beads,
@@ -894,18 +955,21 @@ impl PostgresStore {
             } => (
                 near(&mut tx, request, &new, &asked)?,
                 Some((max_beads as usize, max_bytes)),
+                0,
             ),
         };
         let mut found = load_beads(&mut tx, request.workspace, request.destination, &wanted)?;
         let (mut window, mut bytes) = (Vec::new(), 0u64);
         let mut missing = Vec::new();
-        for id in &wanted {
+        for (place, id) in wanted.iter().enumerate() {
             let bead = match found.remove(id) {
                 Some(Loaded {
                     withheld: None,
                     pending,
                     shown: Some(bead),
                 }) => (pending, bead),
+                // A bead that only stood beside the others is left out.
+                _ if place >= must => continue,
                 Some(Loaded {
                     withheld: Some(reason),
                     ..
@@ -934,9 +998,9 @@ impl PostgresStore {
             bytes += bead.content.bytes();
             window.push(bead);
         }
-        // Beads named for a repair or a second read are shown together or
-        // not at all: the read is about all of them.
-        if limits.is_none() && !missing.is_empty() {
+        // The beads of a repair, and the beads a held arrow would end, are
+        // shown together or not at all: the read is about all of them.
+        if !missing.is_empty() {
             return Ok(JudgePermit::NothingToJudge(missing));
         }
         // One new bead and nothing beside it is no pair. Nothing is sent

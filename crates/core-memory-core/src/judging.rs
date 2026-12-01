@@ -7,8 +7,9 @@
 //! stores the judgment. Two things differ. A judge is shown beads of every
 //! scope of a workspace that allows it, so the permit decides bead by
 //! bead. And an arrow that changes what readers take as current, one that
-//! replaces or withdraws, is held until a second read of the same beads,
-//! made without the first, gives the same arrow.
+//! replaces or withdraws, is held until a second read, made without the
+//! first, gives the same arrow: a read of the bead it runs from, the beads
+//! it would end, and what the first read showed between them.
 //!
 //! Nothing here logs or returns a bead's text or a model's.
 
@@ -362,7 +363,7 @@ impl Engine {
         };
         let new: Vec<BeadId> = reading.leased.iter().map(|bead| bead.bead_id).collect();
         let window = match reading.held {
-            Some((_, heads)) => WindowOf::These(heads),
+            Some((_, heads)) => WindowOf::Held(heads),
             None => WindowOf::Near {
                 within_ms: settings.window_ms,
                 max_beads: settings.max_window_beads,

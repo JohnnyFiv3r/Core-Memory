@@ -2011,10 +2011,12 @@ fn new_beads_are_judged_and_what_the_judge_said_is_exported() {
             sum(&second, "verdicts"),
             sum(&second, "chains")
         ),
-        (1, 1, 1),
+        (1, 4, 1),
         "{rounds:?}"
     );
-    // The second read was shown the two statements and nothing else.
+    // The second read was shown the two statements and the memories its
+    // first read showed between them, which may be what explains the
+    // change.
     let requests = model.requests();
     let last: Value = serde_json::from_str(
         requests.last().unwrap()["messages"][1]["content"]
@@ -2027,11 +2029,11 @@ fn new_beads_are_judged_and_what_the_judge_said_is_exported() {
             last["memories"].as_array().unwrap().len() - last["new"].as_array().unwrap().len(),
             last["new"].as_array().unwrap().len()
         ),
-        (1, 1)
+        (4, 1)
     );
 
     let records = q.ok(&["export"]);
-    assert_eq!(of_kind(&records, "verdict").len(), 16);
+    assert_eq!(of_kind(&records, "verdict").len(), 19);
     let made = of_kind(&records, "bead");
     let chunks = of_kind(&records, "chunk");
     let text_of = |bead: &Value| {
@@ -2082,7 +2084,7 @@ fn new_beads_are_judged_and_what_the_judge_said_is_exported() {
         &after.to_string(),
     ]);
     assert!(later.iter().all(|r| r["seq"].as_u64().unwrap() > after));
-    assert_eq!(of_kind(&later, "verdict").len(), 10);
+    assert_eq!(of_kind(&later, "verdict").len(), 13);
 
     // Erasing the decision removes every verdict and name link about it.
     // The edge by which it was replaced stays, so it is not current again.
@@ -2094,7 +2096,7 @@ fn new_beads_are_judged_and_what_the_judge_said_is_exported() {
     q.ok(&["erase", "--reason", "user_request", "event", &event_id]);
     let after = q.ok(&["export"]);
     let left = of_kind(&after, "verdict");
-    assert_eq!(left.len(), 10, "{left:?}");
+    assert_eq!(left.len(), 13, "{left:?}");
     assert!(left.iter().all(|verdict| {
         verdict["earlier_bead"] != decision["chunk_id"]
             && verdict["later_bead"] != decision["chunk_id"]

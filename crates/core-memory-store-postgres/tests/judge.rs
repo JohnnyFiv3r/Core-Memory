@@ -584,8 +584,8 @@ fn an_arrow_that_changes_what_is_current_waits_for_a_second_read_that_agrees() {
         [row(&["repl", "1"])]
     );
 
-    // The second read is of those two beads alone, and is not told what
-    // the first one said.
+    // The second read is of those two beads, with nothing between them to
+    // show, and is not told what the first one said.
     let report = handled(round(&mut w, &transport));
     assert_eq!(
         (
@@ -718,19 +718,213 @@ fn a_second_read_that_differs_changes_nothing_and_both_verdicts_are_kept() {
     let first = FnTransport(judge_saying(&[("Decided", "is on Thursday", "repl")]));
     assert_eq!(handled(round(&mut w, &first)).held, 1);
     let second = FnTransport(judge_saying(&[("Decided", "is on Thursday", "withdraws")]));
-    assert_eq!(handled(round(&mut w, &second)).chains, 0);
+    let report = handled(round(&mut w, &second));
+    // It was shown the bead that the first read showed between the two,
+    // and what it said of that pair is kept as well.
     assert_eq!(
-        verdicts(&w).last().unwrap(),
-        &row(&[
-            "The launch is on Thursday.",
-            "It is Friday. Decided.",
-            "leadsto",
-            "later_to_earlier",
-            "withdraws",
-            "second_read_differs"
-        ])
+        (report.chains, report.window_beads, report.verdicts),
+        (0, 2, 2)
     );
+    assert!(verdicts(&w).contains(&row(&[
+        "The launch is on Thursday.",
+        "It is Friday. Decided.",
+        "leadsto",
+        "later_to_earlier",
+        "withdraws",
+        "second_read_differs"
+    ])));
     assert!(chain(&w).is_empty());
+}
+
+#[test]
+fn a_second_read_is_shown_what_lay_between_the_two_statements() {
+    // A change of mind said in words that only the message between
+    // explains. Read with that message, as the first read was, the second
+    // read gives the arrow again. Shown the two alone it could not. What
+    // the first read showed from before the earlier statement, or after
+    // the later one, is not shown again: it is a second read of one arrow.
+    let mut w = judging("second_read = true");
+    bead(&mut w, &said("0", 0, "Lunch is at noon."));
+    bead(&mut w, &said("1", 5, "I'd rather wait for the paperback."));
+    bead(
+        &mut w,
+        &said("2", 7, "The hardback is half price this week."),
+    );
+    bead(
+        &mut w,
+        &said("3", 9, "OK, you've convinced me. I'll wait for Saturday."),
+    );
+    bead(&mut w, &said("4", 11, "The car is at the garage."));
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        let (listed, new) = shown(request);
+        let all: Vec<Value> = listed.iter().chain(&new).cloned().collect();
+        // A judge that reads the change of mind only where it can see what
+        // brought it about.
+        let (Some(wait), Some(price), Some(convinced)) = (
+            handle(&all, "wait for the paperback"),
+            handle(&all, "half price"),
+            handle(&all, "convinced"),
+        ) else {
+            return nothing(request);
+        };
+        let entries: Vec<Value> = new
+            .iter()
+            .map(|memory| {
+                let related = if memory["id"] == convinced.as_str() {
+                    json!([{"to": wait, "arrow": "repl"}, {"to": price, "arrow": "cause-by"}])
+                } else {
+                    json!([])
+                };
+                json!({"id": memory["id"], "related": related, "unsure": []})
+            })
+            .collect();
+        answer(json!({"new": entries, "names": []}))
+    });
+    let first = handled(round(&mut w, &transport));
+    assert_eq!((first.new_beads, first.held, first.edges), (5, 1, 1));
+    assert!(chain(&w).is_empty());
+
+    let second = handled(round(&mut w, &transport));
+    assert_eq!(
+        (
+            second.second_read,
+            second.new_beads,
+            second.window_beads,
+            second.verdicts,
+            second.chains,
+            second.edges
+        ),
+        (true, 1, 2, 2, 1, 0)
+    );
+    // The bead the arrow would end and the one between it and the arrow's
+    // source, in the order of their times, and the source as the one to
+    // judge. Not the lunch before them or the car after.
+    let (listed, new) = shown(requests.lock().unwrap().last().unwrap());
+    assert_eq!(
+        listed.iter().map(|m| m["text"].clone()).collect::<Vec<_>>(),
+        [
+            "I'd rather wait for the paperback.",
+            "The hardback is half price this week."
+        ]
+    );
+    assert_eq!(new.len(), 1);
+    assert_eq!(
+        new[0]["text"],
+        "OK, you've convinced me. I'll wait for Saturday."
+    );
+    assert_eq!(
+        chain(&w),
+        [row(&[
+            "repl",
+            "OK, you've convinced me. I'll wait for Saturday.",
+            "I'd rather wait for the paperback."
+        ])]
+    );
+    // What the second read said of the bead beside them is a verdict, and
+    // no second edge: the first read wrote that relationship.
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.edges WHERE arrow = 'cause'"),
+        1
+    );
+    assert_eq!(
+        w.count(
+            "SELECT count(*) FROM core_memory.verdicts AS v
+               JOIN core_memory.judge_reads AS r ON r.call_id = v.call_id
+              WHERE r.read_no = 2"
+        ),
+        2
+    );
+}
+
+#[test]
+fn a_bead_only_one_read_ends_stays_current_and_the_other_is_ended() {
+    // The first read ends two beads with one statement. The second read
+    // ends one of them. That one is ended, the other stays current, and
+    // the arrow is no longer held.
+    let mut w = judging("second_read = true");
+    bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    bead(&mut w, &said("2", 1, "The rehearsal is on Wednesday."));
+    bead(
+        &mut w,
+        &said("3", 9, "Launch and rehearsal both move a week."),
+    );
+    let first = FnTransport(judge_saying(&[
+        ("both move a week", "launch is on Thursday", "repl"),
+        ("both move a week", "rehearsal is on Wednesday", "repl"),
+    ]));
+    assert_eq!(handled(round(&mut w, &first)).held, 1);
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT cardinality(head_beads)::text FROM core_memory.pending_chains"
+        ),
+        [row(&["2"])]
+    );
+    let second = FnTransport(judge_saying(&[(
+        "both move a week",
+        "launch is on Thursday",
+        "repl",
+    )]));
+    let report = handled(round(&mut w, &second));
+    assert_eq!((report.second_read, report.chains), (true, 1));
+    assert_eq!(
+        chain(&w),
+        [row(&[
+            "repl",
+            "Launch and rehearsal both move a week.",
+            "The launch is on Thursday."
+        ])]
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.pending_chains"),
+        0
+    );
+    assert_eq!(w.count("SELECT count(*) FROM core_memory.work"), 0);
+    assert_eq!(
+        current(&w),
+        [
+            row(&["The rehearsal is on Wednesday."]),
+            row(&["Launch and rehearsal both move a week."]),
+        ]
+    );
+}
+
+#[test]
+fn a_second_read_goes_ahead_without_a_bead_that_only_stood_between() {
+    // The bead between the two is erased before the second read. The read
+    // is about the bead the arrow would end, which is still there, so it
+    // is made, with what may still be shown.
+    let mut w = judging("second_read = true");
+    bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    let (aside, _) = message(&mut w, &said("2", 2, "Lunch is at noon."));
+    bead(&mut w, &said("3", 4, "The launch moves to Friday."));
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let says = judge_saying(&[("moves to Friday", "is on Thursday", "repl")]);
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        says(request)
+    });
+    assert_eq!(handled(round(&mut w, &transport)).held, 1);
+    erase(&w, aside);
+
+    let second = handled(round(&mut w, &transport));
+    assert_eq!(
+        (second.second_read, second.window_beads, second.chains),
+        (true, 1, 1)
+    );
+    let (listed, _) = shown(requests.lock().unwrap().last().unwrap());
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["text"], "The launch is on Thursday.");
+    assert_eq!(
+        chain(&w),
+        [row(&[
+            "repl",
+            "The launch moves to Friday.",
+            "The launch is on Thursday."
+        ])]
+    );
 }
 
 #[test]

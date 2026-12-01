@@ -1605,43 +1605,61 @@ fn read_for(listing: &Listing<'_>, said: &ChainSaid) -> Vec<BeadId> {
 }
 
 /// What a second read of a held arrow stores: its verdicts, and the arrow
-/// if this read gives the same one. A second read writes no other
-/// relationship: where the two reads differ, nothing changes.
+/// for each bead that this read ends with it too. A second read writes no
+/// other relationship: where the two reads differ, nothing changes.
+///
+/// The first read may have ended two beads with the arrow. Each is settled
+/// on its own: a bead both reads end is ended, and one that only the first
+/// read ended stays current. A bead that only this read ends stays current
+/// too, whether or not the first read was shown it.
 pub fn second_judgment(shown: &Shown, judged: &Judged, held: (Arrow, &[BeadId])) -> JudgmentWrite {
     let listing = Listing::of(shown);
     let id = |index: usize| listing.beads[index].bead_id;
     let (held_arrow, held_heads) = held;
-    let mut wanted: Vec<BeadId> = held_heads.to_vec();
-    wanted.sort_unstable();
     // The source is the one new bead of a second read.
-    let agreed = judged.chains.iter().find(|said| {
-        let mut heads: Vec<BeadId> = said.heads.iter().map(|head| id(*head)).collect();
-        heads.sort_unstable();
-        listing.is_new(said.source) && said.arrow == held_arrow && heads == wanted
-    });
-    let chains: Vec<ChainWrite> = agreed
+    let source = shown.new.first().map(|bead| bead.bead_id);
+    let mut agreed: Vec<BeadId> = judged
+        .chains
         .iter()
-        .map(|said| {
-            let source = id(said.source);
-            ChainWrite {
-                arrow: said.arrow,
-                source,
-                heads: said.heads.iter().map(|head| id(*head)).collect(),
-                read_for: vec![source],
-                hold: false,
-            }
-        })
+        .filter(|said| listing.is_new(said.source) && said.arrow == held_arrow)
+        .flat_map(|said| said.heads.iter().map(|head| id(*head)))
+        .filter(|head| held_heads.contains(head))
         .collect();
+    agreed.sort_unstable();
+    agreed.dedup();
+    let chains: Vec<ChainWrite> = source
+        .filter(|_| !agreed.is_empty())
+        .map(|source| ChainWrite {
+            arrow: held_arrow,
+            source,
+            heads: agreed.clone(),
+            read_for: vec![source],
+            hold: false,
+        })
+        .into_iter()
+        .collect();
+    // An arrow of this read that ends currency and is not written says so.
+    let mut verdicts = verdicts(
+        &listing,
+        &judged.pairs,
+        Some(VerdictNote::SecondReadDiffers),
+    );
+    for verdict in &mut verdicts {
+        let other = if Some(verdict.earlier) == source {
+            verdict.later
+        } else {
+            verdict.earlier
+        };
+        if verdict.arrow == Some(held_arrow) && agreed.contains(&other) {
+            verdict.note = None;
+        }
+    }
     JudgmentWrite {
         read_no: 2,
         rubric_rev: RUBRIC_REV,
         new_beads: shown.new.iter().map(|bead| bead.bead_id).collect(),
         window_beads: shown.window.iter().map(|bead| bead.bead_id).collect(),
-        verdicts: verdicts(
-            &listing,
-            &judged.pairs,
-            agreed.is_none().then_some(VerdictNote::SecondReadDiffers),
-        ),
+        verdicts,
         edges: Vec::new(),
         chains,
         groups: Vec::new(),
@@ -3296,7 +3314,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_read_writes_the_arrow_only_if_it_gives_the_same_one() {
+    fn a_second_read_writes_the_arrow_only_where_it_gives_the_same_one() {
         // The bead the held arrow would end, and its source as the new bead.
         let shown = read_of(
             vec![bead(1, 0, "The launch is on Thursday.")],
@@ -3338,7 +3356,8 @@ mod tests {
             assert_eq!(differs.verdicts.len(), 1);
             assert_eq!(differs.verdicts[0].note, note, "{code}");
         }
-        // An arrow that ends two beads is confirmed only for both.
+        // An arrow that ended two beads is settled for each on its own:
+        // the bead both reads end is ended, and the other stays current.
         let two = read_of(
             vec![bead(1, 0, "Thursday."), bead(2, 1, "At two.")],
             vec![bead(3, 10, "Friday at three.")],
@@ -3349,9 +3368,70 @@ mod tests {
         );
         let judged_two = judged(&said, &two).unwrap();
         let half = second_judgment(&two, &judged_two, (Arrow::Replaces, &[id(2), id(1)]));
-        assert!(half.chains.is_empty());
-        assert_eq!(half.verdicts[0].note, Some(VerdictNote::SecondReadDiffers));
-        assert_eq!(half.verdicts[1].note, None);
+        assert_eq!(
+            half.chains,
+            [ChainWrite {
+                arrow: Arrow::Replaces,
+                source: id(3),
+                heads: vec![id(1)],
+                read_for: vec![id(3)],
+                hold: false,
+            }]
+        );
+        assert_eq!(
+            half.verdicts
+                .iter()
+                .map(|v| (v.earlier, v.arrow, v.note))
+                .collect::<Vec<_>>(),
+            [(id(1), Some(Arrow::Replaces), None), (id(2), None, None)]
+        );
+    }
+
+    #[test]
+    fn a_second_read_ends_no_bead_the_first_read_did_not() {
+        // The second read is shown what the first read was shown: the bead
+        // the held arrow would end, and the beads that stood beside it.
+        // What it says of those is recorded and writes nothing.
+        let shown = read_of(
+            vec![
+                bead(1, 0, "I'd rather wait for the paperback."),
+                bead(2, 2, "The hardback is half price this week."),
+            ],
+            vec![bead(3, 4, "OK, you've convinced me.")],
+        );
+        let second = |related: Value| {
+            let said = reply(
+                &shown,
+                vec![json!({"id": "N1", "unsure": [], "related": related})],
+            );
+            let judged = judged(&said, &shown).unwrap();
+            second_judgment(&shown, &judged, (Arrow::Replaces, &[id(1)]))
+        };
+        // It gives the arrow again, and says what brought the change about.
+        let agreed = second(json!([
+            {"to": "B1", "arrow": "repl"}, {"to": "B2", "arrow": "cause-by"}]));
+        assert_eq!(agreed.chains.len(), 1);
+        assert_eq!(agreed.chains[0].heads, [id(1)]);
+        assert!(agreed.edges.is_empty());
+        assert_eq!(agreed.window_beads, [id(1), id(2)]);
+        assert!(agreed.verdicts.iter().all(|v| v.note.is_none()));
+        // It ends the held bead and another: only the held one is ended.
+        let wider = second(json!([
+            {"to": "B1", "arrow": "repl"}, {"to": "B2", "arrow": "repl"}]));
+        assert_eq!(wider.chains.len(), 1);
+        assert_eq!(wider.chains[0].heads, [id(1)]);
+        assert_eq!(
+            wider
+                .verdicts
+                .iter()
+                .map(|v| (v.earlier, v.note))
+                .collect::<Vec<_>>(),
+            [(id(1), None), (id(2), Some(VerdictNote::SecondReadDiffers)),]
+        );
+        // It ends only the other one: nothing is written.
+        let other = second(json!([{"to": "B2", "arrow": "repl"}]));
+        assert!(other.chains.is_empty());
+        assert_eq!(other.verdicts[1].note, Some(VerdictNote::SecondReadDiffers));
     }
 
     #[test]

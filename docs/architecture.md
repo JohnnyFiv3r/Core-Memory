@@ -1119,9 +1119,12 @@ and has granted the judge's destination. The permit locks the workspace,
 reads the text and writes the receipt, as it does for any other model call
 (see [The four steps of a call](#the-four-steps-of-a-call)). A judge's
 receipt names every bead shown and has no scope of its own. The beads of a
-repair, or of a second read, are named, and are shown all together or not
-at all: if one may not be shown, nothing is sent, no receipt is written,
-and the work waits.
+repair are named, and so are the beads a held arrow would end, for its
+second read. They are shown all together or not at all: if one may not be
+shown, nothing is sent, no receipt is written, and the work waits. A second
+read is also shown what its first read showed between those beads and the
+arrow's source, each decided on its own: one that may no longer be shown
+is left out.
 
 **How a bead is shown.** Each bead has a handle: `B1`, `B2`, ... for the
 window and `N1`, `N2`, ... for the new beads. The beads are written as one
@@ -1279,13 +1282,31 @@ verdict is kept and noted: `not_current`, or `chain_taken`.
 
 An arrow that ends currency changes what a reader takes as current, so it
 is not written by the read that gives it. It is held, its verdict is noted
-`awaits_second_read`, and the pair is read a second time: the source and the
-beads it would end, alone, without the first answer. If the second read
-gives the same arrow for the same beads, it is written. If it does not,
-nothing changes, and its verdict is noted `second_read_differs` when its
-arrow too would have ended a bead. A second read stores its verdicts and at
-most that arrow, and nothing else. This rule is the setting `second_read`,
-which is on unless it is turned off. Every other arrow, `confirms` and
+`awaits_second_read`, and it is read a second time, without the first
+answer. The second read shows the source as the one to judge, the beads the
+arrow would end, and the beads of the first read that lie between them in
+time. A change of mind is often said in words that only the message
+between the two explains: "OK, you've convinced me" replaces nothing that
+can be read from the two statements alone. While the second read was shown
+the two alone, it could not give such an arrow again, and the earlier
+statement stayed current.
+
+What the first read showed from before the earlier statement or after the
+later one is not shown again. It is a second read of one arrow, not of the
+window: shown the whole window, a judge gave an arrow that needs no
+context less often than when shown the two statements, and read the open
+disputes of the workspace again with every arrow.
+
+Each bead the held arrow would end is settled on its own. One that the
+second read ends with the same arrow is ended. One that it does not stays
+current, and so does a bead that only the second read ends: nothing is
+ended that two reads did not end. A verdict of the second read whose arrow
+would have ended a bead and is not written is noted `second_read_differs`.
+A second read stores its verdicts, one for each bead it was shown beside
+the source, and at most that arrow. It writes no other relationship: what
+it says of the beads between the two is a second opinion, kept, and the
+first read wrote theirs. This rule is the setting `second_read`, which is
+on unless it is turned off. Every other arrow, `confirms` and
 `!contradicts` included, is written by the read that gives it.
 
 Arrows that share a bead are settled in order. An arrow that ends currency

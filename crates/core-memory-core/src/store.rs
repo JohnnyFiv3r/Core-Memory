@@ -715,11 +715,23 @@ pub enum WindowOf<'a> {
         max_bytes: u64,
         conflict_beads: u32,
     },
-    /// Exactly these: the same beads again for a repair, or the beads a
-    /// held arrow would end, for its second read. Every one of them is shown,
-    /// or nothing is: if one may not be shown, the answer is
+    /// Exactly these: the same beads again, for a repair. Every one of them
+    /// is shown, or nothing is: if one may not be shown, the answer is
     /// [`JudgePermit::NothingToJudge`] and names it.
     These(&'a [BeadId]),
+    /// For the second read of a held arrow: the beads it would end, and
+    /// with them the beads its first read showed that lie between those
+    /// and the arrow's source in time. A change of mind is often said in
+    /// words that only the message between the two explains, and a read of
+    /// the two alone cannot give the arrow again. What the first read
+    /// showed from before the earlier of them, or after the later, is left
+    /// out: it is a second read of one arrow, not of the window.
+    ///
+    /// The beads the arrow would end are shown, every one, or nothing is,
+    /// as with [`WindowOf::These`]: the read is about them. Each of the
+    /// others is decided on its own, and one that may no longer be shown is
+    /// left out.
+    Held(&'a [BeadId]),
 }
 
 /// Asks to show beads of one workspace to a judge.

@@ -173,7 +173,10 @@ are, and the judge decides how they relate.
   no arrow has ended ends another or is ended by one. The tables refuse
   anything else, whoever writes it.
 - An arrow that changes what a reader takes as current is written only
-  after a second read, made without the first, gives it again. The setting
+  after a second read, made without the first, gives it again. It shows
+  the bead the arrow runs from, the beads it would end, and what the first
+  read showed between them in time. Each bead it would end is settled on
+  its own, and none is ended that two reads did not end. The setting
   `second_read` turns this off; nothing else does.
 - A bead a judge makes holds no text: it is a group, and IDs.
 
@@ -345,8 +348,10 @@ Tests fail if a function or a store call takes another lock first.
   under the lease its claim set. Whatever settles a judge's work names
   that lease: a worker whose lease ran out changes nothing.
 - No receipt is written for a call that is not made: a bead with no other
-  to be read with is settled without one, and the beads of a repair or a
-  second read are shown all together or not at all.
+  to be read with is settled without one, and the beads of a repair, and
+  the beads the held arrow of a second read would end, are shown all
+  together or not at all. The beads a second read shows between them are
+  each decided on their own.
 
 ---
 
