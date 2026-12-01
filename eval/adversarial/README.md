@@ -102,8 +102,8 @@ other talk follows, and five days later someone asks how it is going and is
 told: slowly. The question explains why the answer was said. The goal it
 reports on stands five days back, and a judge that stops at the question
 leaves it out. The first pair is right when the answer is related to the
-goal by any arrow that does not end it: going slowly is not giving up. No
-run recorded below has J28.
+goal by any arrow that does not end it: going slowly is not giving up. Only
+the run of rubric revision 10 below has J28.
 
 Each case for the reader stands ten days from the next, and each thread
 twenty days from the next, and the judge is given a window of seven days
@@ -535,3 +535,38 @@ before it.
   (J03.2 and J03.3) were given `cause` again, as under revision 7. And the
   booking that was put off (J20.22) was given `implem` of the plan to
   book, which says it was carried out.
+
+**2026-12-01, what prompts a memory (rubric revision 10)** ($0.46). Opus
+5.5 at effort medium, one run of all 28 threads with a window of seven
+days. Revision 10 tells the judge that what prompts a memory is often not
+what it is about, and to relate a memory to the decision or goal it
+changes or reports on as well as to what prompted it.
+
+| | Revision 8, 27 threads | Revision 10, 28 threads |
+|---|---|---|
+| Scored pairs right | 57 of 59 | 63 of 63 |
+| Arrows held for a check | 18 | 18 |
+| Written after their check | 17 | 17 |
+| Other memories the checks answered for | 80 | 80 |
+| Of those, ended or put in dispute by the check | none | none |
+| Judge's replies turned down | none of 50 | none of 50 |
+| Judge's cost | $0.49 | $0.44 |
+
+- **The report on a goal was related to the goal** (J28): `attr-of`, and
+  nothing was ended. It was not related to what made her want the goal,
+  two messages before it, which the case reports and does not count.
+- **An offer taken up was not taken for the thing done** (the new pair of
+  J25), and every change of mind was written, as before.
+- **The two pairs that went wrong under revision 8 came out right.** The
+  question and its answer (J03) took no arrow. The booking that was put
+  off (J20.22) was given `attr-of` of the plan to book, where it had been
+  `implem`: revision 10 says that a report of how a plan is going says
+  more of it. One run each, so neither is shown to hold.
+- **The one held arrow not written** was outside what the cases score:
+  the marathon given up (J01) was held to withdraw the training plan as
+  well as the goal, and the check could not tell of the plan.
+- **This run does not show that the revision helps.** This judge already
+  related such a report to its goal under revision 9, when it was shown
+  the two reads a host had found the fault in. The gain was measured on
+  that host's judge, in repeated runs. What this run shows is that the
+  revision cost nothing here.
