@@ -222,6 +222,7 @@ pub fn kind_of(change: &Change) -> &'static str {
         Change::Verdict(_) => "verdict",
         Change::NameLink(_) => "name link",
         Change::Erasure { .. } => "erasure",
+        Change::Revision { .. } => "revision",
     }
 }
 

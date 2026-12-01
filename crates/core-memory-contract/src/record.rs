@@ -87,6 +87,17 @@ impl Record {
         }
     }
 
+    /// What a source revised. Its key is the event that was replaced, which
+    /// is replaced at most once.
+    pub fn revision(scope: impl Into<String>, revision: RevisionRecord) -> Self {
+        Self {
+            contract: RECORD_CONTRACT.to_string(),
+            record_key: format!("revision:{}", revision.revises),
+            scope: Some(scope.into()),
+            body: RecordBody::Revision(Box::new(revision)),
+        }
+    }
+
     /// A bead a judge made: a group.
     pub fn bead(bead: BeadRecord) -> Self {
         Self {
@@ -142,6 +153,7 @@ impl Record {
             RecordBody::Verdict(_) => RecordKind::Verdict,
             RecordBody::NameLink(_) => RecordKind::NameLink,
             RecordBody::Erasure(_) => RecordKind::Erasure,
+            RecordBody::Revision(_) => RecordKind::Revision,
         }
     }
 }
@@ -158,6 +170,7 @@ pub enum RecordBody {
     Verdict(Box<VerdictRecord>),
     NameLink(Box<NameLinkRecord>),
     Erasure(Box<ErasureRecord>),
+    Revision(Box<RevisionRecord>),
 }
 
 #[derive(
@@ -174,6 +187,7 @@ pub enum RecordKind {
     Verdict,
     NameLink,
     Erasure,
+    Revision,
 }
 
 /// An admitted source event, as the source declared it.
@@ -570,6 +584,24 @@ pub struct ErasureRecord {
     /// The workspace's change counter when the event was erased.
     pub seq: u64,
     pub erased_at: Timestamp,
+}
+
+/// What a source revised: one of its events replaced another. The source
+/// said so in the later event's own fields, by naming the earlier one as
+/// what it revises or by sending an editable record again; no model read
+/// it. IDs only, so it is exported whatever has become of either event: an
+/// earlier version stays replaced when the version that replaced it is
+/// erased.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RevisionRecord {
+    /// The later version.
+    pub event_id: EventId,
+    /// The version it replaced. Every bead of it is no longer current.
+    pub revises: EventId,
+    pub workspace: String,
+    /// The workspace's change counter when the revision was recorded.
+    pub seq: u64,
+    pub created_at: Timestamp,
 }
 
 /// Deterministic observations about a chunk (FAC-01, FAC-02). Never model

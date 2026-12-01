@@ -97,13 +97,15 @@ See the [full guide](https://github.com/JohnnyFiv3r/Core-Memory/blob/main/docs/g
 
 **Recall with provenance:** Every match comes back with its event key and its time, and says where that time came from. It also says whether the match is still current and whether another statement disputes it.
 
+**Versions kept in order:** When a source says an event is a new version of another, the earlier one stops taking a place in answers, without a model being asked. It stays stored, marked as replaced, and a question that matches it is answered by the version in force.
+
 **Erasure that reaches everything:** Erasing a message removes its text and everything derived from it, in one transaction. Its ID stays as a tombstone, and the erasure is written to a journal.
 
 **Built to live in your database:** The engine uses one PostgreSQL schema. Row security is on for every table, and the engine's own role is least-privilege. Hosts govern it through SQL functions. Rows commit in a fixed order, so a reader that pages through them never misses one.
 
 **Authenticated HTTP service:** Per-token scope grants, readiness and health checks, and an OpenAPI 3.1 document.
 
-**Export everything:** Events, chunks, reads, tool outcomes, verdicts, edges, name links and erasures, as `core_memory.record.v2` JSON Lines.
+**Export everything:** Events, chunks, reads, tool outcomes, verdicts, edges, name links, erasures and revisions, as `core_memory.record.v2` JSON Lines.
 
 **Measured with live models:** 104 messages were written to mislead a reader or a judge. Over three runs, the reader got 193 of 201 answers right and the judge 86 to 87 of 87. See [the evaluations](https://github.com/JohnnyFiv3r/Core-Memory/tree/main/eval).
 

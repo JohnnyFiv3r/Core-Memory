@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use postgres::{Client, NoTls};
 
 use crate::connect::ConnectConfig;
-use crate::migrate::{migrate, migrations_digest};
+use crate::migrate::{migrate, migrate_through, migrations_digest};
 use crate::store::PostgresStore;
 
 /// The environment variable that names the server tests may create
@@ -163,6 +163,12 @@ fn create_database(admin_url: &str, name: &str, options: &str) {
         .unwrap();
 }
 
+/// Brings the database `client` is connected to up to schema version
+/// `version` and no further, as whoever `client` is signed in as.
+pub fn migrate_to(client: &mut Client, version: u32) {
+    migrate_through(client, version).unwrap();
+}
+
 impl TestDb {
     /// A migrated, empty database. Panics with instructions if
     /// [`TEST_DATABASE_URL`] is not set.
@@ -188,6 +194,20 @@ impl TestDb {
             admin_url,
             name,
         }
+    }
+
+    /// A database at schema version `version`: the store as an earlier
+    /// engine left it, for a test of what a later migration does with it.
+    /// [`TestDb::migrate`] brings it up to date.
+    pub fn create_at(version: u32) -> Self {
+        let db = Self::create_empty();
+        migrate_to(&mut db.connect(), version);
+        db
+    }
+
+    /// Applies the migrations this database has not had yet.
+    pub fn migrate(&self) {
+        migrate(&mut self.connect()).unwrap();
     }
 
     pub fn config(&self) -> ConnectConfig {

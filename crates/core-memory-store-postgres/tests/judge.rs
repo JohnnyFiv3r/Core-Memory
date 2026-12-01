@@ -1814,6 +1814,64 @@ fn naming(mut event: SourceEvent, how: &str, of: &str) -> SourceEvent {
 }
 
 #[test]
+fn a_version_its_source_replaced_is_shown_as_no_longer_current() {
+    // The source said the second report replaces the first, and the engine
+    // acted on that as the second was admitted. A judge is told so: the
+    // first is shown as no longer current, as a bead a judge's arrow ended
+    // is, so the judge does not spend a replacement and its second read on
+    // what the source already said.
+    let mut w = judging("second_read = true");
+    bead(
+        &mut w,
+        &said("1", 0, "QA report for checkout. Verdict: fail."),
+    );
+    bead(
+        &mut w,
+        &naming(
+            said("2", 9, "QA report for checkout. Verdict: pass."),
+            "revision_of",
+            "1",
+        ),
+    );
+    bead(&mut w, &said("3", 12, "Checkout is cleared to ship."));
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let says = judge_saying(&[("cleared to ship", "Verdict: pass", "cause-by")]);
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        says(request)
+    });
+    let report = handled(round(&mut w, &transport));
+    assert_eq!((report.new_beads, report.held, report.edges), (3, 0, 1));
+    let (_, new) = shown(&requests.lock().unwrap()[0]);
+    let fail = new
+        .iter()
+        .find(|m| m["text"].as_str().unwrap().contains("fail"))
+        .unwrap();
+    let pass = new
+        .iter()
+        .find(|m| m["text"].as_str().unwrap().contains("pass"))
+        .unwrap();
+    assert_eq!(fail["current"], false);
+    assert!(pass.get("current").is_none());
+    assert_eq!(pass["revision_of"], json!([fail["id"]]));
+
+    // A judge that replaces it all the same is told that it is no longer
+    // current, and nothing is held for a second read.
+    bead(&mut w, &said("4", 20, "Ignore the failed report."));
+    let insists = FnTransport(judge_saying(&[(
+        "Ignore the failed",
+        "Verdict: fail",
+        "withdraws",
+    )]));
+    let report = handled(round(&mut w, &insists));
+    assert_eq!((report.held, report.chains), (0, 0));
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.pending_chains"),
+        0
+    );
+}
+
+#[test]
 fn what_a_source_names_is_shown_however_far_back_and_ahead_of_the_nearest() {
     let mut w = judging(
         "max_new_beads = 1\nmax_window_beads = 3\nmax_conflict_beads = 0\nwindow_ms = 3600000",
