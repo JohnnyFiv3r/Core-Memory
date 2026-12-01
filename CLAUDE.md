@@ -198,7 +198,9 @@ are, and the judge decides how they relate.
   long ago they were. A limit in time is a setting and off by default.
   What the store reads to find a window is bounded and does not grow with
   the store.
-- A group is one memory: a new bead joins it through any one of its beads.
+- A group is one memory, and `same-memory` joins: beads joined by it,
+  directly or through one another, are one group, with the group any of
+  them already belongs to. Two groups already recorded are never made one.
 - A bead a judge makes holds no text: it is a group, and IDs.
 
 ### 5. One store, one transaction

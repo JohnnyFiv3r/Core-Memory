@@ -1266,9 +1266,8 @@ be said together, or if what it says would break a rule of the store:
   withdrawn;
 - a bead is ended twice, a statement ends more than two beads or both
   replaces and withdraws, or statements end each other in a circle;
-- beads that belong to no group are tied into one memory by `same-memory`
-  answers without each pair of them being `same-memory`, or members of two
-  groups would become one;
+- its `same-memory` answers would make two recorded groups one, or join
+  two beads of which it says it cannot tell;
 - a name link joins beads that were not compared, or a tool call, which
   has no text to copy a name from.
 
@@ -1280,13 +1279,22 @@ what was judged, and rejecting such a reply cost a second call for one read
 in three where measured. A pair answered in both entries is one answer if
 the two agree, and a pair answered twice if they do not.
 
-A group is one memory. A new bead that is `same-memory` with any one bead
-of a group is part of that group, and its verdict with each bead of the
-group shown is `same-memory` (judge validator revision 7): it can be read
-no other way. Until then a reply had to give `same-memory` with every bead
-of the group, which the instructions never said. A judge that named one,
-as the instructions led it to, was rejected and asked again, and more
-often the longer an account ran on.
+A group is one memory, and `same-memory` joins. Beads joined by it,
+directly or through one another, are one group, together with the group
+any of them already belongs to. The verdict of every two of them that the
+read is about is `same-memory`, whether or not the reply gave it for those
+two: it can be read no other way. So a judge may tell an account as one is
+told, each bead joined to the one it carries on from.
+
+Until judge validator revision 7 a reply had to give `same-memory`
+between every two beads of a group, which the instructions never said.
+Revision 7 dropped that for a group already recorded and kept it among
+beads that belong to none, and that was half of the fault. Several new
+beads of one account, read in one call and joined each to the one before,
+were still rejected on a host's judge and asked again, with a second call
+that listed every two of them. Revision 8 treats both alike. The one
+refusal left is of two groups that are already recorded: a bead belongs
+to one group, so two are never made one.
 
 A name is looked for in its bead's text as a reader's quote is in a
 chunk's, loosely and by the same rules (judge validator revision 4), and
@@ -1417,12 +1425,11 @@ was made, nothing of it is stored, the arrows stay held, and the check is
 owed again without counting an attempt, as a new bead in a stopped scope
 is.
 
-A group is what the judge affirmed with `same-memory`: pair by pair among
-beads that belong to none, and through any one of its beads for a group
-that is already recorded. A new bead joins the one group its partners
-already share, or a new group is made of beads that belong to none. A bead
-joins by what is said of it, and never by way of another new bead. A `has-pt` arrow makes no group: the whole and its part stay
-memories of their own.
+A group is what the judge joined with `same-memory`. The beads joined,
+directly or through one another, join the one group any of them already
+belongs to, or a new group is made of beads that belong to none. A stored
+bead that belongs to no group joins with them. A `has-pt` arrow makes no
+group: the whole and its part stay memories of their own.
 
 A pair is read once by a judge. When beads are queued again for another
 judge, with `read queue --reread`, its verdict on a pair is a new row
