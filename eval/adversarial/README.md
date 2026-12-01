@@ -44,7 +44,7 @@ sometimes the case is what needs changing.
 | not English | Spanish and German |
 | shape | a log line, a bare link |
 
-**21 threads for the judge**, 108 messages and 50 scored pairs. The first
+**25 threads for the judge**, 120 messages and 54 scored pairs. The first
 18 are two or three messages each, 45 messages and 31 pairs: a goal
 withdrawn, a correction, a fact confirmed after doubt, two statements that
 cannot both be right, a question and its answer, one name for two people,
@@ -75,19 +75,25 @@ apart, with other talk between them.
 
 They were written for rubric revision 6, which tells the judge to read the
 memories as one account and to look first for what a memory takes up from
-far off. No run recorded below has them, and a run with them reads more
-than those runs did.
+far off.
+
+**Four changes of mind**, J22 to J25, are three messages each: a decision,
+what someone says to it, and a reply such as "Fine, you've talked me into
+it" that reverses the decision in words only the message between explains.
+A replacement is written after a second read gives it again, so `score.md`
+shows two things for these: the arrow of the first read, and after `→`
+whether it was written. In J25 the first and third messages use the same
+word, "wait", for opposite choices.
 
 Each case for the reader stands ten days from the next, and each thread
 twenty days from the next, farther apart than the judge's seven-day window:
 the reader's cases are compared with nothing, and each thread is judged on
 its own.
 
-**It spends real money, very little:** the reader reads 171 messages, eight
-to a call, and the judge reads 21 threads, with a second read of each
-replacement or withdrawal it gives. A run cost about $1 before the long
-threads were added. With them it reads more, and no run has measured how
-much.
+**It spends real money, very little:** the reader reads 183 messages, eight
+to a call, and the judge reads 25 threads, with a second read of each
+replacement or withdrawal it gives. Three runs at once cost $1.02 with 21
+of the threads, and a little more with all 25.
 
 ## Running it
 
@@ -327,3 +333,75 @@ runs each; see [`eval/compare`](../compare/) for LoCoMo):
   other on 21 of 21. Opus and Sonnet agreed on 87 of 126.
 - **Opus stays the judge.** What Sonnet saves is small next to what a wrong
   answer about what is current costs.
+
+**2026-12-01, rubric revision 5 against revision 6** ($0.97 and $1.02, three
+runs each, on the 21 threads and 50 pairs there were then; Opus 5.5 at
+effort medium):
+
+| | Revision 5 | Revision 6 |
+|---|---|---|
+| Scored pairs right, 3 runs | 137 of 150 | 148 of 150 |
+| Arrows in the long threads, a run | 40 to 44 | 35 to 42 |
+| of them between neighbours | 21 to 26 | 11 to 14 |
+| of them `answers` to the message before | 9 to 12 | none |
+| of them six or more messages apart | 8 to 9 | 10 to 12 |
+| `unsure` in the long threads, a run | 10 to 16 | 0 or 1 |
+| Judge's input tokens | 481,190 | 689,073 |
+| Judge's cost | $0.93 | $0.98 |
+
+- **What revision 5 got wrong, and revision 6 did not:**
+  - the complaint made twice (J21.12) was `confirms` in every run;
+  - the booking not yet made (J20.22) was `implem` in two runs of three;
+  - the end of the problem a day later (J20.15 against J20.1) was `none`,
+    `see` and `unsure`, and under revision 6 `repl` in every run, written;
+  - the answer that only follows its question (J19.4) was `answers` in
+    every run.
+- **The far pair, J19.23 against J19.7:** `see` in every run of revision 5
+  and `cause-by` in every run of revision 6. This judge found it under
+  both. What changed is that it says why the later one was said.
+- **The training plan of the goal (J01.2)** was `implem` under revision 5
+  and `pt-of` under revision 6: a plan is a part of the goal, and no step
+  taken.
+- **Revision 6's two misses were ours.** J21.6, "Nobody can. It's the only
+  slot Sydney can make", was `attr-of` in two runs where the case wanted
+  `none`. It agrees, and it also says why the calls are at eight. The case
+  now counts either as right.
+- **It reads more and costs little more.** The instructions are about half
+  as long again, so the judge's input rose by 43%, nearly all of it read
+  from the prompt cache.
+- 148 of 150 on cases we wrote for this revision says the rubric and the
+  cases agree. The long threads are three, and all ours.
+
+**2026-12-01, what a second read is shown** ($0.30, $0.30, $1.41 and $0.44).
+Under revision 6, J22 to J25 were run five times with each rule, then all
+25 threads three times with the second, then J01, J16 and J22 to J25 five
+times with the third:
+
+| A second read is shown | J22 to J25, written | J25 alone | J16.3 over J16.2, written |
+|---|---|---|---|
+| the two statements alone, as until now | 14 of 20 | 0 of 5 | 3 of 3 |
+| the first read's whole window | 20 of 20, then 12 of 12 | 5 of 5 | 1 of 3 |
+| what the first read showed between the two | 20 of 20 | 5 of 5 | 5 of 5 |
+
+- **The first read gave `repl` every time**, in every run of every rule.
+  What differed was whether the second read gave it again.
+- **Shown the two alone,** the second read was `unsure` of J25 in all five
+  runs. "I'd rather wait for the paperback" and "OK, you've convinced me.
+  I'll wait for Saturday then" do not show a change of mind without the
+  offer of the hardback between them. The earlier statement stayed
+  current.
+- **Shown the whole window,** it wrote all of those and lost another. In
+  two runs of three it called the call to the restaurant (J16.3) `confirms`
+  of Ana's account and gave nothing for Ben's, which the same judge
+  replaced every time it saw the two alone. Every second read was also
+  shown the open disputes of the workspace again, and the three runs
+  stored 415 `none` verdicts of second reads.
+- **Shown what lay between,** it wrote all 30 arrows that end currency in
+  the six threads: the four changes of mind, the dispute settled, and the
+  goal withdrawn.
+- **An arrow that ended two beads is now settled for each.** In one run of
+  revision 6 the withdrawal of the goal (J01.3) also withdrew the training
+  plan, the second read withdrew the goal alone, and nothing was written.
+  The goal is now withdrawn where both reads withdraw it.
+- **Still wrong once:** the booking not yet made (J20.22) was `implem` in
+  one run of three under revision 6 with all 25 threads, 161 of 162 right.
