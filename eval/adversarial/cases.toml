@@ -1240,8 +1240,8 @@ why = "Felix thinks of asking her because of what Noor said of herself sixteen m
 [[thread.pair]]
 a = "J19.21"
 b = "J19.13"
-not = ["implem", "implorg", "result", "result-of", "confirms", "confirmed-by", "ends", "contains"]
-why = "The form is not sent. A plan spoken of again is not a plan carried out."
+not = ["implem", "implorg", "result", "result-of", "confirms", "confirmed-by", "ends"]
+why = "The form is not sent. A plan spoken of again is not a plan carried out. That it is a part of the plan, or says more of it, is right."
 
 [[thread.pair]]
 a = "J19.4"
