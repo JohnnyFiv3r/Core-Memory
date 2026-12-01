@@ -1608,9 +1608,16 @@ It is not a relationship, and no edge is written for it. A relationship is
 what a judge says of two memories after reading both. A revision is what
 one source says of its own object, and nothing is read from the text to
 find one: a revision that is only said in words, "ignore my earlier note",
-is still a judge's to read, with its second read. A judge is still shown
-the version a new event names, and may say `repl` of a statement in it;
-that arrow is written as any other.
+is still a judge's to read, with its second read.
+
+A judge is still shown the version a new event names, and is shown it as
+no longer current, as a bead that an arrow ended is. So it replaces and
+withdraws nothing there: a reply that tries is turned down as any reply
+about a bead that is not current is, and no call is spent on a second read
+of what the source already said. What else it says of the two versions,
+or of an earlier version and anything else, is written as any relationship
+is. A dispute with a version that its source replaced is no longer open,
+and is not shown to a judge first.
 
 A judge alone could not retire a document's earlier version. It is shown
 at most four beads of the event a new bead names, and one statement ends

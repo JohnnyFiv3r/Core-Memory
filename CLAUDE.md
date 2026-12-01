@@ -157,6 +157,8 @@ are, and the judge decides how they relate.
   one row of `revisions`, two IDs, for two live events of one scope. No
   model is asked, nothing is read from the text, and no edge is written. A
   revision said only in words is a judge's to read.
+- A judge is shown a version its source replaced as no longer current, so
+  it ends nothing there and no second read is spent on it.
 - A source's statement holds whichever of its two events arrived first.
   The row is written in the transaction that admits the second, so the
   events of an object may arrive in any order and the same ones end up

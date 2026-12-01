@@ -599,13 +599,18 @@ fn a_chain_runs_through_a_judges_arrows_and_a_sources_revisions_alike() {
     assert_eq!(answer.beads[0].bead_id, monday);
     assert_eq!(answer.beads[0].via, RecallVia::Successor { of: thursday });
 
-    // The judge is still shown what the source names, and may say the same
-    // thing of it. Its arrow is written as any other, and the answer does
-    // not change.
-    judge(&mut w, &[("Monday", "Friday now", "repl")]);
+    // The judge is still shown what the source names, and is shown it as
+    // no longer current: the source replaced it, so no arrow of a judge
+    // ends it again. What else the judge says of the two is written as any
+    // relationship is, and the answer does not change.
+    judge(&mut w, &[("Monday", "Friday now", "see")]);
     assert_eq!(
         w.count("SELECT count(*) FROM core_memory.edges WHERE arrow = 'repl'"),
-        2
+        1
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.edges WHERE arrow = 'see'"),
+        1
     );
     let mut asked = ask("moved");
     asked.include_ended = true;

@@ -583,7 +583,8 @@ pub struct ShownBead {
     pub content: ShownContent,
     /// The type a model gave the chunk, as a key of the vocabulary.
     pub type_key: Option<String>,
-    /// Whether it is current: nothing has replaced or withdrawn it.
+    /// Whether it is current: no arrow has replaced or withdrawn it, and
+    /// its source has sent no later version of its event.
     pub is_head: bool,
     /// The arrow by which it already replaced or withdrew one or two
     /// beads, if it did.
