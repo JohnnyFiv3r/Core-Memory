@@ -118,8 +118,20 @@ fn judge(request: &ModelRequest) -> Result<ModelResponse, TransportError> {
             .unwrap(),
     )
     .unwrap();
-    let listed = shown["listed"].as_array().unwrap();
-    let new = shown["new"].as_array().unwrap();
+    let of = |prefix: char| -> Vec<Value> {
+        shown["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|memory| {
+                memory["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(prefix))
+            })
+            .cloned()
+            .collect()
+    };
+    let (listed, new) = (of('B'), of('N'));
     // A tool call shows no text. What a model wrote of it stands in.
     let said = |memory: &Value| {
         memory["text"]

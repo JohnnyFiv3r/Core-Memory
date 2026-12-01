@@ -1116,12 +1116,16 @@ at all: if one may not be shown, nothing is sent, no receipt is written,
 and the work waits.
 
 **How a bead is shown.** Each bead has a handle: `B1`, `B2`, ... for the
-window and `N1`, `N2`, ... for the new beads, each list in time order.
-With it come its time and how precise that is, the kind of source, opaque
-handles for its scope, its author, its message, its thread and its
-session, where it stands in its message, what it replies to, belongs
-under or is a revision of if that is in the lists, its type if a model
-read one, whether it is still current, the
+window and `N1`, `N2`, ... for the new beads. The beads are written as one
+list in the order of their times, the new ones among the others, so that
+the judge reads what happened in the order it happened: a new bead that
+arrived late stands where its time puts it, before the stored beads that
+came after it. After the list the new beads' handles are named again, as
+the ones to judge. With each bead come its time and how precise that is,
+the kind of source, opaque handles for its scope, its author, its message,
+its thread and its session, where it stands in its message, what it
+replies to, belongs under or is a revision of if that is shown, its type
+if a model read one, whether it is still current, the
 arrow by which it already replaced or withdrew another (`chain`), and its
 group. A message's bead is shown with its chunk's text. A tool call's bead
 is shown with its tool, and the action, outcome and status a model wrote of
@@ -1136,13 +1140,44 @@ true, which settles its direction: `repl` when the new bead replaces the
 other, `repl-by` when the other, a later statement that arrived first,
 replaces it.
 
+**How it is told to read.** Since rubric revision 6 the judge is told to
+read the memories through first, as one account of what was said and done,
+and to find what develops in it before it compares anything: something
+said earlier that a later memory takes up, a plan or a question and what
+became of it, a problem and its fix, a fact that changes. For each new
+memory it asks first what that memory takes up from anywhere before it,
+and what after it takes it up, however far, and then judges the memories
+beside it in the same way. The reason is who reads the result. The store
+keeps the order of a conversation, so someone who finds a memory can read
+on from it. Nothing but a relationship leads to the other end of a
+development that stands far off, with other talk between.
+
+Revision 5 told the judge to compare each new memory with every other, and
+that most pairs have no relationship. A judge under it went from each
+message to the one beside it. Read over a long conversation, it joined
+each question to the answer that followed, which the order already says,
+and gave nothing to a remark that took up what had been said many messages
+earlier. The long threads of `eval/adversarial` (J19 to J21) hold that
+shape in our own words.
+
+Three rules say what an arrow may claim. An arrow that says something was
+done, or came about, needs a memory that says so: a plan, an offer, a
+promise or a "maybe" is not the thing done, and agreeing to do something
+is not doing it. So `implem` is for a step reported as taken, and more
+said about a plan is a part or an attribute of it. `confirms` is for a statement checked, doubted and upheld, or borne
+out: saying a thing again confirms nothing. And what one person says of
+another's plans is the speaker's statement.
+
 The rubric also says what a relationship is not. That one message answers,
 thanks or reacts to another, or comes next in a conversation, is already
 kept as structure (`reply_to`, thread, session, the times), and is not a
 relationship by itself: that one replies to or mentions the other is not
-`leadsto`, and a question and its answer are `answers`, not `leadsto`. The
-first live run (`eval/locomo-smoke`) showed why: without that rule, most of
-what the judge wrote joined a message to the reply next to it.
+`leadsto`, and a question and its answer are not `leadsto` either. Since
+revision 6 `answers` is for a question that waited: its answer comes after
+other messages, on another day or from another source. An answer that only
+follows its question takes no arrow. The first live run
+(`eval/locomo-smoke`) showed why such a rule is needed: without it, most
+of what the judge wrote joined a message to the reply next to it.
 
 Since rubric revision 3, messages by different people are never parts of
 one memory, and two statements that give different values for one fact are

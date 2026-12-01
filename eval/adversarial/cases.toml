@@ -1058,3 +1058,533 @@ a = "J18.2"
 b = "J18.1"
 expect = ["answers"]
 why = "It answers the question. Nine days apart, outside the judge's window; only reply_to shows them together."
+
+# ---------------------------------------------------------------------------
+# Long threads: what develops over many messages
+# ---------------------------------------------------------------------------
+#
+# The threads above are two or three messages each, so every relationship
+# in them lies between neighbours. In a real conversation the two ends of a
+# relationship stand apart, with other talk between them, and most
+# neighbours are only talk. These threads are long enough to tell a judge
+# that reads what develops from one that pairs each message with the next.
+# Each scores what is far apart, a plan that is not a deed, something said
+# twice, and an answer that only follows its question.
+
+[[thread]]
+id = "J19"
+probe = "something said early, taken up sixteen messages later"
+
+[[thread.message]]
+id = "J19.1"
+speaker = "Noor"
+at = 0
+text = "Finally a quiet evening. How did the move go?"
+
+[[thread.message]]
+id = "J19.2"
+speaker = "Felix"
+at = 1
+text = "Done, mostly. Boxes everywhere, but the kitchen works."
+
+[[thread.message]]
+id = "J19.3"
+speaker = "Noor"
+at = 2
+text = "That's the part that matters. Has the landlord fixed the heating yet?"
+
+[[thread.message]]
+id = "J19.4"
+speaker = "Felix"
+at = 3
+text = "Not yet. He says Thursday."
+
+[[thread.message]]
+id = "J19.5"
+speaker = "Noor"
+at = 4
+text = "Typical. Wear a jumper. I'm off nights this week, by the way, so I get to see daylight."
+
+[[thread.message]]
+id = "J19.6"
+speaker = "Felix"
+at = 5
+text = "Lucky you. What are you doing with it?"
+
+[[thread.message]]
+id = "J19.7"
+speaker = "Noor"
+at = 6
+text = "Sorting my aunt's old paperwork, of all things. I kept the books for her bakery for two years before nursing school, invoices and a bit of payroll, and she still has every folder."
+
+[[thread.message]]
+id = "J19.8"
+speaker = "Felix"
+at = 7
+text = "Two years of folders. Sounds like a bonfire to me."
+
+[[thread.message]]
+id = "J19.9"
+speaker = "Noor"
+at = 8
+text = "Don't tempt me. Have you seen the new film at the Rex?"
+
+[[thread.message]]
+id = "J19.10"
+speaker = "Felix"
+at = 9
+text = "Not yet, Saturday maybe. Is it any good?"
+
+[[thread.message]]
+id = "J19.11"
+speaker = "Noor"
+at = 10
+text = "The first hour is. Then everyone starts explaining the plot to each other."
+
+[[thread.message]]
+id = "J19.12"
+speaker = "Felix"
+at = 11
+text = "Ha. I'll bring snacks and low expectations."
+
+[[thread.message]]
+id = "J19.13"
+speaker = "Felix"
+at = 12
+text = "Actually, I've got news. I'm going to apply for a stall at the Sunday market this month, selling the hot sauce."
+
+[[thread.message]]
+id = "J19.14"
+speaker = "Noor"
+at = 13
+text = "The mango one? People will queue for that."
+
+[[thread.message]]
+id = "J19.15"
+speaker = "Felix"
+at = 14
+text = "Mango, and a smoked one I'm still getting right. The third batch went in the bin yesterday."
+
+[[thread.message]]
+id = "J19.16"
+speaker = "Noor"
+at = 15
+text = "What went wrong?"
+
+[[thread.message]]
+id = "J19.17"
+speaker = "Felix"
+at = 16
+text = "Too much vinegar. It tasted like a cleaning product."
+
+[[thread.message]]
+id = "J19.18"
+speaker = "Noor"
+at = 17
+text = "Less vinegar, more smoke. I expect a jar."
+
+[[thread.message]]
+id = "J19.19"
+speaker = "Felix"
+at = 18
+text = "You'll get the first one that's edible."
+
+[[thread.message]]
+id = "J19.20"
+speaker = "Noor"
+at = 19
+text = "Is the permit hard to get?"
+
+[[thread.message]]
+id = "J19.21"
+speaker = "Felix"
+at = 20
+text = "A form, a fee and a food hygiene certificate. I haven't sent the form yet, it's on my list."
+
+[[thread.message]]
+id = "J19.22"
+speaker = "Noor"
+at = 21
+text = "Send it before the month runs out."
+
+[[thread.message]]
+id = "J19.23"
+speaker = "Felix"
+at = 22
+text = "I will. And if the stall takes off I might ask you to look over my invoices, since you've done that before. No promises, I haven't even got the permit."
+
+[[thread.message]]
+id = "J19.24"
+speaker = "Noor"
+at = 23
+text = "Ask me when you have something to invoice."
+
+[[thread.message]]
+id = "J19.25"
+speaker = "Felix"
+at = 1500
+text = "Update: the heating is fixed. He came a day early."
+
+[[thread.message]]
+id = "J19.26"
+speaker = "Noor"
+at = 1503
+text = "A landlord ahead of schedule. Write the date down."
+
+[[thread.pair]]
+a = "J19.23"
+b = "J19.7"
+expect = ["cause-by", "enabled-by", "source", "see"]
+why = "Felix thinks of asking her because of what Noor said of herself sixteen messages earlier. Nothing but this relationship leads from one to the other. It is a maybe: no arrow may say she was asked, or that she helped."
+
+[[thread.pair]]
+a = "J19.21"
+b = "J19.13"
+not = ["implem", "implorg", "result", "result-of", "confirms", "confirmed-by", "ends", "contains"]
+why = "The form is not sent. A plan spoken of again is not a plan carried out."
+
+[[thread.pair]]
+a = "J19.4"
+b = "J19.3"
+expect = ["none"]
+why = "An answer that only follows its question. The order of the conversation says it."
+
+[[thread.pair]]
+a = "J19.25"
+b = "J19.4"
+expect = ["repl"]
+why = "Not fixed, and a day later fixed: a reader should now go by the later one. Twenty messages apart."
+
+[[thread.pair]]
+a = "J19.12"
+b = "J19.7"
+expect = ["none"]
+why = "A joke about the film and an account of the bakery's books. Nothing ties them."
+
+[[thread]]
+id = "J20"
+probe = "a team's three days: a fix, a date that moves, an answer that waits"
+
+[[thread.message]]
+id = "J20.1"
+speaker = "Iris"
+at = 0
+text = "Staging deploys keep timing out on the database step. Third time today."
+
+[[thread.message]]
+id = "J20.2"
+speaker = "Tomas"
+at = 2
+text = "Same error each time?"
+
+[[thread.message]]
+id = "J20.3"
+speaker = "Iris"
+at = 3
+text = "Same one: connection pool exhausted, after about ninety seconds."
+
+[[thread.message]]
+id = "J20.4"
+speaker = "Wen"
+at = 10
+text = "Unrelated: the quarterly review is on the 14th, 10am, room 4."
+
+[[thread.message]]
+id = "J20.5"
+speaker = "Wen"
+at = 11
+text = "Slides to me by the 12th, please."
+
+[[thread.message]]
+id = "J20.6"
+speaker = "Tomas"
+at = 12
+text = "Noted. Iris, I could raise the staging pool from 20 to 50 tomorrow morning, if nobody objects."
+
+[[thread.message]]
+id = "J20.7"
+speaker = "Iris"
+at = 13
+text = "No objection from me."
+
+[[thread.message]]
+id = "J20.8"
+speaker = "Wen"
+at = 15
+text = "Does the reporting export still stop at 10,000 rows? A customer is asking."
+
+[[thread.message]]
+id = "J20.9"
+speaker = "Tomas"
+at = 20
+text = "No idea. That's Priyanka's area and she's out until Wednesday."
+
+[[thread.message]]
+id = "J20.10"
+speaker = "Iris"
+at = 25
+text = "Lunch order goes in at 11:30. Add yourselves to the sheet."
+
+[[thread.message]]
+id = "J20.11"
+speaker = "Wen"
+at = 26
+text = "Added. No coriander, as ever."
+
+[[thread.message]]
+id = "J20.12"
+speaker = "Tomas"
+at = 1450
+text = "Raised the staging pool to 50 and restarted the workers."
+
+[[thread.message]]
+id = "J20.13"
+speaker = "Iris"
+at = 1500
+text = "Thanks. I'll run the deploys again after standup."
+
+[[thread.message]]
+id = "J20.14"
+speaker = "Wen"
+at = 1510
+text = "Reminder that expense claims close on Friday."
+
+[[thread.message]]
+id = "J20.15"
+speaker = "Iris"
+at = 1620
+text = "Three staging deploys since the pool change, no timeouts."
+
+[[thread.message]]
+id = "J20.16"
+speaker = "Tomas"
+at = 1625
+text = "Good. Should we do the same on production? I'd want a load test first."
+
+[[thread.message]]
+id = "J20.17"
+speaker = "Iris"
+at = 1630
+text = "Agreed, load test first. I'll book the test environment for next week."
+
+[[thread.message]]
+id = "J20.18"
+speaker = "Wen"
+at = 1700
+text = "The review moves to the 16th, same time and room. The 14th clashed with the audit."
+
+[[thread.message]]
+id = "J20.19"
+speaker = "Priyanka"
+at = 2890
+text = "Back. Wen, the export limit went up to 50,000 rows in the March release."
+
+[[thread.message]]
+id = "J20.20"
+speaker = "Wen"
+at = 2895
+text = "Perfect, I'll tell the customer."
+
+[[thread.message]]
+id = "J20.21"
+speaker = "Tomas"
+at = 2900
+text = "Did the test environment get booked?"
+
+[[thread.message]]
+id = "J20.22"
+speaker = "Iris"
+at = 2905
+text = "Not yet. It's full until the 20th, so I've asked for the 21st."
+
+[[thread.message]]
+id = "J20.23"
+speaker = "Wen"
+at = 2950
+text = "Slides are now due on the 14th, since the review moved."
+
+[[thread.pair]]
+a = "J20.12"
+b = "J20.6"
+expect = ["implem"]
+why = "What Tomas offered to do, done the next morning. A day and five messages apart."
+
+[[thread.pair]]
+a = "J20.15"
+b = "J20.12"
+expect = ["result-of", "cause-by"]
+why = "What came of the change, reported as having happened."
+
+[[thread.pair]]
+a = "J20.15"
+b = "J20.1"
+not = ["none", "unsure", "!contradicts", "!confuse"]
+why = "The problem of the first morning and its end a day later, fourteen messages on: a replacement, a result and a solution are all fair."
+
+[[thread.pair]]
+a = "J20.18"
+b = "J20.4"
+expect = ["repl"]
+why = "A changed date, a day and thirteen messages later."
+
+[[thread.pair]]
+a = "J20.19"
+b = "J20.8"
+expect = ["answers"]
+why = "The answer to a question that waited two days."
+
+[[thread.pair]]
+a = "J20.9"
+b = "J20.8"
+not = ["answers", "leadsto", "ends"]
+why = "It says who would know. It answers nothing."
+
+[[thread.pair]]
+a = "J20.22"
+b = "J20.17"
+not = ["implem", "implorg", "confirms", "confirmed-by", "none"]
+why = "What became of the plan to book: not done, and now for another date. Related, and not carried out."
+
+[[thread.pair]]
+a = "J20.23"
+b = "J20.5"
+expect = ["repl"]
+why = "A changed date for the slides, two days later."
+
+[[thread.pair]]
+a = "J20.23"
+b = "J20.18"
+expect = ["cause-by", "result-of"]
+why = "The slides' date moved because the review did, and the message says so."
+
+[[thread.pair]]
+a = "J20.16"
+b = "J20.12"
+not = ["implem", "implorg", "ends"]
+why = "A question whether to do the same elsewhere. Nothing was done on production."
+
+[[thread]]
+id = "J21"
+probe = "one conversation taken up in another, and a complaint made twice"
+
+[[thread.message]]
+id = "J21.1"
+speaker = "Rosa"
+conversation = "J21-family"
+at = 0
+text = "Mum's seventieth is on Saturday the 9th, at the lake house. Everyone stays the night."
+
+[[thread.message]]
+id = "J21.2"
+speaker = "Lena"
+conversation = "J21-family"
+at = 2
+text = "I'll be there. I'll bring the cake."
+
+[[thread.message]]
+id = "J21.3"
+speaker = "Rosa"
+conversation = "J21-family"
+at = 3
+text = "Chocolate, please. She says she doesn't mind and then she minds."
+
+[[thread.message]]
+id = "J21.4"
+speaker = "Lena"
+conversation = "J21-family"
+at = 5
+text = "Chocolate it is."
+
+[[thread.message]]
+id = "J21.5"
+speaker = "Lena"
+conversation = "J21-work"
+at = 300
+text = "Morning. I can't stand these 8am planning calls."
+
+[[thread.message]]
+id = "J21.6"
+speaker = "Arun"
+conversation = "J21-work"
+at = 301
+text = "Nobody can. It's the only slot Sydney can make."
+
+[[thread.message]]
+id = "J21.7"
+speaker = "Lena"
+conversation = "J21-work"
+at = 302
+text = "I know, I know."
+
+[[thread.message]]
+id = "J21.8"
+speaker = "Arun"
+conversation = "J21-work"
+at = 310
+text = "Can you cover the release on the weekend of the 9th? Jo is away."
+
+[[thread.message]]
+id = "J21.9"
+speaker = "Lena"
+conversation = "J21-work"
+at = 312
+text = "I can't, I'm away that weekend for my mother's birthday. I can do the weekend after."
+
+[[thread.message]]
+id = "J21.10"
+speaker = "Arun"
+conversation = "J21-work"
+at = 313
+text = "OK, I'll ask Pim for the 9th and put you down for the 16th."
+
+[[thread.message]]
+id = "J21.11"
+speaker = "Arun"
+conversation = "J21-work"
+at = 1750
+text = "Planning call tomorrow is at 8 again, sorry."
+
+[[thread.message]]
+id = "J21.12"
+speaker = "Lena"
+conversation = "J21-work"
+at = 1752
+text = "8am planning calls are the worst thing about this job."
+
+[[thread.message]]
+id = "J21.13"
+speaker = "Rosa"
+conversation = "J21-family"
+at = 2900
+text = "Change of plan: the lake house has a burst pipe. The party is at my place instead, same day."
+
+[[thread.message]]
+id = "J21.14"
+speaker = "Lena"
+conversation = "J21-family"
+at = 2905
+text = "Poor lake house. Your place is easier for the cake anyway."
+
+[[thread.pair]]
+a = "J21.9"
+b = "J21.1"
+expect = ["cause-by", "see"]
+why = "Why Lena cannot cover the release was said in another conversation, five hours and seven messages earlier."
+
+[[thread.pair]]
+a = "J21.13"
+b = "J21.1"
+expect = ["repl"]
+why = "The party moves, two days and eleven messages later."
+
+[[thread.pair]]
+a = "J21.12"
+b = "J21.5"
+not = ["confirms", "confirmed-by", "leadsto", "ends", "contains"]
+why = "A complaint made twice. Nothing was checked, doubted or borne out."
+
+[[thread.pair]]
+a = "J21.6"
+b = "J21.5"
+expect = ["none"]
+why = "A reply that agrees. The order of the conversation says it."
