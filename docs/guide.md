@@ -28,7 +28,7 @@ silicon), so no Rust toolchain is needed:
 
 ```bash
 uv tool install core-memory     # or: pipx install core-memory
-core-memory --version           # core-memory 2.5.0
+core-memory --version           # core-memory 2.6.0
 ```
 
 The engine needs PostgreSQL 15 or newer. The package holds only the command:
@@ -1194,8 +1194,9 @@ schema.
 2.3.0 migration 5, and a released migration never changes. Migration 5 adds
 the `links` view and changes no table, so it takes a moment on a store of
 any size. 2.4.0 and 2.5.0 added none, so each runs on a 2.3.0 database as
-it is. A database created by a build from before 2.0.0 must be recreated,
-not migrated.
+it is. 2.6.0 released migrations 6 and 7: run `core-memory migrate` from
+the new build before its engines start. A database created by a build from
+before 2.0.0 must be recreated, not migrated.
 
 Migration 6 adds the `revisions` table, the `revised_beads` view and two
 indexes on `events`, and records what the events already stored say of
@@ -1207,6 +1208,15 @@ source replaced, and an export has `revision` records that a reader paging
 by `seq` meets as new. Every table, view and function that was there before
 is as it was, `bead_state` included, so what a host already reads or calls
 is untouched.
+
+Migration 7 changes four rules on two tables and adds one index, so that a
+contradiction can wait for its check as a replacement does: a statement
+may wait with a contradiction beside the arrow that would end memories,
+and a contradiction's verdict may say that it waits. It adds no table,
+view, column or function, and takes a moment on a store of any size. From
+then on a verdict of a second read says whether a memory still stands, as
+[Judging how memories relate](#judging-how-memories-relate) describes:
+`none` there is the check's answer that it does.
 
 The engine turns PostgreSQL's just-in-time compiler off for its own
 sessions (`SET jit = off`). On a server that has it on, which is the
