@@ -327,3 +327,51 @@ runs each; see [`eval/compare`](../compare/) for LoCoMo):
   other on 21 of 21. Opus and Sonnet agreed on 87 of 126.
 - **Opus stays the judge.** What Sonnet saves is small next to what a wrong
   answer about what is current costs.
+
+**2026-12-01, rubric revision 7** ($1.11, three runs, all 21 threads; Opus
+5.5 at effort medium). Revision 7 no longer tells the judge to compare
+pairs, lets two memories take every arrow that holds, and says a new
+memory is often related to others shown where revision 6 said to few.
+Beside revision 6 on the same cases, run the same day ($1.02):
+
+| | Revision 6 | Revision 7 |
+|---|---|---|
+| Scored pairs right, 3 runs | 148 of 150 | 147 of 150 |
+| Related pairs, a run | 60 to 66 | 61 to 69 |
+| Arrows, a run | 60 to 66 | 63 to 73 |
+| Pairs with more than one arrow, a run | not allowed | 2 to 4 |
+| `see`, a run | 8 to 12 | 8 to 10 |
+| `unsure`, a run | 0 or 1 | 0 to 3 |
+| Long threads: arrows between neighbours, a run | 11 to 14 | 10 to 13 |
+| Long threads: six or more messages apart, a run | 10 to 12 | 10 to 13 |
+| Long threads: `answers` to the message before | none | none |
+| Judge's replies turned down | none of 120 | 1 of 125 |
+| Judge's cost | $0.98 | $1.07 |
+
+- **A second arrow was given nine times in three runs, and each holds.**
+  The fix of the full disk (J08.2) was `cause-by` and `issolution` of the
+  problem in every run, where under one arrow it was `cause-by` alone. The
+  proposal to raise the pool (J20.6) was the same in two runs. The call
+  that settles the dispute (J16.3) was `repl` and `cause-by` of the other
+  account in two. The confirmed hypothesis (J14.2) was `confirms` and
+  `cause-by` in one. And the far pair (J19.23 with J19.7) was `cause-by`
+  and `source` in one run and `cause-by` in the other two: the two arrows
+  that earlier judges had split between.
+- **Nothing that cannot be said together was given.** No reply was turned
+  down for it.
+- **Being told a memory is often related did not make the judge relate
+  more.** Related pairs a run are where they were, and `see` did not rise.
+- **One pair went wrong that revision 6 had right.** The question about
+  the grant deadline (J03.2) and the answer that it was checked (J03.3)
+  were given no arrow in every run of revision 6. Under revision 7 one run
+  gave `answers`, to an answer that only follows its question, and one
+  gave `cause`, which the case counts wrong: a question does not bring its
+  answer about. The instructions say both. The answer does say that
+  someone went and checked, which a question can be said to bring about.
+- **The other two misses are ours**, as under revision 6: J21.6, which
+  says why as well as agreeing.
+- **One reply left a new memory without an entry** and was put right by
+  its repair.
+- One arrow that replaces was not written: the contract "per legal" (J04)
+  was `repl` on the first read and `!contradicts` on the second in one
+  run, and the case counts either.
