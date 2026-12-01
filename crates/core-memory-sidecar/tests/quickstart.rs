@@ -1168,6 +1168,40 @@ fn judgment(listing: &Value) -> Value {
     serde_json::json!({"new": entries, "names": names})
 }
 
+/// What the stand-in says as a judge's check, of the memories `listing`
+/// shows beside the new one: the decision no longer stands once the plan
+/// has changed, and everything else does.
+fn standing(listing: &Value) -> Value {
+    let text = |memory: &Value| memory["text"].as_str().unwrap_or_default().to_string();
+    let memories: Vec<&Value> = listing["memories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect();
+    let is = |memory: &Value, prefix: char| {
+        memory["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with(prefix))
+    };
+    let new = memories
+        .iter()
+        .find(|memory| is(memory, 'N'))
+        .map(|memory| text(memory))
+        .unwrap_or_default();
+    let answers: Vec<Value> = memories
+        .iter()
+        .filter(|memory| is(memory, 'B'))
+        .map(|memory| {
+            let replaced = new.contains("Change of plan:")
+                && text(memory).contains("phased cutover")
+                && memory["current"] != false;
+            let now = if replaced { "replaced" } else { "stands" };
+            serde_json::json!({"id": memory["id"], "now": now})
+        })
+        .collect();
+    serde_json::json!({"standing": answers})
+}
+
 /// A chat completion that reads what the request shows: every chunk of a
 /// batch, one tool call, or the memories a judge is to compare.
 /// What the stand-in says as an embedder. A text's vector says which of
@@ -1214,11 +1248,21 @@ fn completion(request: &Value) -> Value {
     )
     .unwrap_or(Value::Null);
     if listing["new"].is_array() {
+        // A check is asked whether each memory still stands, in
+        // instructions of its own, and answers in a shape of its own.
+        let check = request["messages"][0]["content"]
+            .as_str()
+            .is_some_and(|system| system.starts_with("You check whether memories still stand."));
+        let said = if check {
+            standing(&listing)
+        } else {
+            judgment(&listing)
+        };
         return serde_json::json!({
             "choices": [{
                 "message": {
                     "role": "assistant",
-                    "content": judgment(&listing).to_string(),
+                    "content": said.to_string(),
                     "refusal": null,
                 },
                 "finish_reason": "stop",

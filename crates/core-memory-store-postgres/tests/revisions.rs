@@ -8,14 +8,14 @@
 
 mod common;
 
-use common::{World, crm, kind_of, tool_call};
+use common::{World, crm, fingerprint, kind_of, tool_call};
 use core_memory_contract::{
     AdmissionOutcome, BeadId, EventId, RecallAnswer, RecallFound, RecallVia, RecalledBead,
     SourceEvent,
 };
 use core_memory_core::store::{Change, Store};
 use core_memory_core::{RecallQuery, ScopeGrants};
-use core_memory_store_postgres::testing::{TestDb, unique_name};
+use core_memory_store_postgres::testing::{TestDb, migrate_to, unique_name};
 use core_memory_store_postgres::{ConnectConfig, PostgresStore};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -1097,69 +1097,6 @@ fn two_revisions_of_one_event_admitted_at_once_replace_it_once() {
     assert!(answer.beads.iter().all(|b| b.current));
 }
 
-/// Everything a host can see of the tables, views and functions of
-/// `core_memory` named in `names`: columns, rules, rights and definitions.
-fn fingerprint(client: &mut postgres::Client, names: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for (what, sql) in [
-        (
-            "column",
-            "SELECT c.relname || '.' || a.attname || ' ' ||
-                    pg_catalog.format_type(a.atttypid, a.atttypmod) || ' ' || a.attnotnull::text
-                    || ' ' || coalesce(a.attstattarget::text, 'default')
-               FROM pg_catalog.pg_attribute AS a
-               JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
-              WHERE c.relnamespace = 'core_memory'::regnamespace AND a.attnum > 0
-                AND NOT a.attisdropped AND c.relkind IN ('r', 'v') AND c.relname = ANY ($1)",
-        ),
-        (
-            "relation",
-            "SELECT c.relname || ' ' || c.relkind::text || ' ' || c.relrowsecurity::text || ' '
-                    || coalesce(c.reloptions::text, '') || ' ' || coalesce(c.relacl::text, '')
-                    || ' ' || CASE WHEN c.relkind = 'v'
-                                   THEN pg_catalog.pg_get_viewdef(c.oid) ELSE '' END
-               FROM pg_catalog.pg_class AS c
-              WHERE c.relnamespace = 'core_memory'::regnamespace
-                AND c.relkind IN ('r', 'v') AND c.relname = ANY ($1)",
-        ),
-        (
-            "constraint",
-            "SELECT c.relname || ' ' || k.conname || ' ' || pg_catalog.pg_get_constraintdef(k.oid)
-               FROM pg_catalog.pg_constraint AS k
-               JOIN pg_catalog.pg_class AS c ON c.oid = k.conrelid
-              WHERE c.relnamespace = 'core_memory'::regnamespace AND c.relname = ANY ($1)",
-        ),
-        (
-            "trigger",
-            "SELECT c.relname || ' ' || pg_catalog.pg_get_triggerdef(t.oid)
-               FROM pg_catalog.pg_trigger AS t
-               JOIN pg_catalog.pg_class AS c ON c.oid = t.tgrelid
-              WHERE c.relnamespace = 'core_memory'::regnamespace AND NOT t.tgisinternal
-                AND c.relname = ANY ($1)",
-        ),
-        (
-            "policy",
-            "SELECT p.tablename || ' ' || p.policyname || ' ' || p.roles::text || ' ' || p.cmd
-                    || ' ' || coalesce(p.qual, '') || ' ' || coalesce(p.with_check, '')
-               FROM pg_catalog.pg_policies AS p
-              WHERE p.schemaname = 'core_memory' AND p.tablename = ANY ($1)",
-        ),
-        (
-            "function",
-            "SELECT p.proname || ' ' || pg_catalog.pg_get_functiondef(p.oid) || ' '
-                    || coalesce(p.proacl::text, '')
-               FROM pg_catalog.pg_proc AS p
-              WHERE p.pronamespace = 'core_memory'::regnamespace AND p.proname = ANY ($1)",
-        ),
-    ] {
-        for row in client.query(sql, &[&names]).unwrap() {
-            out.push(format!("{what} {}", row.get::<_, String>(0)));
-        }
-    }
-    out.sort();
-    out
-}
-
 #[test]
 fn the_migration_changes_nothing_that_was_there_before_it() {
     let db = TestDb::create_at(5);
@@ -1181,7 +1118,7 @@ fn the_migration_changes_nothing_that_was_there_before_it() {
     let before = fingerprint(&mut client, &names);
     assert!(before.len() > 200, "{}", before.len());
 
-    db.migrate();
+    migrate_to(&mut client, 6);
 
     // Every table, view and function a host could already read or call is
     // as it was: its columns, its rules, its rights, its definition. What
@@ -1431,7 +1368,7 @@ fn a_database_owner_that_is_no_superuser_migrates_a_store_that_holds_revisions()
         // The same role upgrades it. It owns the tables, and nothing more.
         let mut store = PostgresStore::new(&ConnectConfig::new(url.clone())).unwrap();
         let report = store.migrate().unwrap();
-        assert_eq!((report.from, report.to), (5, 6));
+        assert_eq!((report.from, report.to), (5, 7));
         let rows: Vec<(i64, Uuid, Uuid)> = admin
             .query(
                 "SELECT seq, event_id, revises FROM core_memory.revisions ORDER BY seq",

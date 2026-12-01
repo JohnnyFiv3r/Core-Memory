@@ -48,6 +48,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "revisions",
         sql: include_str!("../sql/0006_revisions.sql"),
     },
+    Migration {
+        version: 7,
+        name: "checks",
+        sql: include_str!("../sql/0007_checks.sql"),
+    },
 ];
 
 /// The schema version this build reads and writes.

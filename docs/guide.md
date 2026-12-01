@@ -473,12 +473,12 @@ relationship does more harm than a wrong type.
 ```toml
 [judge]
 binding = "small"
-# window_ms = 604800000      # the nearest others are taken from within this time of the new ones: 7 days
-# max_window_beads = 40      # most memories shown beside the new ones, in all
+# max_window_beads = 48      # most memories shown beside the new ones, in all
+# window_ms = 604800000      # not set by default: also leave out any written further off than this
 # max_window_bytes = 64000   # most bytes of their text, in all
 # max_conflict_beads = 6     # most memories of open disputes, taken first
 # max_new_beads = 8          # new memories in one read
-# second_read = true         # read a replacement twice before it is written
+# second_read = true         # check a replacement or a contradiction before it is written
 ```
 
 The list stops at `max_window_beads` or `max_window_bytes`, whichever is
@@ -487,6 +487,15 @@ taken first, then the others nearest in time first, so the ones farthest in
 time are the first to be left out. The judge sees the chosen ones in time
 order. Raising `max_window_beads` adds text only if there are more memories to
 show and `max_window_bytes` leaves room.
+
+How many are shown is the only limit on how old they may be. A new memory
+is read beside the 48 before it whether they were written this morning or
+last spring, so a plan made in one month is still shown beside what became
+of it in the next. In a store that fills fast, 48 memories reach back
+hours. In a slow one they reach back as far as it takes, and every new
+memory is then worth a judge's call, where one with nothing near it in
+time used to be settled without one. Set `window_ms` to leave out what is
+older than that, as every version before 2.6 did at seven days.
 
 The judge needs each scope's consent to its destination, as a reader does,
 and `core-memory read run`, `read status`, `read queue` and `serve` work for
@@ -556,13 +565,22 @@ says it replaced is ended without the judge, as
 shown it, and still says how the two relate.
 
 A replacement or a withdrawal changes what a reader takes as current, so it
-is not written on one reading. The two statements are read a second time,
-with what the first reading showed between them and without its answer,
-and the arrow is written only if the second reading gives it again. Either
-way both verdicts are kept. Those
-that share a statement are settled in the order they were given, so a chain
-given in one reading is written from its oldest statement on. Turn this off
-with `second_read = false`.
+is not written on one reading. Neither is a contradiction: it is shown to
+every later reading while it is open, and an edge is never deleted. Each
+waits for a check. The judge is shown the later statement, the memories
+the arrows are about and what the first reading showed between them, and
+is asked of each one whether it still stands: `stands`, `replaced`,
+`withdrawn`, `disputed` or `unsure`. It is not told what the first reading
+said. What is written is what both readings support. A memory both end is
+ended. One that both find at odds with the later statement, where either
+of them leaves it unsettled, is put in dispute with it and stays current.
+One the check says stands is left as it was. Either way both verdicts are
+kept, and the check's verdict of a
+memory that stands is `none`: that says the later statement neither ends
+it nor disputes it, not that the two are unrelated. Arrows that share a
+statement are settled in the order they were given, so a chain given in
+one reading is written from its oldest statement on. Turn this off with
+`second_read = false`.
 
 A memory with no other near it to be compared with is not sent: there is
 no pair to read. Its pairs are read when memories near it arrive.

@@ -98,9 +98,9 @@ All tables are in the `core_memory` schema.
 | `verdicts` | One row for every pair a judge was shown: the two beads and the scope of each, what it said, the direction, and what code computed about the pair at that moment (`columns`), `seq`. No text. | Deleted, for a pair with an erased bead. |
 | `arrows` | The arrows a judge may give: each one's type, forward and inverse names, whether it ends currency or disputes, and where its names come from (see [The arrows](#the-arrows)). | Not erased. |
 | `edges` | A relationship from one bead to another: its arrow and the arrow's type, the two IDs, `seq`. | Kept. They hold IDs. |
-| `pending_chains` | An arrow that replaces or withdraws, which a judge gave and which waits for a second read: IDs only. | Deleted. |
+| `pending_chains` | An arrow a judge gave that waits for its check: one that replaces or withdraws, or a contradiction. IDs only. | Deleted. |
 | `name_links` | Two names for one entity, each as a byte range of its own chunk, with the scope of each chunk's bead, `seq`. | Deleted, for a link with an erased bead. |
-| `work` | What is still owed: chunks and tool calls to be read, beads to be judged, arrows to be read a second time, chunks to be given a vector. IDs, attempts, when to try next and a problem code. No text. | Deleted. |
+| `work` | What is still owed: chunks and tool calls to be read, beads to be judged, arrows to be checked, chunks to be given a vector. IDs, attempts, when to try next and a problem code. No text. | Deleted. |
 
 Text is kept in one place on purpose. Erasing a message deletes its
 `chunk_text` rows and every row derived from that text, in one transaction.
@@ -160,7 +160,7 @@ in one order, before it looks, so the second sees what the first wrote.
 `work` is the one table the engine changes in place. It is a queue, not a
 record: a row says what is still owed and is deleted when it is done.
 `pending_chains` is the same kind of thing: a row is an arrow that waits,
-and it is deleted when a second read settles it.
+and it is deleted when its check settles it.
 
 ## Identity
 
@@ -363,7 +363,7 @@ and so does `ORDER BY time_at, seq` with a limit. A host that filters on
 
 | Role | May |
 |---|---|
-| `core_memory_engine` | Read and write the data tables. It reads model consent and cannot give it. What it stored it cannot change or delete, with two exceptions: its queue (`work`), and an arrow that waits for a second read (`pending_chains`), which it deletes once that read is stored. The engine's login role is a member. |
+| `core_memory_engine` | Read and write the data tables. It reads model consent and cannot give it. What it stored it cannot change or delete, with two exceptions: its queue (`work`), and an arrow that waits for its check (`pending_chains`), which it deletes once the check is stored. The engine's login role is a member. |
 | `core_memory_governor` | Execute the governance functions, which include giving and withdrawing model consent. Holds no table privileges. |
 
 Both are created by the first migration if they do not exist. Every table
@@ -1071,8 +1071,10 @@ read queue <scope>` queues the beads no judge has read, and with
 
 **What one read takes.** One judge reads in a workspace at a time. A read
 takes the bead that has waited longest and the beads waiting with it whose
-time lies within half of `window_ms` of its own, up to `max_new_beads`, so
-that each lies in the window of the others. A chunk's bead waits for its
+time lies near its own, up to `max_new_beads`: within three and a half
+days, or within half of `window_ms` where that is set, so that each lies in
+the window of the others. Beads further apart are read in turn, and the
+later one meets the earlier as a stored bead. A chunk's bead waits for its
 chunk to be read, so the judge is shown its type; it waits at most
 `max_wait_for_reads_ms`, and not at all when no reader is configured. A
 bead that was part of a read that failed is read alone from then on.
@@ -1092,9 +1094,23 @@ reply comes at last.
 
 **What it is shown beside them.** The window is chosen inside the permit,
 under the workspace's lock, by time and by what the sources name: the live
-beads of source content whose time lies between the new beads, or within
-`window_ms` before the earliest or after the latest, nearest first, up to
-`max_window_beads` beads and `max_window_bytes` of content. The beads of
+beads of source content whose time lies between the new beads, and those
+before the earliest or after the latest, nearest first, up to
+`max_window_beads` beads (48) and `max_window_bytes` of content. How many
+are shown is the only limit on how long ago they were: a memory written
+months before is shown when nothing lies between. `window_ms` sets a limit
+in time as well, for a host that wants one.
+
+The window had such a limit, of seven days, until engine version 2.6. A
+stream busy enough to fill the window within seven days never met it. A
+slower one lost what a judge most needs to be shown: in a conversation
+taken up once a week, no memory of one week stood beside the next, so no
+plan was ever read with what became of it. The store reads no further than
+fifty beads for each bead the window may hold, nearest first, to find the
+ones it may show. Where they may be shown the first few are enough, and
+the read stops there. Where most may not, as with tool calls no model has
+read or the beads of a paused scope, the window comes up short and the
+read does not grow with the store. The beads of
 open disputes come before them, most recent first, up to
 `max_conflict_beads`. Between the two come the beads of the events a new
 bead's source names in its own scope, as what it is a revision of
@@ -1119,11 +1135,11 @@ and has granted the judge's destination. The permit locks the workspace,
 reads the text and writes the receipt, as it does for any other model call
 (see [The four steps of a call](#the-four-steps-of-a-call)). A judge's
 receipt names every bead shown and has no scope of its own. The beads of a
-repair are named, and so are the beads a held arrow would end, for its
-second read. They are shown all together or not at all: if one may not be
-shown, nothing is sent, no receipt is written, and the work waits. A second
-read is also shown what its first read showed between those beads and the
-arrow's source, each decided on its own: one that may no longer be shown
+repair are named, and so are the beads held arrows are about, for their
+check. They are shown all together or not at all: if one may not be
+shown, nothing is sent, no receipt is written, and the work waits. A check
+is also shown what its first read showed between those beads and the
+arrows' source, each decided on its own: one that may no longer be shown
 is left out.
 
 **How a bead is shown.** Each bead has a handle: `B1`, `B2`, ... for the
@@ -1243,8 +1259,9 @@ be said together, or if what it says would break a rule of the store:
   withdrawn;
 - a bead is ended twice, a statement ends more than two beads or both
   replaces and withdraws, or statements end each other in a circle;
-- beads are tied into one memory by `same-memory` answers without each pair
-  of them being `same-memory`, or members of two groups would become one;
+- beads that belong to no group are tied into one memory by `same-memory`
+  answers without each pair of them being `same-memory`, or members of two
+  groups would become one;
 - a name link joins beads that were not compared, or a tool call, which
   has no text to copy a name from.
 
@@ -1255,6 +1272,14 @@ thing, with the arrow named from the other side, and is read as that
 what was judged, and rejecting such a reply cost a second call for one read
 in three where measured. A pair answered in both entries is one answer if
 the two agree, and a pair answered twice if they do not.
+
+A group is one memory. A new bead that is `same-memory` with any one bead
+of a group is part of that group, and its verdict with each bead of the
+group shown is `same-memory` (judge validator revision 7): it can be read
+no other way. Until then a reply had to give `same-memory` with every bead
+of the group, which the instructions never said. A judge that named one,
+as the instructions led it to, was rejected and asked again, and more
+often the longer an account ran on.
 
 A name is looked for in its bead's text as a reader's quote is in a
 chunk's, loosely and by the same rules (judge validator revision 4), and
@@ -1303,53 +1328,93 @@ verdict is kept and noted: `not_current`, or `chain_taken`.
 
 An arrow that ends currency changes what a reader takes as current, so it
 is not written by the read that gives it. It is held, its verdict is noted
-`awaits_second_read`, and it is read a second time, without the first
-answer. The second read shows the source as the one to judge, the beads the
-arrow would end, and the beads of the first read that lie between them in
-time. A change of mind is often said in words that only the message
-between the two explains: "OK, you've convinced me" replaces nothing that
-can be read from the two statements alone. While the second read was shown
-the two alone, it could not give such an arrow again, and the earlier
-statement stayed current.
+`awaits_second_read`, and a check is made. A contradiction is held the same
+way. It ends nothing, but it is shown first to every later read while both
+statements are current, an answer reports it, and an edge is never deleted:
+one that should not have been written stays for good.
 
-What the first read showed from before the earlier statement or after the
-later one is not shown again. It is a second read of one arrow, not of the
-window: shown the whole window, a judge gave an arrow that needs no
-context less often than when shown the two statements, and read the open
-disputes of the workspace again with every arrow.
+**The check.** A check is a second read with a question of its own. It is
+shown the source as the new memory, the beads the held arrows are about,
+and the beads of the first read that lie between them in time, all in the
+order of their times. It is asked of each memory shown beside the new one
+whether that memory still stands now that the new one has been said, and
+has to answer for each: `stands`, `replaced`, `withdrawn`, `disputed` or
+`unsure`. It is not told what the first read said, nor which of the
+memories an arrow is held for. Its instructions are its own, and about a
+third as long as a read's.
 
-Each bead the held arrow would end is settled on its own. One that the
-second read ends with the same arrow is ended. One that it does not stays
-current, and so does a bead that only the second read ends: nothing is
-ended that two reads did not end. A verdict of the second read whose arrow
-would have ended a bead and is not written is noted `second_read_differs`.
-A second read stores its verdicts, one for each bead it was shown beside
-the source, and at most that arrow. It writes no other relationship: what
-it says of the beads between the two is a second opinion, kept, and the
-first read wrote theirs. This rule is the setting `second_read`, which is
-on unless it is turned off. Every other arrow, `confirms` and
-`!contradicts` included, is written by the read that gives it.
+Until rubric revision 8 the second read was a first read made again on
+those beads: asked what the new memory is related to. A judge then gave
+the relationship that stood out, such as what the message between the two
+had brought about, and left the held arrow out. It had not said the arrow
+was wrong. Leaving it out counted as a no all the same, and a replacement
+that a first read gave twice over was written neither time. A read may
+leave a relationship out. A check cannot leave its question unanswered: a
+reply with no answer for a memory is rejected and asked again.
+
+A change of mind is often said in words that only the message between the
+two explains: "OK, you've convinced me" replaces nothing that can be read
+from the two statements alone. So a check is shown what lay between them.
+What the first read showed from before the earliest of those beads or
+after the latest is not shown again. It is a check of those arrows, not a
+read of the window: shown the whole window, a judge gave an arrow that
+needs no context less often than when shown the two statements, and read
+the open disputes of the workspace again with every arrow.
+
+Each bead a held arrow is about is settled on its own, and what is written
+is what both reads support:
+
+- **Both end it:** it is ended, with the first read's arrow. The two may
+  differ on whether something takes its place (`repl` or `withdraws`), and
+  it is ended either way.
+- **Both find the two at odds, and at least one leaves it unsettled:** the
+  contradiction is written, and nothing is ended. That is a contradiction
+  the check gives again, and it is also a bead one read ended and the
+  other only put in dispute. Both found that the two cannot both be gone
+  by, and one of them did not take the later statement to settle it.
+- **The check says it stands, or cannot tell:** nothing is written.
+
+So nothing is ended that two reads did not end, and nothing is put in
+dispute that two reads did not find at odds. A bead that only the check
+ends or disputes, of which no arrow was held, stays as it was. One check
+settles every arrow its statement waits with, the one that would end beads
+and its contradictions, and `pending_chains` holds a row for each of the
+two kinds.
+
+A check stores a verdict for each bead it was shown beside the source: the
+arrow its answer names, `unsure`, or `none`. **At a second read, `none` is
+the check's answer that the bead stands**: the source neither ends it nor
+is in dispute with it. It does not say that the two are unrelated, which a
+check is not asked, and what the first read said of them is unchanged. A
+verdict whose arrow is not the one written is noted `second_read_differs`.
+A check writes no other relationship. This rule is the setting `second_read`,
+which is on unless it is turned off. With it off, an arrow that ends
+currency and a contradiction are written by the read that gives them, as
+every other arrow is, `confirms` included.
 
 Arrows that share a bead are settled in order. An arrow that ends currency
-and shares a bead with one that waits for its second read waits too:
+and shares a bead with one that waits for its check waits too:
 written at once, a withdrawal of a statement whose own replacement waits
 would end that statement first, and the replacement could then never be
-written. Held arrows are read a second time in the order they were held,
-and one that shares a bead with an earlier held arrow waits for it, unless
-that one was set aside as failed. A chain given in one read is so written
+written. Held arrows are checked in the order they were held, and one
+that shares a bead with an earlier held arrow waits for it, unless that
+one was set aside as failed. A chain given in one read is so written
 from its oldest statement on. A held arrow that can no longer be written
 when its turn comes, because a bead it is about was ended meanwhile or its
 source took the other arrow, is dropped without a call, and its first
-verdict keeps its note. A second read settles its held arrow only once
-what it says may be stored about every bead the arrow is about. If the
-scope of one of them stopped being active while the second read was made,
-nothing of that read is stored, the arrow stays held, and the read is owed
-again without counting an attempt, as a new bead in a stopped scope is.
+verdict keeps its note. A contradiction ends nothing, so nothing that
+became of its beads keeps it from being written. A check settles its held
+arrows only once what it says may be stored about every bead they are
+about. If the scope of one of them stopped being active while the check
+was made, nothing of it is stored, the arrows stay held, and the check is
+owed again without counting an attempt, as a new bead in a stopped scope
+is.
 
-A group is what the judge affirmed pair by pair with `same-memory`. A new
-bead joins the one group its partners already share, or a new group is made
-of beads that belong to none. Nothing becomes part of a memory by way of a
-third bead. A `has-pt` arrow makes no group: the whole and its part stay
+A group is what the judge affirmed with `same-memory`: pair by pair among
+beads that belong to none, and through any one of its beads for a group
+that is already recorded. A new bead joins the one group its partners
+already share, or a new group is made of beads that belong to none. A bead
+joins by what is said of it, and never by way of another new bead. A `has-pt` arrow makes no group: the whole and its part stay
 memories of their own.
 
 A pair is read once by a judge. When beads are queued again for another
@@ -1373,7 +1438,8 @@ judge said of them:
 - **Verdicts** about an erased bead are deleted. Their columns were
   computed from its content.
 - **Name links** to an erased bead are deleted, and so is an arrow that
-  waits for its second read, with that read.
+  waits for its check. The check goes with it, unless its statement still
+  waits with an arrow about other beads: then it is owed again.
 - **Edges stay.** They hold IDs, and a link to a tombstone says only that
   there was one. So what an erased statement replaced or withdrew does not
   become current again, and erasing a bead in the middle of a chain leaves
@@ -1650,13 +1716,13 @@ It is not a relationship, and no edge is written for it. A relationship is
 what a judge says of two memories after reading both. A revision is what
 one source says of its own object, and nothing is read from the text to
 find one: a revision that is only said in words, "ignore my earlier note",
-is still a judge's to read, with its second read.
+is still a judge's to read, with its check.
 
 A judge is still shown the version a new event names, and is shown it as
 no longer current, as a bead that an arrow ended is. So it replaces and
 withdraws nothing there: a reply that tries is turned down as any reply
-about a bead that is not current is, and no call is spent on a second read
-of what the source already said. What else it says of the two versions,
+about a bead that is not current is, and no call is spent on a check of
+what the source already said. What else it says of the two versions,
 or of an earlier version and anything else, is written as any relationship
 is. A dispute with a version that its source replaced is no longer open,
 and is not shown to a judge first.

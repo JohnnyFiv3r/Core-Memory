@@ -24,8 +24,8 @@ auditable memory in PostgreSQL. For each SourceEvent it:
 5. shortens each tool call by fixed rules and asks a model what the call
    did and what came of it, when a tool reader is configured and the call's
    scope allows the model's destination;
-6. asks a judge model how each new bead relates to the beads near it in
-   time, across the scopes of its workspace, and to those of the events its
+6. asks a judge model how each new bead relates to the beads nearest it
+   in time, across the scopes of its workspace, and to those of the events its
    source names, when a judge is configured and each bead's scope allows
    the model's destination;
 7. asks an embedding model for a vector of each chunk that is not a tool
@@ -163,7 +163,7 @@ are, and the judge decides how they relate.
   model is asked, nothing is read from the text, and no edge is written. A
   revision said only in words is a judge's to read.
 - A judge is shown a version its source replaced as no longer current, so
-  it ends nothing there and no second read is spent on it.
+  it ends nothing there and no check is spent on it.
 - A source's statement holds whichever of its two events arrived first.
   The row is written in the transaction that admits the second, so the
   events of an object may arrive in any order and the same ones end up
@@ -178,11 +178,27 @@ are, and the judge decides how they relate.
   no arrow has ended ends another or is ended by one. The tables refuse
   anything else, whoever writes it.
 - An arrow that changes what a reader takes as current is written only
-  after a second read, made without the first, gives it again. It shows
-  the bead the arrow runs from, the beads it would end, and what the first
-  read showed between them in time. Each bead it would end is settled on
-  its own, and none is ended that two reads did not end. The setting
-  `second_read` turns this off; nothing else does.
+  after a check, made without the first read, gives it again. So is a
+  contradiction: it is shown to every later read while it is open, and an
+  edge is never deleted. A check shows the bead the arrows run from, the
+  beads they are about, and what the first read showed between them in
+  time. Each bead is settled on its own, by what both reads support: none
+  is ended that two reads did not end, and none is put in dispute that two
+  reads did not find at odds. The setting `second_read` turns this off;
+  nothing else does.
+- A check is asked a question of its own and has to answer it: of every
+  bead shown beside the new one, whether it still stands. A reply that
+  leaves one out is rejected. A read that is asked what a bead is related
+  to may leave a relationship out, and leaving one out is never taken as
+  saying it is not there. A check is not told what the first read said,
+  nor which bead an arrow is held for.
+- A check's verdict answers the check's question. `none` at a second read
+  says the bead stands, not that the two are unrelated.
+- A window is the beads nearest in time, up to a number of them, however
+  long ago they were. A limit in time is a setting and off by default.
+  What the store reads to find a window is bounded and does not grow with
+  the store.
+- A group is one memory: a new bead joins it through any one of its beads.
 - A bead a judge makes holds no text: it is a group, and IDs.
 
 ### 5. One store, one transaction
@@ -202,7 +218,7 @@ are, and the judge decides how they relate.
 - The engine's database role can read and insert. It cannot change or delete
   what it stored, a vector included, change a scope's state, give model
   consent, or erase. The queue of its own work (`work`) is the one table it
-  changes in place, and an arrow that waits for its second read
+  changes in place, and an arrow that waits for its check
   (`pending_chains`) is the one other row it deletes.
 
 ### 6. Text lives in one place
@@ -354,9 +370,9 @@ Tests fail if a function or a store call takes another lock first.
   that lease: a worker whose lease ran out changes nothing.
 - No receipt is written for a call that is not made: a bead with no other
   to be read with is settled without one, and the beads of a repair, and
-  the beads the held arrow of a second read would end, are shown all
-  together or not at all. The beads a second read shows between them are
-  each decided on their own.
+  the beads the held arrows of a check are about, are shown all together
+  or not at all. The beads a check shows between them are each decided on
+  their own.
 
 ---
 

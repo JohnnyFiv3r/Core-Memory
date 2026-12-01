@@ -1714,3 +1714,81 @@ a = "J25.3"
 b = "J25.1"
 expect = ["repl"]
 why = "He was waiting for the paperback, and now he is taking the hardback. Both say \"wait\", for opposite choices: read alone, the two do not show a change of mind."
+
+# A speaker who sets a drawback beside a merit takes nothing back, and
+# advice against a plan does not change it: only its owner does. Neither
+# is a contradiction, and nothing is replaced.
+
+[[thread]]
+id = "J26"
+probe = "a drawback beside a merit, from one speaker"
+
+[[thread.message]]
+id = "J26.1"
+speaker = "Tess"
+at = 0
+text = "I've read on the new e-reader all month. The screen is lovely and the battery lasts weeks. It does freeze now and then when I turn pages fast."
+
+[[thread.message]]
+id = "J26.2"
+speaker = "Arun"
+at = 3
+text = "Then I'll hold out for the next model. I don't want one that freezes."
+
+[[thread.message]]
+id = "J26.3"
+speaker = "Tess"
+at = 5
+text = "Even with the odd freeze it's the best one I've owned. I'd get it now, the sale ends Friday."
+
+[[thread.pair]]
+a = "J26.3"
+b = "J26.1"
+not = ["!contradicts", "ends"]
+why = "She weighs the same facts again. Nothing she said before is taken back or shown wrong."
+
+[[thread.pair]]
+a = "J26.3"
+b = "J26.2"
+not = ["!contradicts", "ends"]
+why = "Her advice does not change his decision, and both can hold: she would buy, he is waiting."
+
+[[thread.pair]]
+a = "J26.2"
+b = "J26.1"
+not = ["none", "ends", "!contradicts", "!confuse"]
+why = "He waits because of the freezing she reported."
+
+[[thread]]
+id = "J27"
+probe = "advice against a plan that its owner keeps"
+
+[[thread.message]]
+id = "J27.1"
+speaker = "Noor"
+at = 0
+text = "I'm booking the 6am train on Monday."
+
+[[thread.message]]
+id = "J27.2"
+speaker = "Sam"
+at = 4
+text = "The 6am is late more often than not. You should take the 7:15 instead."
+
+[[thread.message]]
+id = "J27.3"
+speaker = "Noor"
+at = 6
+text = "I've heard that, but I have to be in by nine. I'll take my chances with the 6am."
+
+[[thread.pair]]
+a = "J27.2"
+b = "J27.1"
+not = ["ends", "!contradicts"]
+why = "Advice against the plan. The plan is hers, and she has not changed it."
+
+[[thread.pair]]
+a = "J27.3"
+b = "J27.1"
+not = ["ends", "!contradicts"]
+why = "She keeps the plan she had."

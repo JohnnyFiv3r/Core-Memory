@@ -4,7 +4,9 @@ person to read.
     score.py [--reader-only] <cases.toml> <export.jsonl>
 
 The reader is scored on each message's type. The judge is scored on what
-its first read said of each pair the cases name. It may give two memories
+its first read said of each pair the cases name. An arrow that changes what
+is current, and a contradiction, is written only when a check gives it
+again: the report says which were, and lists what every check answered. It may give two memories
 more than one arrow, and each is a verdict of its own: a pair is right if
 one of them is among the answers the case expects, and none is among those
 it rules out. A pair with no verdict, because the judge was never shown it
@@ -56,6 +58,12 @@ ARROWS = {
     "!confuse": (None, "near"),
     "!contradicts": (None, "near"),
 }
+# The arrows a first read holds for a check: those that end currency, and
+# a contradiction.
+HELD = ("repl", "withdraws", "!contradicts")
+# What a check says of a memory, as its verdict is stored. `none` at a
+# second read is the check's answer that the memory stands.
+CHECKED = {"repl": "replaced", "withdraws": "withdrawn", "!contradicts": "disputed"}
 # Every name an arrow goes by, forward or inverse, and its type.
 TYPE_OF = {name: kind for arrow, (inverse, kind) in ARROWS.items() for name in (arrow, inverse) if name}
 # The names of the arrows that end currency, either way: "ends" in a case.
@@ -137,9 +145,13 @@ class Stored:
         self.verdicts = collections.defaultdict(list)
         for v in kinds["verdict"]:
             self.verdicts[frozenset((v["earlier_bead"], v["later_bead"]))].append(v)
-        # The arrows that end currency that were written: after a second
-        # read, if one was asked for.
-        self.chains = [e for e in kinds["edge"] if e.get("arrow") in ("repl", "withdraws")]
+        # Whether a second read of this export is a check: from rubric
+        # revision 8 it is asked whether each memory still stands, and
+        # before that it was a first read made again.
+        self.checks = any((v.get("judge") or {}).get("rubric_rev", 0) >= 8 for v in kinds["verdict"])
+        # The arrows that wait for a check, that were written: after it,
+        # if one was asked for.
+        self.chains = [e for e in kinds["edge"] if e.get("arrow") in HELD]
         self.groups = [b for b in kinds["bead"] if b.get("bead_kind") == "group"]
 
     def bead(self, message):
@@ -251,6 +263,8 @@ class Scored:
                 found = stored.verdicts.get(frozenset((a, b)), []) if a and b else []
                 first = [token(v, a) for v in found if v["read_no"] == 1]
                 second = [token(v, a) for v in found if v["read_no"] == 2]
+                if stored.checks:
+                    second = [checked(t) for t in second]
                 # Every arrow the first read gave the two, in the order
                 # they were stored.
                 tok = " + ".join(dict.fromkeys(first)) if first else None
@@ -320,7 +334,7 @@ def one_run(cases, run, reader_only=False):
             if t is not thread:
                 continue
             mark = {True: "right", False: "**wrong**", None: "no verdict"}[right]
-            again = f"; second read: {', '.join(second)}" if second else ""
+            again = f"; {'check' if stored.checks else 'second read'}: {', '.join(second)}" if second else ""
             w.append(f"- {pair['a']} → {pair['b']}: {mark}. Said {tok or '-'}{again}; right: {answer(pair)}")
             if right is False and pair.get("why"):
                 w.append(f"  - {pair['why']}")
@@ -357,7 +371,7 @@ def one_run(cases, run, reader_only=False):
         made = [e for e in stored.chains if e["from_bead"] in beads and e["to_bead"] in beads]
         if made:
             w.append(
-                "- written, ending currency: "
+                "- written after a check: "
                 + ", ".join(f"{beads[e['from_bead']]} {e['arrow']} {beads[e['to_bead']]}" for e in made)
             )
         w.append("")
@@ -372,6 +386,64 @@ def one_run(cases, run, reader_only=False):
         w.extend(f"- {n}" for n in names)
     else:
         w.append("None.")
+    return w
+
+
+def checked(tok):
+    """A check's verdict as the check said it. `none` at a second read is
+    its answer that the memory stands."""
+    if tok in ("none", "unsure"):
+        return {"none": "stands", "unsure": "unsure"}[tok]
+    forward = next((arrow for arrow, (inverse, _) in ARROWS.items() if tok in (arrow, inverse)), tok)
+    return CHECKED.get(forward, tok)
+
+
+def checks(runs):
+    """What the checks of each run answered: the held arrows they gave
+    again, those they did not, and every other memory they would have
+    ended or put in dispute."""
+    if not any(run.stored.checks for run in runs.values()):
+        return []
+    w = ["## The checks\n"]
+    w.append(
+        "An arrow that would end a memory, or put two in dispute, waits for a check, "
+        "which is asked of every memory it is shown whether that memory still stands.\n"
+    )
+    w.append("| Run | Arrows held | Given again and written | Not given again | Other memories checked | Of those, not standing |")
+    w.append("|---|---|---|---|---|---|")
+    listed = []
+    for name, run in runs.items():
+        stored = run.stored
+        say = lambda bead: stored.message_of.get(bead, "?")
+        written = {(e["arrow"], frozenset((e["from_bead"], e["to_bead"]))) for e in stored.chains}
+        held, again, others, moved = 0, 0, 0, 0
+        for pair, found in stored.verdicts.items():
+            first = [v for v in found if v["read_no"] == 1 and v.get("arrow") in HELD and v.get("note") == "awaits_second_read"]
+            second = [v for v in found if v["read_no"] == 2]
+            answers = [checked(v.get("arrow") or v["verdict"]) for v in second]
+            later, earlier = (found[0]["later_bead"], found[0]["earlier_bead"])
+            for v in first:
+                held += 1
+                if (v["arrow"], pair) in written:
+                    again += 1
+                else:
+                    listed.append(
+                        f"- {name}: {say(later)} and {say(earlier)}: first read `{v['arrow']}`, "
+                        f"check {', '.join(answers) or 'not made'}"
+                    )
+            if second and not first:
+                others += 1
+                if any(a not in ("stands", "unsure") for a in answers):
+                    moved += 1
+                    listed.append(
+                        f"- {name}: {say(later)} and {say(earlier)}: no arrow was held, check {', '.join(answers)}"
+                    )
+        w.append(f"| {name} | {held} | {again} | {held - again} | {others} | {moved} |")
+    w.append("")
+    if listed:
+        w.append("Where a check did not give a held arrow again, or gave one no read had held:\n")
+        w.extend(sorted(listed))
+        w.append("")
     return w
 
 
@@ -396,7 +468,7 @@ def several_runs(cases, runs, reader_only=False):
         return w + reader_misses(runs, first, n)
 
     w.append("## The judge, pair by pair\n")
-    w.append("Each run's verdict of its first read, as a's arrow to b; an arrow that ends currency and was written, after a `→`.\n")
+    w.append("Each run's verdict of its first read, as a's arrow to b; an arrow that waits for a check and was written, after a `→`.\n")
     for i, (thread, pair, *_) in enumerate(first.pairs):
         said, right = [], 0
         for run in runs.values():
@@ -409,7 +481,7 @@ def several_runs(cases, runs, reader_only=False):
 
     groups = {name: len(run.stored.groups) for name, run in runs.items()}
     w.append(f"Group beads (memories the judge joined): {', '.join(f'{k} {v}' for k, v in groups.items())}.\n")
-    return w + reader_misses(runs, first, n)
+    return w + checks(runs) + reader_misses(runs, first, n)
 
 
 def reader_misses(runs, first, n):
@@ -489,6 +561,8 @@ def main(cases_path, export, reader_only=False):
     runs = {name: Scored(cases, s) for name, s in stored.items()}
     if len(runs) == 1:
         w = one_run(cases, next(iter(runs.values())), reader_only)
+        if not reader_only and checks(runs):
+            w += [""] + checks(runs)
     else:
         w = several_runs(cases, runs, reader_only)
     print("\n".join(w))

@@ -59,6 +59,14 @@ settings=()
 [ -n "${READER_EFFORT:-}" ] && settings+=(--reader-effort "$READER_EFFORT")
 [ -n "${JUDGE_MODEL:-}" ] && settings+=(--judge-model "$JUDGE_MODEL")
 [ -n "${JUDGE_EFFORT:-}" ] && settings+=(--judge-effort "$JUDGE_EFFORT")
+# The cases stand apart in time so that each thread is judged on its own:
+# cases_to_events.py puts twenty days between threads. The engine shows a
+# judge the nearest memories however old they are, unless `window_ms` says
+# otherwise, so the judge here is given seven days. JUDGE_WINDOW_MS=none
+# runs with the engine's default instead: every thread is then read beside
+# the memories of the threads before it, which no arrow should join.
+window=${JUDGE_WINDOW_MS:-604800000}
+[ "$reader_only" != "1" ] && [ "$window" != "none" ] && settings+=(--judge-window-ms "$window")
 python3 -I "$smoke/configure.py" "$config" ${settings[@]+"${settings[@]}"}
 if [ -n "${MODELS_CA_FILE:-}" ]; then
   printf '\n[models]\nca_file = "%s"\n' "$MODELS_CA_FILE" >>"$config"

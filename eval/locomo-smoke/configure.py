@@ -4,11 +4,15 @@ compared on the same messages.
 
     configure.py <config> [--reader-only] [--reader-effort E]
                           [--judge-model M] [--judge-effort E]
+                          [--judge-window-ms N]
 
 --reader-only takes the [judge] section out, so nothing is judged.
 --reader-effort and --judge-effort set a binding's reasoning_effort
 (`none` turns thinking off, which only some models allow).
 --judge-model sets the judge binding's model.
+--judge-window-ms sets the judge's `window_ms`: how far in time a memory
+may lie from a new one and still be shown with it. Not set, the engine has
+no such limit, and shows the nearest memories however old they are.
 
 The file is edited in place and read back, and every change is checked.
 """
@@ -63,7 +67,7 @@ def main(argv):
         if flag == "--reader-only":
             options[flag] = True
             i += 1
-        elif flag in ("--reader-effort", "--judge-model", "--judge-effort") and i + 1 < len(rest):
+        elif flag in ("--reader-effort", "--judge-model", "--judge-effort", "--judge-window-ms") and i + 1 < len(rest):
             options[flag] = rest[i + 1]
             i += 2
         else:
@@ -74,7 +78,12 @@ def main(argv):
     model = options.get("--judge-model")
     if model is not None and not MODEL.fullmatch(model):
         sys.exit("configure.py: --judge-model must be a model id such as claude-sonnet-5-5")
-    if options["--reader-only"] and ("--judge-model" in options or "--judge-effort" in options):
+    window = options.get("--judge-window-ms")
+    if window is not None and not (window.isascii() and window.isdigit() and int(window) > 0):
+        sys.exit("configure.py: --judge-window-ms must be a number of milliseconds")
+    if options["--reader-only"] and (
+        "--judge-model" in options or "--judge-effort" in options or window is not None
+    ):
         sys.exit("configure.py: a reader-only run has no judge to set")
 
     with open(path, encoding="utf-8") as f:
@@ -87,6 +96,12 @@ def main(argv):
         set_key(binding_block(parts, "judge"), "model", model)
     if "--judge-effort" in options:
         set_key(binding_block(parts, "judge"), "reasoning_effort", options["--judge-effort"])
+    if window is not None:
+        judge = next((lines for header, lines in parts if header == "[judge]"), None)
+        if judge is None:
+            sys.exit("configure.py: the config has no [judge] section")
+        judge[:] = [l for l in judge if not re.match(r"window_ms\s*=", l)]
+        judge.insert(1, f"window_ms = {int(window)}\n")
     text = "".join("".join(lines) for _, lines in parts)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
@@ -102,6 +117,8 @@ def main(argv):
         assert bindings["judge"]["model"] == model
     if "--judge-effort" in options:
         assert bindings["judge"]["reasoning_effort"] == options["--judge-effort"]
+    if window is not None:
+        assert config["judge"]["window_ms"] == int(window)
 
 
 if __name__ == "__main__":
