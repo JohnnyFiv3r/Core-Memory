@@ -1167,7 +1167,9 @@ task around it: the judge was still told to judge each new memory against
 every other, and the rules still spoke of what a pair takes. Since
 revision 7 the instructions do not speak of pairs. The judge is asked what
 each new memory is related to, and the rules of the reply say only what a
-reported relationship may join.
+reported relationship may join. They also no longer tell it to expect
+little: a new memory is said to be often related to others shown, where it
+was said to be related to few.
 
 Three rules say what an arrow may claim. An arrow that says something was
 done, or came about, needs a memory that says so: a plan, an offer, a
@@ -1199,9 +1201,18 @@ current by recency; in six runs of `eval/adversarial` the judge called such
 a pair `express` five times. Revision 5 shows `revision_of`: the earlier
 version of a document or record that its source replaced with this one.
 
-A pair gets one arrow: one that ends currency if one holds, else
-`same-memory`, else another of `leadsto`, else one of `contains`, else one
-of `express`, else one of `near`.
+Two memories take every arrow that holds between them. A later statement
+may have been said because of an earlier one and also have its fact from
+it, and each is an arrow of its own: an edge, and a verdict row. Until
+rubric revision 7 a pair took one arrow, the one a reader most needed by a
+fixed order of the four types. Where two arrows held, which one a judge
+gave changed from run to run, and what the other said was lost.
+
+Three things are refused, since they cannot be said together: an arrow of
+a memory the same reply cannot tell of, one arrow both ways, `!confuse`
+beside another arrow, since it says the two are not about one thing, and
+`!contradicts` beside an arrow that replaces or withdraws. An arrow given
+twice is given once.
 
 The provider holds the reply to its shape: an arrow is one of the
 directory's names, forward or inverse, of every arrow a judge may give. A
@@ -1213,8 +1224,8 @@ labels of revision 2; revision 3 made the shape exact, and revision 4 keeps
 it so with one field.
 
 A reply is rejected whole, and repaired once, if it is not of that shape,
-if a new bead has no entry or a pair two answers, or if what it says would
-break a rule of the store:
+if a new bead has no entry or two, if it says of two memories what cannot
+be said together, or if what it says would break a rule of the store:
 
 - an arrow is not one a judge may give;
 - a bead that is no longer current replaces or withdraws, or is replaced or
@@ -1253,8 +1264,9 @@ reply that the repair put right included: `not_json`, `shape`,
 ### What a read stores
 
 One transaction, under the workspace's write lock, stores a row for the
-read itself, a verdict row for every pair, the edges, the group beads with
-their edges, and the name links. Something is stored only for a bead the
+read itself, the verdict rows of every pair, one for each arrow given or
+one that says `none` or `unsure`, the edges, the group beads with their
+edges, and the name links. Something is stored only for a bead the
 call's receipt names, that is still live, in a scope that is still active,
 and whose work this call still holds under its lease: a bead erased while
 the judge was reading, or handed to another worker, gets nothing. A new

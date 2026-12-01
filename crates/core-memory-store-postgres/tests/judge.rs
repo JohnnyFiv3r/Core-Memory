@@ -406,6 +406,65 @@ fn new_beads_are_judged_against_the_beads_near_them_and_every_pair_gets_a_verdic
 }
 
 #[test]
+fn two_memories_take_every_arrow_a_judge_gives_them() {
+    // The slip was said because of the slow export, and has its fact from
+    // it: two arrows of the same two memories. Each is an edge and a
+    // verdict of its own, and a reader of the links meets both from either
+    // end.
+    let mut w = judging("");
+    let export = bead(&mut w, &said("1", 0, "The export still takes three hours."));
+    let slipped = bead(&mut w, &said("2", 9, "So the launch slips a day."));
+    let says = FnTransport(judge_saying(&[
+        ("launch slips", "export still takes", "cause-by"),
+        ("launch slips", "export still takes", "source"),
+    ]));
+    let report = handled(round(&mut w, &says));
+    assert_eq!((report.verdicts, report.edges), (2, 2));
+    assert_eq!(
+        verdicts(&w),
+        [
+            row(&[
+                "The export still takes three hours.",
+                "So the launch slips a day.",
+                "leadsto",
+                "earlier_to_later",
+                "cause",
+                ""
+            ]),
+            row(&[
+                "The export still takes three hours.",
+                "So the launch slips a day.",
+                "express",
+                "later_to_earlier",
+                "source",
+                ""
+            ]),
+        ]
+    );
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT arrow, from_bead::text, to_bead::text FROM core_memory.edges ORDER BY seq"
+        ),
+        [
+            row(&["cause", &export.0.to_string(), &slipped.0.to_string()]),
+            row(&["source", &slipped.0.to_string(), &export.0.to_string()]),
+        ]
+    );
+    assert_eq!(
+        w.count(&format!(
+            "SELECT count(*) FROM core_memory.links WHERE bead_id = '{}'",
+            slipped.0
+        )),
+        2
+    );
+    // Said again by a later read, each is still stored once.
+    bead(&mut w, &said("3", 12, "Noted."));
+    handled(round(&mut w, &says));
+    assert_eq!(w.count("SELECT count(*) FROM core_memory.edges"), 2);
+}
+
+#[test]
 fn the_arrow_directory_in_the_store_is_the_contracts() {
     use core_memory_contract::{Arrow, ArrowOrigin};
     // What a host reads of the arrows is what the engine writes by: each

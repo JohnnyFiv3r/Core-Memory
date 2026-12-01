@@ -21,6 +21,9 @@
 #   ends: an arrow that replaces or withdraws, either way
 #   none, unsure
 # A pair may give `not` in place of `expect`: any answer but these is right.
+# A judge may give two memories more than one arrow. Then `expect` is met
+# if one of the arrows is among the answers, and `not` if none of them is,
+# and a pair may give both: the arrow it should hold, and one it must not.
 # `names` lists name pairs that should be linked as one entity, and
 # `no_name` names that should be linked to nothing.
 

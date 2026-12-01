@@ -3,10 +3,12 @@ person to read.
 
     score.py [--reader-only] <cases.toml> <export.jsonl>
 
-The reader is scored on each message's type. The judge is scored on the
-verdict of its first read of each pair the cases name. A pair with no
-verdict, because the judge was never shown it or every reply about it was
-rejected, is counted apart, never as a no. A case message stored as more
+The reader is scored on each message's type. The judge is scored on what
+its first read said of each pair the cases name. It may give two memories
+more than one arrow, and each is a verdict of its own: a pair is right if
+one of them is among the answers the case expects, and none is among those
+it rules out. A pair with no verdict, because the judge was never shown it
+or every reply about it was rejected, is counted apart, never as a no. A case message stored as more
 than one chunk is refused, not scored, unless --reader-only.
 
 Each scope in the export is one run of the cases (run.sh puts each repeat
@@ -203,16 +205,25 @@ def read_right(case, said):
     return all(s in case["expect"] or (s.startswith("abstain") and "abstain" in case["expect"]) for s in said)
 
 
-def pair_right(pair, tok):
+def pair_right(pair, toks):
+    """Whether what a judge said of a pair is right. It may give the two
+    more than one arrow. `expect`: one of the arrows is among the answers.
+    `not`: none of them is. A pair may carry both."""
+    right = True
+    if "expect" in pair:
+        right = any(matches(tok, pair["expect"]) for tok in toks)
     if "not" in pair:
-        return not matches(tok, pair["not"])
-    return matches(tok, pair["expect"])
+        right = right and not any(matches(tok, pair["not"]) for tok in toks)
+    return right
 
 
 def answer(case):
+    parts = []
+    if "expect" in case:
+        parts.append(", ".join(case["expect"]))
     if "not" in case:
-        return "anything but " + ", ".join(case["not"])
-    return ", ".join(case["expect"])
+        parts.append("anything but " + ", ".join(case["not"]))
+    return "; ".join(parts)
 
 
 def typed_cases(cases):
@@ -240,8 +251,10 @@ class Scored:
                 found = stored.verdicts.get(frozenset((a, b)), []) if a and b else []
                 first = [token(v, a) for v in found if v["read_no"] == 1]
                 second = [token(v, a) for v in found if v["read_no"] == 2]
-                tok = first[0] if first else None
-                right = pair_right(pair, tok) if tok else None
+                # Every arrow the first read gave the two, in the order
+                # they were stored.
+                tok = " + ".join(dict.fromkeys(first)) if first else None
+                right = pair_right(pair, first) if first else None
                 chain = next(
                     (e["arrow"] for e in stored.chains if {e["from_bead"], e["to_bead"]} == {a, b}),
                     None,
