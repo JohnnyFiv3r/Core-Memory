@@ -1175,9 +1175,9 @@ relationship by itself: that one replies to or mentions the other is not
 `leadsto`, and a question and its answer are not `leadsto` either. Since
 revision 6 `answers` is for a question that waited: its answer comes after
 other messages, on another day or from another source. An answer that only
-follows its question takes no arrow. The first live run
-(`eval/locomo-smoke`) showed why such a rule is needed: without it, most
-of what the judge wrote joined a message to the reply next to it.
+follows its question takes no arrow. The engine's first live run showed
+why such a rule is needed: without it, most of what the judge wrote joined
+a message to the reply next to it.
 
 Since rubric revision 3, messages by different people are never parts of
 one memory, and two statements that give different values for one fact are
