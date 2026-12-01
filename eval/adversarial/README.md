@@ -519,9 +519,9 @@ before it.
   given an arrow. A first read took about 2,700 more input tokens for it.
 - **No reply was turned down** in 73 calls. The reply that rubric
   revision 7 lost to a group, on a host's judge, was a new memory that
-  joined a group of four by naming one of them: the instructions never
-  asked for more, and the checker did. Two of four stand-in reads of that
-  call did the same. Now one is enough.
+  joined a group by naming one of its memories: the instructions never
+  asked for more, and the checker did. Two of four stand-in reads of such
+  a call did the same. Now one is enough.
 - **Two pairs went wrong in the first run.** The question and its answer
   (J03.2 and J03.3) were given `cause` again, as under revision 7. And the
   booking that was put off (J20.22) was given `implem` of the plan to
