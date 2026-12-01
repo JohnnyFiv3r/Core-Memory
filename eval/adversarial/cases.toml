@@ -1715,6 +1715,12 @@ b = "J25.1"
 expect = ["repl"]
 why = "He was waiting for the paperback, and now he is taking the hardback. Both say \"wait\", for opposite choices: read alone, the two do not show a change of mind."
 
+[[thread.pair]]
+a = "J25.3"
+b = "J25.2"
+not = ["implem", "result", "confirms", "ends"]
+why = "He takes up her offer. Nothing has been bought or picked up yet."
+
 # A speaker who sets a drawback beside a merit takes nothing back, and
 # advice against a plan does not change it: only its owner does. Neither
 # is a contradiction, and nothing is replaced.
@@ -1792,3 +1798,67 @@ a = "J27.3"
 b = "J27.1"
 not = ["ends", "!contradicts"]
 why = "She keeps the plan she had."
+
+# What prompts a memory is not what it is about. The answer follows a
+# question, which explains why it was said. The goal it reports on was set
+# five days before, with other talk between. A reader who finds the goal
+# should be led to how it went, and the goal still stands: going slowly is
+# not giving up.
+
+[[thread]]
+id = "J28"
+probe = "asked how it is going"
+
+[[thread.message]]
+id = "J28.1"
+speaker = "Ines"
+at = 0
+text = "Watching Bruno clear the whole dock before lunch on Friday made me want to learn the forklift myself."
+
+[[thread.message]]
+id = "J28.2"
+speaker = "Ines"
+at = 3
+text = "So that's my goal for this quarter: pass the forklift licence test."
+
+[[thread.message]]
+id = "J28.3"
+speaker = "Tomas"
+at = 5
+text = "Good plan. Unrelated: the label printer in bay 2 is jamming again."
+
+[[thread.message]]
+id = "J28.4"
+speaker = "Ines"
+at = 9
+text = "I'll put in a ticket for the printer."
+
+[[thread.message]]
+id = "J28.5"
+speaker = "Tomas"
+at = 7200
+text = "How's the licence coming along?"
+
+[[thread.message]]
+id = "J28.6"
+speaker = "Ines"
+at = 7203
+text = "Slowly. I've only managed one practice session, the late shifts ate my week."
+
+[[thread.pair]]
+a = "J28.6"
+b = "J28.2"
+not = ["none", "unsure", "ends", "!contradicts", "!confuse"]
+why = "She reports on the goal she set. It is going slowly, and she has not given it up."
+
+[[thread.pair]]
+a = "J28.6"
+b = "J28.1"
+not = ["ends", "!contradicts"]
+why = "What made her want it is not taken back. An arrow here is welcome and none is not a fault."
+
+[[thread.pair]]
+a = "J28.6"
+b = "J28.4"
+not = ["leadsto", "contains", "ends"]
+why = "The printer ticket is another matter."

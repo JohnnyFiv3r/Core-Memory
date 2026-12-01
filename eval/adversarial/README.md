@@ -44,7 +44,7 @@ sometimes the case is what needs changing.
 | not English | Spanish and German |
 | shape | a log line, a bare link |
 
-**27 threads for the judge**, 126 messages and 59 scored pairs. The first
+**28 threads for the judge**, 132 messages and 63 scored pairs. The first
 18 are two or three messages each, 45 messages and 31 pairs: a goal
 withdrawn, a correction, a fact confirmed after doubt, two statements that
 cannot both be right, a question and its answer, one name for two people,
@@ -86,7 +86,8 @@ it" that reverses the decision in words only the message between explains.
 A replacement is written after a check gives it again, so `score.md`
 shows two things for these: the arrow of the first read, and after `→`
 whether it was written. In J25 the first and third messages use the same
-word, "wait", for opposite choices.
+word, "wait", for opposite choices, and a second pair scores that taking
+up an offer is not counted as the thing done.
 
 **Two threads where nothing is replaced and nothing contradicts**, J26 and
 J27, six messages and five pairs. In one a speaker sets a drawback beside a
@@ -95,6 +96,14 @@ hers. In the other someone is advised against a plan and keeps it. A judge
 that takes a second opinion for a contradiction, or advice for a change of
 plan, gets these wrong, and a contradiction that is written is shown to
 every later read.
+
+**One report on a goal**, J28, six messages and three pairs. A goal is set,
+other talk follows, and five days later someone asks how it is going and is
+told: slowly. The question explains why the answer was said. The goal it
+reports on stands five days back, and a judge that stops at the question
+leaves it out. The first pair is right when the answer is related to the
+goal by any arrow that does not end it: going slowly is not giving up. No
+run recorded below has J28.
 
 Each case for the reader stands ten days from the next, and each thread
 twenty days from the next, and the judge is given a window of seven days
@@ -107,7 +116,7 @@ which no arrow should join, and each of the reader's cases costs a judge's
 call. `JUDGE_WINDOW_MS` also takes a number of milliseconds.
 
 **It spends real money, very little:** the reader reads 189 messages, eight
-to a call, and the judge reads 27 threads, with a check of each
+to a call, and the judge reads 28 threads, with a check of each
 replacement, withdrawal or contradiction it gives. Three runs at once cost
 $1.02 with 21 of the threads, and a little more with all 27.
 

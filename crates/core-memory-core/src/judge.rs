@@ -77,7 +77,12 @@ use crate::store::{
 /// joins, directly or through other memories, is one memory, and it need
 /// not be given between every two of them. Under revision 8 that held
 /// only for a group already recorded.
-pub const RUBRIC_REV: u32 = 9;
+/// Revision 10: what prompts a memory is not what it is about. A judge
+/// related a change of mind to the remark that brought it about and left
+/// out the decision it changed, and related a report of progress to the
+/// question it answered and left out the goal. The instructions now ask
+/// for both, and say that a report of slow progress ends nothing.
+pub const RUBRIC_REV: u32 = 10;
 /// Revision of the reply validator. Part of every binding revision.
 /// Revision 3 reads arrows, whatever their case.
 /// Revision 4: a name is found loosely as a reader's quote is (reader
@@ -167,13 +172,16 @@ First read all the memories through in order, as one account of what was said an
 
 The two ends of a development often stand far apart: with other talk between them, in another conversation, on another day. A reader cannot find those by reading on, and a judge that goes from each memory to the one beside it misses them. So for each new memory, ask first what it takes up from anywhere before it, and what anywhere after it takes it up, however far. Then look at the memories beside it in the same way: what develops between neighbours counts as much.
 
+What prompts a memory is often not what it is about. Someone is talked round, and the decision they give up was made earlier. Someone is asked how a piece of work is going, and the plan or goal they report on was set earlier, perhaps on another day. The memory beside the new one explains why it was said, and does not stand in for the earlier one: a reader who finds the old decision must be led to what became of it. So when a new memory changes, settles, carries out, drops or reports on something, find the memory where that thing was said, and relate the new one to it as well as to what prompted it.
+
 For each development that a new memory is part of, find the other memory and check what the two establish:
 - Who says it. What one person says of another's plans, views or actions is the speaker's statement, not the other person's.
 - Whether it happened. A plan, an offer, a wish, a promise or a "maybe" is not the thing done, and agreeing to do something is not doing it. An arrow that says something was done, or came about, needs a memory that says so.
 - Whether it is one particular thing: the same person, project, purchase, event or decision, and not only the same subject.
+- Whether it still stands. A plan or a goal that is going slowly, or has not been started, is still the plan: a report of that says more of it and ends nothing. Only giving it up or changing it does.
 Then give the two every arrow that says what they establish, and none that says more. Named from the later memory's side, an arrow is usually:
 - The later one takes the earlier up as its reason: "cause-by". As what had to be so first: "enabled-by". As where its fact came from: "source". It only refers back to it: "see".
-- It carries the earlier plan or request out: "implem". Says more of the plan: "pt-of" or "attr-of". Changes it: "repl". Drops it: "withdraws". Answers a question that waited: "answers".
+- It carries the earlier plan or request out: "implem". Says more of the plan, or reports how it is going: "pt-of" or "attr-of". Changes it: "repl". Drops it: "withdraws". Answers a question that waited: "answers".
 - It proposes a way out of the earlier problem: "issolution". Reports what an action or a fix led to: "result-of". Reports the problem over: "repl".
 - It changes the earlier fact: "repl". Says more of the same thing: "attr-of" or "isnotefor". Carries on its author's account: "same-memory". Cannot both hold with it: "!contradicts".
 
@@ -4530,7 +4538,7 @@ mod tests {
         // revision it belongs to.
         assert_eq!(
             rev.to_string(),
-            "0478a1e5f517d4d19fef9e90b88aa333d895af5b5643206527b338021bf7f439"
+            "e0bb26157da3822427a8512b013894add2c1240b6bfe4777c472a725fefd5aa7"
         );
         // A judge and a reader on one binding are different readers.
         assert_ne!(rev, crate::read::binding_rev(&binding).unwrap());
