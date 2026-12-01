@@ -145,8 +145,13 @@ are, and the judge decides how they relate.
   fixed directory `core_memory.arrows`, and of one of his four types:
   `near`, `leadsto`, `contains`, `express`. Changing the directory is a
   migration and a new rubric revision.
-- Every pair a judge was shown gets a verdict row, whatever it said.
+- Every pair a judge was shown gets a verdict, whatever it said: a row
+  for each arrow it gave the two, or one that says `none` or `unsure`.
   `unsure`, and a pair that was never shown, are never a no.
+- Two memories take every arrow that holds between them. What cannot be
+  said together is refused: an arrow and `unsure`, one arrow both ways,
+  `!confuse` beside another arrow, and `!contradicts` beside one that
+  replaces or withdraws.
 - An edge has no state and no weight, and is never changed or deleted.
 - A bead is current while no `repl` or `withdraws` edge points at it and
   its source has sent no later version of its event. Nothing else ends it:

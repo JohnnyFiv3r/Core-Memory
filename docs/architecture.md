@@ -1142,23 +1142,25 @@ group. A message's bead is shown with its chunk's text. A tool call's bead
 is shown with its tool, and the action, outcome and status a model wrote of
 the call.
 
-**What it answers.** One entry for each new bead: the pairs that have a
-relationship, each with an arrow, and the pairs it cannot decide. A new
-bead is compared with every bead of the window and every new bead before
-it. A pair it leaves out is a `none`: it compared the two and found
-nothing. The arrow is named so that "the new memory *arrow* the other" is
+**What it answers.** One entry for each new bead: the beads it is related
+to, each with an arrow, and the beads of which the judge could not tell. A
+relationship has a new bead at one end or both; of two beads of the window
+the judge says nothing, since they were read when they arrived. The judge
+is not asked to compare pairs. The pairs are the engine's bookkeeping:
+every bead shown beside a new one makes a pair with it, and a pair the
+judge reported nothing of is a `none`: it was shown both and found no
+relationship. The arrow is named so that "the new memory *arrow* the other" is
 true, which settles its direction: `repl` when the new bead replaces the
 other, `repl-by` when the other, a later statement that arrived first,
 replaces it.
 
 **How it is told to read.** Since rubric revision 6 the judge is told to
 read the memories through first, as one account of what was said and done,
-and to find what develops in it before it compares anything: something
-said earlier that a later memory takes up, a plan or a question and what
-became of it, a problem and its fix, a fact that changes. For each new
-memory it asks first what that memory takes up from anywhere before it,
-and what after it takes it up, however far, and then judges the memories
-beside it in the same way. The reason is who reads the result. The store
+and to find what develops in it: something said earlier that a later
+memory takes up, a plan or a question and what became of it, a problem and
+its fix, a fact that changes. For each new memory it asks first what that
+memory takes up from anywhere before it, and what after it takes it up,
+however far, and then looks at the memories beside it in the same way. The reason is who reads the result. The store
 keeps the order of a conversation, so someone who finds a memory can read
 on from it. Nothing but a relationship leads to the other end of a
 development that stands far off, with other talk between.
@@ -1170,6 +1172,15 @@ each question to the answer that followed, which the order already says,
 and gave nothing to a remark that took up what had been said many messages
 earlier. The long threads of `eval/adversarial` (J19 to J21) hold that
 shape in our own words.
+
+Revision 6 put the reading first and left the comparison of pairs as the
+task around it: the judge was still told to judge each new memory against
+every other, and the rules still spoke of what a pair takes. Since
+revision 7 the instructions do not speak of pairs. The judge is asked what
+each new memory is related to, and the rules of the reply say only what a
+reported relationship may join. They also no longer tell it to expect
+little: a new memory is said to be often related to others shown, where it
+was said to be related to few.
 
 Three rules say what an arrow may claim. An arrow that says something was
 done, or came about, needs a memory that says so: a plan, an offer, a
@@ -1201,9 +1212,18 @@ current by recency; in six runs of `eval/adversarial` the judge called such
 a pair `express` five times. Revision 5 shows `revision_of`: the earlier
 version of a document or record that its source replaced with this one.
 
-A pair gets one arrow: one that ends currency if one holds, else
-`same-memory`, else another of `leadsto`, else one of `contains`, else one
-of `express`, else one of `near`.
+Two memories take every arrow that holds between them. A later statement
+may have been said because of an earlier one and also have its fact from
+it, and each is an arrow of its own: an edge, and a verdict row. Until
+rubric revision 7 a pair took one arrow, the one a reader most needed by a
+fixed order of the four types. Where two arrows held, which one a judge
+gave changed from run to run, and what the other said was lost.
+
+Three things are refused, since they cannot be said together: an arrow of
+a memory the same reply cannot tell of, one arrow both ways, `!confuse`
+beside another arrow, since it says the two are not about one thing, and
+`!contradicts` beside an arrow that replaces or withdraws. An arrow given
+twice is given once.
 
 The provider holds the reply to its shape: an arrow is one of the
 directory's names, forward or inverse, of every arrow a judge may give. A
@@ -1215,8 +1235,8 @@ labels of revision 2; revision 3 made the shape exact, and revision 4 keeps
 it so with one field.
 
 A reply is rejected whole, and repaired once, if it is not of that shape,
-if a new bead has no entry or a pair two answers, or if what it says would
-break a rule of the store:
+if a new bead has no entry or two, if it says of two memories what cannot
+be said together, or if what it says would break a rule of the store:
 
 - an arrow is not one a judge may give;
 - a bead that is no longer current replaces or withdraws, or is replaced or
@@ -1255,8 +1275,9 @@ reply that the repair put right included: `not_json`, `shape`,
 ### What a read stores
 
 One transaction, under the workspace's write lock, stores a row for the
-read itself, a verdict row for every pair, the edges, the group beads with
-their edges, and the name links. Something is stored only for a bead the
+read itself, the verdict rows of every pair, one for each arrow given or
+one that says `none` or `unsure`, the edges, the group beads with their
+edges, and the name links. Something is stored only for a bead the
 call's receipt names, that is still live, in a scope that is still active,
 and whose work this call still holds under its lease: a bead erased while
 the judge was reading, or handed to another worker, gets nothing. A new

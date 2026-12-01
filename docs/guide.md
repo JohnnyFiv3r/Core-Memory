@@ -514,8 +514,10 @@ status` shows it and `core-memory read retry` puts it back. The judge's
 `lease_ms` (300 seconds unless set) must cover two calls and ten seconds,
 so a `timeout_ms` over 145 seconds needs a longer lease.
 
-For each pair it compares, the judge answers with an arrow, or none, or that
-it cannot tell. The arrows are those of Mark Burgess's Semantic Spacetime,
+The judge reads the memories as one account and says what each new one is
+related to: every arrow that holds between two memories, or that it cannot
+tell. Of a memory it says nothing about, the engine records that the two
+were read and no relationship found. The arrows are those of Mark Burgess's Semantic Spacetime,
 as his SSTorytime names them, each of one of his four types:
 
 | Type | Arrows | Meaning |

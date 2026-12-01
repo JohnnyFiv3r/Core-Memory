@@ -211,6 +211,30 @@ class OneChunkExportsScoreAsTheyAlwaysDid(unittest.TestCase):
         self.assertEqual(out, golden("two_runs.md"))
 
 
+class TwoMemoriesMayHoldSeveralArrows(unittest.TestCase):
+    def said_also(self, arrow, kind, cases=CASES):
+        records = run("adversarial-1")
+        records.append(verdict("adversarial-1", "a1", "b1", kind, arrow, "later_to_earlier"))
+        return score(records, cases)
+
+    def test_one_of_the_arrows_is_the_answer_and_each_is_shown(self):
+        code, out, err = self.said_also("source", "express")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("- a → b: right. Said cause + source-of; right: cause", out)
+
+    def test_an_arrow_the_case_rules_out_is_wrong_beside_the_right_one(self):
+        ruled_out = CASES.replace(
+            'a = "a"\nb = "b"\nexpect = ["cause"]',
+            'a = "a"\nb = "b"\nexpect = ["cause"]\nnot = ["implem", "implorg"]',
+        )
+        self.assertNotEqual(ruled_out, CASES)
+        code, out, err = self.said_also("implem", "leadsto", ruled_out)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("- a → b: **wrong**. Said cause + implorg; right: cause; anything but implem, implorg", out)
+        code, out, err = self.said_also("source", "express", ruled_out)
+        self.assertIn("- a → b: right. Said cause + source-of; right: cause; anything but implem, implorg", out)
+
+
 HEADER = (
     "score.py: cannot score this export: a case message was stored as more than one chunk. "
     "The judge's verdict on a pair is scored on each message's first chunk only, so a verdict on a "
