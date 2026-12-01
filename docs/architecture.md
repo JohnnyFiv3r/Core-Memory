@@ -387,15 +387,21 @@ and carry no scope.
 A host that shares the database reads the engine's rows where they are and
 keeps no copy. A correction or an erasure reaches it as the engine commits
 it, with nothing to deliver or reconcile, which is why the engine has no
-delivery step. Migrations 3 and 5 add three views so that a reader does not
-repeat rules the engine owns:
+delivery step. Migrations 3, 5 and 6 add four views so that a reader does
+not repeat rules the engine owns:
 
 - `bead_state`: every live bead, whether it is current, the bead and arrow
   that ended it, whether it is in dispute, and the type its chunk was last
-  read as. These are recall's rules: a bead is current while no `repl` or
-  `withdraws` edge points at it, whatever has become of the bead that ended
-  it, and a current bead is disputed while a `!contradicts` edge joins it to
-  another live, current bead.
+  read as. These are a judge's arrows as recall reads them: a bead is
+  current while no `repl` or `withdraws` edge points at it, whatever has
+  become of the bead that ended it, and a current bead is disputed while a
+  `!contradicts` edge joins it to another live, current bead. What a source
+  revised is not in it: the view is as migration 3 made it, and reads the
+  tables it read, so a host's grants for it still hold.
+- `revised_beads`: every live bead whose event its source replaced, the
+  event that replaced it, and the bead that stands in its place. Joined to
+  `bead_state`, it gives recall's whole rule; see
+  [What a source revised](#what-a-source-revised).
 - `bead_text`: the stored text of every live bead of source content, chunk
   by chunk; a tool call's bead has every chunk of its event.
 - `links`: every edge, once for each of its two beads, with the bead at the
@@ -1098,7 +1104,9 @@ the order of its chunks, up to four for each new bead. The source said the
 two are related, so the judge is shown them; how they relate is still the
 judge's to say. A source that names an event this way is how a document
 that was replaced, such as a report attached again under the same name,
-meets its earlier version once they are hours apart. A bead that is itself
+meets its earlier version once they are hours apart. That the earlier
+version is replaced no longer waits for the judge: the source said it, and
+[the engine acts on it](#what-a-source-revised). A bead that is itself
 waiting to be judged is left out. Its pairs are read when its own turn
 comes, with these beads in its window, so a pair is read once, whichever of
 the two arrived first. So is a bead this judge has already read with every
@@ -1367,7 +1375,7 @@ read: every verdict, a no included, with the pair's columns.
 
 `core_memory.record.v2` is the public JSON form of the engine's primitives:
 `event`, `chunk`, `chunk_read`, `tool_outcome`, `verdict`, `bead`, `edge`,
-`name_link` and `erasure` records. `core-memory export` writes them as JSON
+`name_link`, `erasure` and `revision` records. `core-memory export` writes them as JSON
 Lines, one workspace after another, each in `seq` order: an event with its
 chunks, then what a model read in them or wrote about the tool call as it
 was read, what a judge said as it was stored, and an erasure where an event
@@ -1379,7 +1387,9 @@ chunk, or its tool call's event, under the same ID. An `edge` record names
 its arrow and the arrow's type.
 
 An erased event's own records, and what was read in it or judged of it, are
-not exported. An edge is: it holds two IDs. Each record carries its `seq`,
+not exported. An edge is: it holds two IDs. So is a `revision`, which names
+the event a source replaced and the event that replaced it, at the `seq` it
+was recorded. Each record carries its `seq`,
 and `export --workspace W --after N` resumes after it.
 
 A judge reads across the scopes of a workspace, so what it says can join
@@ -1587,17 +1597,138 @@ can be made again from the text.
 
 ### What is current
 
-A match that a `repl` or `withdraws` arrow points at is no longer current.
+A match that a `repl` or `withdraws` arrow points at is no longer current,
+and neither is one whose source has sent a later version of its event.
 Unless the caller asks for such matches, it is not returned, and the
 current end of its chain is returned in its place, marked as the successor
-of the match. A chain never branches, so it has one end. When that end was
-erased, or is in a scope the caller may not read, nothing is returned in
-the match's place: what an erased statement replaced does not become
-current again. Asked for, an ended match is returned marked `current:
-false`, with the bead that ended it when the caller may read that bead.
+of the match. A chain never branches, so it has one end. A step of it is a
+judge's arrow or a source's revision, and one chain may hold both. When
+that end was erased, or is in a scope the caller may not read, nothing is
+returned in the match's place: what an erased statement replaced does not
+become current again. Asked for, an ended match is returned marked
+`current: false`, with the bead that ended it when the caller may read
+that bead, and `revised: true` when its source replaced it.
 
 A bead is `disputed` while a `!contradicts` arrow joins it to another bead
 and both are current. A contradiction ends neither.
+
+### What a source revised
+
+A source can say that an event is a new version of another, in two ways:
+it names the earlier one in `structure.revision_of`, or it sends an
+editable record again with new content, which the engine admits as a
+revision of that record. This is the source's own statement, in the
+event's own fields. The engine acts on it without asking a model: the
+earlier version is no longer current.
+
+The field means a new version of a whole object, and nothing looser: an
+event that adds to another, or answers it, names it with `reply_to` or
+`parent`, which are shown to the judge and end nothing.
+
+It is not a relationship, and no edge is written for it. A relationship is
+what a judge says of two memories after reading both. A revision is what
+one source says of its own object, and nothing is read from the text to
+find one: a revision that is only said in words, "ignore my earlier note",
+is still a judge's to read, with its second read.
+
+A judge is still shown the version a new event names, and is shown it as
+no longer current, as a bead that an arrow ended is. So it replaces and
+withdraws nothing there: a reply that tries is turned down as any reply
+about a bead that is not current is, and no call is spent on a second read
+of what the source already said. What else it says of the two versions,
+or of an earlier version and anything else, is written as any relationship
+is. A dispute with a version that its source replaced is no longer open,
+and is not shown to a judge first.
+
+A judge alone could not retire a document's earlier version. It is shown
+at most four beads of the event a new bead names, and one statement ends
+at most two, so the later chunks of a long document stayed current for
+good, each taking a place in an answer beside the version that replaced
+it.
+
+Which events a statement replaces:
+
+- An event whose `revision_of` names a revision replaces that revision. One
+  that names an object replaces every revision of it. The object is in the
+  event's own scope, and in the `source_ns` the reference names or else
+  the event's own.
+- A version of an editable record replaces the versions of that record
+  before it: its first version and the edits the engine named.
+- Between two revisions of one object, where the statement does not say
+  which is the newer, the later replaces the earlier: later by the time
+  the events are ordered by (`time_at`), and then by arrival. That is
+  every pair of versions of an editable record, and a revision that names
+  its own object without naming a revision of it. So a change feed that
+  delivers an older state of a record after a newer one does not put the
+  older state in force, and a later revision that names nothing is not
+  replaced by an earlier one that named the object.
+- Two revisions of one object that the source numbered itself replace
+  nothing by being stored. Its revision names are not an order the engine
+  can read. The source says so with `revision_of`.
+
+A statement holds whenever both events are stored, whichever arrived
+first. It is acted on in the transaction that admits the second of them:
+an event is replaced as it arrives by one already stored that names it,
+and a late older version by the next version after it. The events of an
+object may therefore arrive in any order, and the same ones end up
+replaced. An event that names something never stored replaces nothing.
+
+An event is replaced at most once, so the versions of an object are chains
+that never branch: one that names a version already replaced replaces
+nothing more, and stands beside the version in force. And never by an
+event it replaced itself, directly or through others, so a chain never
+closes into a ring: of events that name each other, the first stored
+stays in force.
+
+Each replacement is one row of `core_memory.revisions`: the later version,
+the earlier one, and a `seq` of its own from the workspace's counter. The
+row holds IDs only. It is never changed or deleted, and erasing either
+event leaves it, so an earlier version does not become current again when
+the version that replaced it is erased. An event that was erased says
+nothing more: one that names it finds nothing to replace, and it replaces
+nothing that arrives after it is gone. A wrong statement cannot be taken
+back in place, as a wrong arrow cannot: the source sends the content again
+as a new event.
+
+Every bead of a replaced event is ended. The bead that stands in the place
+of one of them, which an answer gives as `ended_by` and follows to the
+chain's end, is the new version's chunk of the same number, or its first
+bead where it has no such chunk. Where a judge's arrow also ends the bead,
+the arrow is followed: it names the very statement.
+
+What an admission reads for this is led by an index, so it does not grow
+with what is stored: the events that name an object
+(`events_revision_of_idx`), and the edits of a record in the order of
+their time (`events_edits_idx`). A record edited fifty thousand times
+admits its next edit in the time its second took. An event that names an
+object whole reads every revision of that object, so a source that sends
+very many revisions of one object does better to name the revision before.
+
+Migration 6 records what the events already stored say, by the same rule.
+The rows are numbered when it runs, each workspace's in one step from its
+counter, so a reader that pages by `seq` meets them as new. On a store of
+500,000 events of which 300,000 were versions of something it took 21
+seconds; the engine answers `busy` while a migration runs.
+
+### Places in an answer
+
+A recall reads each search 2,000 matches deep, and fills the first `limit`
+places from them. A match that is no longer current takes no place unless
+the caller asked for such matches. What now stands in its place takes it,
+and where that is already in the answer, or is gone, the place goes to the
+next match. So an object with many replaced versions, or a statement
+replaced many times, takes one place and not the whole answer: three
+hundred versions of one record that all match better than anything else
+leave nine places of ten to other things.
+
+Asked for with `include_ended`, a match that is no longer current takes a
+place as any other, the matches are the first `limit`, and what stands in
+the place of each follows it.
+
+Each bead of a chain is read once in making an answer, however many
+matches lead through it. A match on the oldest version of a record with
+fifty thousand versions is still fifty thousand steps to the version in
+force, which took under a second.
 
 Whether a bead is current, and whether it is disputed, is said whatever
 scope the bead that ended or disputes it belongs to: an answer that left
@@ -1664,7 +1795,7 @@ order of matches at any depth, the same use of the embedder, the same
 scopes for the same token, the same time limit for each search. It follows
 no arrows and reads no text. A match that is no longer current is returned
 as any other, where a recall would answer with what replaced it: the
-caller reads `bead_state` for that.
+caller reads `bead_state` and `revised_beads` for that.
 
 A search may be confined to chunks the caller names, up to 2,000 of them.
 A host that lets a reader see part of a scope has no other way to have that

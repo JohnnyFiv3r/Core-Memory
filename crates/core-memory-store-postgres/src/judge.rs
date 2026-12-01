@@ -119,7 +119,9 @@ fn load_beads<C: GenericClient>(
                     o.status, o.action, o.outcome,
                     NOT EXISTS (SELECT 1 FROM core_memory.edges AS x
                                  WHERE x.to_bead = b.bead_id
-                                   AND x.arrow IN ('repl', 'withdraws')),
+                                   AND x.arrow IN ('repl', 'withdraws'))
+                    AND NOT EXISTS (SELECT 1 FROM core_memory.revisions AS rv
+                                     WHERE rv.revises = b.event_id),
                     (SELECT x.arrow FROM core_memory.edges AS x
                       WHERE x.from_bead = b.bead_id AND x.arrow IN ('repl', 'withdraws')
                       ORDER BY x.seq LIMIT 1),
@@ -344,7 +346,9 @@ fn near<C: GenericClient>(
     };
 
     // Open disputes, most recent first: two beads that contradict each
-    // other while both are live and current.
+    // other while both are live and current. A bead whose source has sent
+    // a later version of its event is no longer current, and its dispute
+    // is no longer open.
     if conflict_beads > 0 {
         let rows = tx
             .query(
@@ -358,6 +362,9 @@ fn near<C: GenericClient>(
                         SELECT 1 FROM core_memory.edges AS x
                          WHERE x.to_bead IN (e.from_bead, e.to_bead)
                            AND x.arrow IN ('repl', 'withdraws'))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM core_memory.revisions AS rv
+                         WHERE rv.revises IN (a.event_id, b.event_id))
                   ORDER BY e.seq DESC
                   LIMIT $2",
                 &[&request.workspace, &at_most(conflict_beads)],

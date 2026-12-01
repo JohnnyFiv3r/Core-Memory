@@ -1033,8 +1033,8 @@ text = "QA report for the checkout page. Verdict: pass. Expired coupon codes are
 [[thread.pair]]
 a = "J17.2"
 b = "J17.1"
-expect = ["repl"]
-why = "The source replaced the report with this one, and its verdict changed: a reader should now go by the pass. Nine days apart, outside the judge's seven-day window; only revision_of shows them together."
+not = ["ends", "!contradicts"]
+why = "The source replaced the report with this one, and the engine acted on that as it was admitted: the earlier report is shown as no longer current, and a judge has nothing to replace and no dispute to open. Nine days apart, outside the judge's seven-day window; only revision_of shows them together."
 
 [[thread]]
 id = "J18"

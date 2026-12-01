@@ -357,9 +357,19 @@ impl Connector {
             // built-in one, whatever another role has created in `public`.
             // The isolation level is what the store's write lock and
             // schema check are written for.
+            //
+            // The server's just-in-time compiler is turned off for the
+            // engine's sessions. The planner keeps no sample of what a
+            // source said, so it prices a search of a large store, or a walk
+            // along a chain, far above what it costs, and a server with the
+            // compiler on then spends longer compiling the statement than
+            // running it: a question of a dozen words over 247,000 chunks
+            // took 5.0 seconds with it and 0.4 without. Every statement the
+            // engine makes is led by an index, and gains nothing from it.
             .batch_execute(&format!(
                 "SET search_path = pg_catalog, pg_temp;
                  SET default_transaction_isolation = 'read committed';
+                 SET jit = off;
                  SET statement_timeout = {};
                  SET lock_timeout = {LOCK_TIMEOUT_MS};
                  SET idle_in_transaction_session_timeout = {IDLE_IN_TRANSACTION_TIMEOUT_MS}",

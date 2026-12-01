@@ -32,6 +32,10 @@ auditable memory in PostgreSQL. For each SourceEvent it:
    call's, when an embedder is configured and the chunk's scope allows the
    model's destination.
 
+It also keeps what a source says of its own events. An event that names
+another as what it revises, or an edit of an editable record, ends the
+earlier version as it is admitted. No model is asked.
+
 It also answers recall: the stored text that holds words of a query,
 verbatim, with what a judge said of it. Any word matches unless every word
 is asked for, and rarer words count for more. Recall is a read of the same
@@ -144,11 +148,30 @@ are, and the judge decides how they relate.
 - Every pair a judge was shown gets a verdict row, whatever it said.
   `unsure`, and a pair that was never shown, are never a no.
 - An edge has no state and no weight, and is never changed or deleted.
-- A bead is current while no `repl` or `withdraws` edge points at it, and
-  nothing else ends it: a contradiction keeps both statements current.
+- A bead is current while no `repl` or `withdraws` edge points at it and
+  its source has sent no later version of its event. Nothing else ends it:
+  a contradiction keeps both statements current.
+- A source's revision is not a relationship. When an event names another
+  as what it revises, or is a version of an editable record, the source
+  has said the earlier version is replaced, and the engine acts on that:
+  one row of `revisions`, two IDs, for two live events of one scope. No
+  model is asked, nothing is read from the text, and no edge is written. A
+  revision said only in words is a judge's to read.
+- A judge is shown a version its source replaced as no longer current, so
+  it ends nothing there and no second read is spent on it.
+- A source's statement holds whichever of its two events arrived first.
+  The row is written in the transaction that admits the second, so the
+  events of an object may arrive in any order and the same ones end up
+  replaced. Where the statement does not say which of two versions of one
+  object is the newer, the later by `time_at`, then by arrival, replaces
+  the earlier: an older version that arrives late never ends a newer one.
+- An event is replaced at most once, and never by an event it replaced
+  itself, through any number of others. What an admission reads to find
+  what it replaces is led by an index and does not grow with the store.
 - A chain never branches. A bead is replaced or withdrawn at most once, a
-  statement ends at most two beads and with one arrow, and only a current
-  bead ends or is ended. The tables refuse anything else, whoever writes it.
+  statement ends at most two beads and with one arrow, and only a bead that
+  no arrow has ended ends another or is ended by one. The tables refuse
+  anything else, whoever writes it.
 - An arrow that changes what a reader takes as current is written only
   after a second read, made without the first, gives it again. It shows
   the bead the arrow runs from, the beads it would end, and what the first
@@ -165,9 +188,12 @@ are, and the judge decides how they relate.
 - Stored rows are immutable. Only erasing changes them.
 - Only the engine writes the `core_memory` data tables. Hosts govern through
   the SQL functions and read through grants and policies of their own, on
-  the tables or on the read views (`bead_state`, `bead_text`, `links`),
-  which run with the reader's rights. Row security stays on for every
-  table and nothing is granted to `PUBLIC`.
+  the tables or on the read views (`bead_state`, `bead_text`, `links`,
+  `revised_beads`), which run with the reader's rights. Row security stays
+  on for every table and nothing is granted to `PUBLIC`.
+- A read view a host already reads keeps the tables it reads. A rule that
+  needs a new table is given a new view, so a host's grants still hold and
+  its answers do not change under it.
 - The engine's database role can read and insert. It cannot change or delete
   what it stored, a vector included, change a scope's state, give model
   consent, or erase. The queue of its own work (`work`) is the one table it
@@ -192,7 +218,7 @@ are, and the judge decides how they relate.
   (`verdicts.columns`), and where a name stands in a chunk (`name_links`),
   are derived from text: both go when either bead is erased. Edges stay,
   as IDs, so what an erased statement replaced or withdrew does not become
-  current again.
+  current again. So does a row of `revisions`, for the same reason.
 - A table that holds what was read in, or judged of, an event or a bead
   takes a new row only while that event or bead is live, whoever writes
   it. An erase would not reach the row again.

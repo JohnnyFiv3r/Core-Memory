@@ -14,9 +14,9 @@ use core_memory_contract::{
     Arrow, BeadId, BeadRecord, CallId, CatalogRef, Checkpoint, CheckpointReceipt, ChunkFacets,
     ChunkId, ChunkReadRecord, ChunkRecord, ChunkerRef, CompressorRef, Direction, EdgeRecord,
     ErasureRecord, EventDetails, EventId, EventKey, EventRecord, IdKey, NameLinkRecord,
-    PairColumns, ProfileRef, ReadDecision, ReadSpan, ReaderRef, RecallAnswer, SearchAnswer,
-    Sha256Digest, TimeBasis, Timestamp, ToolCallDetails, ToolOutcomeRecord, ToolStatus, Verdict,
-    VerdictNote, VerdictRecord,
+    PairColumns, ProfileRef, ReadDecision, ReadSpan, ReaderRef, RecallAnswer, RevisionRecord,
+    SearchAnswer, Sha256Digest, TimeBasis, Timestamp, ToolCallDetails, ToolOutcomeRecord,
+    ToolStatus, Verdict, VerdictNote, VerdictRecord,
 };
 
 use crate::engine::ScopeGrants;
@@ -209,6 +209,12 @@ pub enum Change {
         scope: String,
         erasure: ErasureRecord,
     },
+    /// A source's event replaced an earlier one of its own. Exported
+    /// whatever has become of either: it holds two IDs.
+    Revision {
+        scope: String,
+        revision: RevisionRecord,
+    },
 }
 
 impl Change {
@@ -222,6 +228,7 @@ impl Change {
             Change::Verdict(verdict) => verdict.seq,
             Change::NameLink(link) => link.seq,
             Change::Erasure { erasure, .. } => erasure.seq,
+            Change::Revision { revision, .. } => revision.seq,
         }
     }
 }
@@ -576,7 +583,8 @@ pub struct ShownBead {
     pub content: ShownContent,
     /// The type a model gave the chunk, as a key of the vocabulary.
     pub type_key: Option<String>,
-    /// Whether it is current: nothing has replaced or withdrawn it.
+    /// Whether it is current: no arrow has replaced or withdrawn it, and
+    /// its source has sent no later version of its event.
     pub is_head: bool,
     /// The arrow by which it already replaced or withdrew one or two
     /// beads, if it did.
@@ -1018,7 +1026,8 @@ pub trait Store {
 
     /// Up to `limit` changes to `workspace` whose `seq` is greater than
     /// `after`, in `seq` order: live events with their chunks, reads of
-    /// live events, and erasures. `scope` narrows to one scope. Rows commit
+    /// live events, erasures, and what a source revised. `scope` narrows
+    /// to one scope. Rows commit
     /// in `seq` order within a workspace, so paging from the last `seq`
     /// returned misses nothing.
     fn export(

@@ -59,7 +59,10 @@ judge's seven-day window: only the `revision_of` and `reply_to` their
 sources name bring the two messages together (rubric revision 5). Some of
 the messages carry an expected type too. The runs recorded below had the
 first 15 threads and 26 pairs, until J16 was added for the second run of
-revision 4; none has J17 or J18 yet.
+revision 4; none has J17 or J18 yet. Since a source's own revision ends
+the earlier version without a judge, J17 scores that the judge, shown the
+earlier report as no longer current, ends nothing there and opens no
+dispute with it.
 
 **Three long threads**, J19 to J21, are 63 messages and 19 pairs. In a
 short thread every relationship lies between neighbours, so those threads

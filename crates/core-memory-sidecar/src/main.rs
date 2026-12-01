@@ -106,9 +106,9 @@ enum Command {
     },
     /// Write what is stored as JSON Lines records, workspace by workspace,
     /// each in the order it was committed: events with their chunks, what
-    /// a model read in them, what a judge said of how they relate, and
-    /// erasures. With --scope, of what a judge said only what names no
-    /// bead of another scope.
+    /// a model read in them, what a judge said of how they relate, what a
+    /// source revised, and erasures. With --scope, of what a judge said
+    /// only what names no bead of another scope.
     Export {
         /// Only this workspace.
         #[arg(long, allow_hyphen_values = true)]
@@ -141,7 +141,8 @@ enum Command {
         /// Only this scope. Repeat it for more. Without it, every scope.
         #[arg(long = "scope", allow_hyphen_values = true)]
         scopes: Vec<String>,
-        /// Most matches, from 1 to 50.
+        /// Most matches, from 1 to 50. One that is no longer current gives
+        /// its place to what replaced it, or to the next match
         #[arg(long, default_value_t = RECALL_DEFAULT_LIMIT)]
         limit: u32,
         /// Steps to take along the judge's arrows from each match, from 0
@@ -877,6 +878,9 @@ fn export(
                     Change::Verdict(verdict) => vec![Record::verdict(*verdict)],
                     Change::NameLink(link) => vec![Record::name_link(*link)],
                     Change::Erasure { scope, erasure } => vec![Record::erasure(scope, erasure)],
+                    Change::Revision { scope, revision } => {
+                        vec![Record::revision(scope, revision)]
+                    }
                 };
                 for record in records {
                     *counts.entry(record_kind(&record)).or_default() += 1;
@@ -984,6 +988,7 @@ fn record_kind(record: &Record) -> &'static str {
         RecordKind::Verdict => "verdicts",
         RecordKind::NameLink => "name_links",
         RecordKind::Erasure => "erasures",
+        RecordKind::Revision => "revisions",
     }
 }
 

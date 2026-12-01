@@ -213,8 +213,10 @@ table events
   trigger events_no_delete BEFORE DELETE FOR EACH ROW EXECUTE FUNCTION core_memory.refuse_change()
   trigger events_no_truncate BEFORE TRUNCATE FOR EACH STATEMENT EXECUTE FUNCTION core_memory.refuse_change()
   trigger events_only_erase BEFORE UPDATE FOR EACH ROW EXECUTE FUNCTION core_memory.events_only_erase()
+  index events_edits_idx (scope, ((source_ns || ''::text) || external_id), time_at, seq) partial
   index events_key_idx (scope, source_ns, external_id) partial
   primary key events_pkey (event_id)
+  index events_revision_of_idx (scope, (info #>> '{structure,revision_of,external_id}'::text[])) partial
   index events_scope_order_idx (scope, seq)
   unique events_workspace_id_seq_key (workspace_id, seq)
 
@@ -327,6 +329,22 @@ table pins
   trigger pins_fixed BEFORE DELETE OR UPDATE FOR EACH ROW EXECUTE FUNCTION core_memory.refuse_change()
   trigger pins_no_truncate BEFORE TRUNCATE FOR EACH STATEMENT EXECUTE FUNCTION core_memory.refuse_change()
   primary key pins_pkey (kind, id, rev)
+
+table revisions
+  workspace_id text not null
+  seq bigint not null
+  scope text not null
+  event_id uuid not null
+  revises uuid not null
+  created_at timestamp with time zone not null
+  may: engine select insert
+  row security: on; policies: engine (all to core_memory_engine)
+  trigger revisions_fixed BEFORE DELETE OR UPDATE FOR EACH ROW EXECUTE FUNCTION core_memory.refuse_change()
+  trigger revisions_no_truncate BEFORE TRUNCATE FOR EACH STATEMENT EXECUTE FUNCTION core_memory.refuse_change()
+  trigger revisions_shape BEFORE INSERT FOR EACH ROW EXECUTE FUNCTION core_memory.revisions_keep_their_shape()
+  index revisions_event_idx (event_id)
+  primary key revisions_pkey (workspace_id, seq)
+  unique revisions_revises_key (revises)
 
 table schema_migrations
   version integer not null
@@ -491,6 +509,15 @@ view links (reads as its reader)
   outward boolean
   may: no role
 
+view revised_beads (reads as its reader)
+  workspace_id text
+  seq bigint
+  bead_id uuid
+  scope text
+  revised_by uuid
+  stands_in uuid
+  may: no role
+
 function beads_only_erase() returns trigger
   runs as its caller; search_path=pg_catalog, pg_temp
   may call: no role
@@ -552,6 +579,9 @@ function name_links_within_their_chunks() returns trigger
   runs as its caller; search_path=pg_catalog, pg_temp
   may call: no role
 function refuse_change() returns trigger
+  runs as its caller; search_path=pg_catalog, pg_temp
+  may call: no role
+function revisions_keep_their_shape() returns trigger
   runs as its caller; search_path=pg_catalog, pg_temp
   may call: no role
 function revoke_destination(target_scope text, target_destination text) returns text

@@ -101,8 +101,11 @@ fn stand_in(request: &ModelRequest) -> Result<ModelResponse, TransportError> {
 /// whichever of them is the new one:
 ///
 /// - the pieces of one message are parts of one memory;
-/// - the record that says the deal closed takes the place of the one that
-///   says it is being negotiated;
+/// - the note that says it replaces the note before it takes that note's
+///   place. The record that says the deal closed is a later version of the
+///   one that says it is being negotiated, which its source replaced, so
+///   that one is shown as no longer current and the judge replaces
+///   nothing there;
 /// - the decision led to the reply that takes the work, and that reply to
 ///   the run of the tests;
 /// - the run of the tests describes the export the decision is about;
@@ -154,9 +157,9 @@ fn judge(request: &ModelRequest) -> Result<ModelResponse, TransportError> {
             // inverse of the other.
             let arrow = if memory["message"].is_string() && memory["message"] == other["message"] {
                 Some("same-memory")
-            } else if is("closed_won", "negotiation") && current {
+            } else if is("replaces the note", "No date on this one.") && current {
                 Some("repl")
-            } else if is("negotiation", "closed_won") && current {
+            } else if is("No date on this one.", "replaces the note") && current {
                 Some("repl-by")
             } else if is("Agreed", "phased cutover") || is("ledger_export", "Agreed") {
                 Some("cause-by")
@@ -257,8 +260,14 @@ fn exported_records_match_the_golden_file() {
         serde_json::from_value(json!({"at": "2026-10-21T00:00:00Z", "precision": "day"})).unwrap();
     w.accept(&dated);
 
-    // A note with no time of its own, ordered by when it was captured.
+    // A note with no time of its own, ordered by when it was captured,
+    // and one that a judge will say takes its place.
     w.accept(&note("undated", "No date on this one."));
+    w.clock.advance_millis(1_000);
+    w.accept(&note(
+        "undated-2",
+        "Nor on this one, which replaces the note before it.",
+    ));
 
     // A note that is erased after it was read. Its event, its chunk and
     // what was read in it leave the export, and an erasure record enters.
@@ -341,10 +350,11 @@ fn exported_records_match_the_golden_file() {
     assert_eq!((call.problem, call.stored), (None, 1));
 
     // A judge reads how the beads relate: the messages and the plan of one
-    // day together, then the records and the note stored days later, then
-    // the tool call beside the first. The replacement it gives of the two
-    // records changes what is current, so it is read a second time before
-    // it is written. Every pair it was shown is a verdict record, whatever
+    // day together, then the records and the notes stored days later, then
+    // the tool call beside the first. The earlier record is shown as no
+    // longer current, since its source replaced it. The replacement the
+    // judge gives of the two notes changes what is current, so it is read a
+    // second time before it is written. Every pair it was shown is a verdict record, whatever
     // it said, and what it made of them follows: a group, the arrows of
     // their relationships and one pair of names.
     w.clock.advance_millis(4_000);
@@ -364,7 +374,7 @@ fn exported_records_match_the_golden_file() {
         reads,
         [
             (false, 7, 0, 21),
-            (false, 3, 0, 3),
+            (false, 5, 0, 10),
             (true, 1, 1, 1),
             (false, 1, 7, 7)
         ]
@@ -394,6 +404,7 @@ fn exported_records_match_the_golden_file() {
             Change::Verdict(verdict) => vec![Record::verdict(*verdict)],
             Change::NameLink(link) => vec![Record::name_link(*link)],
             Change::Erasure { scope, erasure } => vec![Record::erasure(scope, erasure)],
+            Change::Revision { scope, revision } => vec![Record::revision(scope, revision)],
         };
         for mut record in records {
             // The two values the database gives are not pinned.
@@ -407,7 +418,7 @@ fn exported_records_match_the_golden_file() {
                 RecordBody::Edge(edge) => edge.call_id = no_call(),
                 RecordBody::Verdict(verdict) => verdict.call_id = no_call(),
                 RecordBody::NameLink(link) => link.call_id = no_call(),
-                RecordBody::Event(_) | RecordBody::Chunk(_) => {}
+                RecordBody::Event(_) | RecordBody::Chunk(_) | RecordBody::Revision(_) => {}
             }
             lines.push(serde_json::to_string(&record).unwrap());
         }
