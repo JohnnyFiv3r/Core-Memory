@@ -1,6 +1,7 @@
 """Can a history be recovered from memory? No model, no database, no network.
 
     recover.py <export.jsonl> --cases <cases.toml>
+    recover.py <export.jsonl> --journal <journal.toml>
     recover.py <export.jsonl> --pairs <pairs.json> [--hits <hits.json>]
                [--budgets 3,5,10] [--bands 5,48]
 
@@ -32,7 +33,12 @@ counts are printed, never text.
 the histories, and those it expects not to be are the controls.
 
 --pairs takes a list of {"id", "earlier", "later"}, with "kind": "control"
-for two statements that should not be related.
+for two statements that should not be related. A history of more than two
+statements is {"id", "statements": [...]}, in order: each statement and the
+one before it are a pair, and the history is also counted whole, as brought
+back when every earlier statement of it comes back from its last.
+
+--journal takes the working log's histories and controls, in the same way.
 
 --hits replaces the search with a real one. It maps a statement's
 `external_id` to the IDs a search for that statement's text returned, best
@@ -148,6 +154,33 @@ def cases_pairs(path):
     return pairs
 
 
+def journal_pairs(path):
+    with open(path, "rb") as f:
+        journal = tomllib.load(f)
+    entries = [{"id": h["id"], "statements": h["statements"], "reach": h.get("reach")}
+               for h in journal.get("history", [])]
+    entries += [{"id": c["id"], "earlier": c["a"], "later": c["b"], "kind": "control"}
+                for c in journal.get("control", [])]
+    return entries
+
+
+def spread(entries):
+    """The pairs of `entries`, and the histories given whole. A history of
+    several statements gives a pair for each statement and the one before
+    it."""
+    pairs, whole = [], []
+    for entry in entries:
+        if "statements" not in entry:
+            pairs.append(entry)
+            continue
+        named = entry["statements"]
+        whole.append({"id": entry["id"], "statements": list(named), "reach": entry.get("reach")})
+        for i, (earlier, later) in enumerate(zip(named, named[1:]), 1):
+            pairs.append({"id": entry["id"] if len(named) == 2 else f"{entry['id']}#{i}",
+                          "earlier": earlier, "later": later})
+    return pairs, whole
+
+
 def in_turn(first, second, count):
     """The first `count` of two lists taken in turn, each statement once."""
     got, seen = [], set()
@@ -165,7 +198,7 @@ WAYS = ("search", "near", "search and near", "arrows", "arrows, then search and 
 HEAD = "Search | Near in time | Search and near | Arrows | Arrows, then search and near"
 
 
-def report(store, pairs, hits, budgets, bands, scope):
+def report(store, pairs, whole, hits, budgets, bands, scope):
     w = [f"## {scope}\n"]
     known = [p for p in pairs if p["earlier"] in store.pos and p["later"] in store.pos]
     for p in known:
@@ -174,12 +207,12 @@ def report(store, pairs, hits, budgets, bands, scope):
     histories = [p for p in known if p.get("kind") != "control"]
     controls = [p for p in known if p.get("kind") == "control"]
     w.append(
-        f"{len(store.ids)} statements, {store.arrows} arrows between them. {len(histories)} histories and "
-        f"{len(controls)} controls; {len(pairs) - len(known)} pairs name a statement this scope does not hold.\n"
+        f"{len(store.ids)} statements, {store.arrows} arrows between them. {len(histories)} pairs and "
+        f"{len(controls)} controls; {len(pairs) - len(known)} name a statement this scope does not hold.\n"
     )
 
-    def brought_back(start, target, back):
-        """For each budget, which ways return `target` when started from `start`."""
+    def returned(start, back):
+        """What each way returns when started from `start`, best first."""
         side = (lambda x: store.pos[x] < store.pos[start]) if back else (lambda x: store.pos[x] > store.pos[start])
         near = sorted((x for x in store.ids if side(x)), key=lambda x: abs(store.pos[x] - store.pos[start]))
         search = [x for x in (hits[start] if hits is not None else store.ranked(start)) if x in store.pos and side(x)]
@@ -189,9 +222,12 @@ def report(store, pairs, hits, budgets, bands, scope):
         # Enough of the two in turn to fill what the arrows leave.
         turn = in_turn(near, search, budgets[-1] + len(arrows))
         both = arrows + [x for x in turn if x not in arrows]
-        return {b: {name: target in got[:b] for name, got in
-                    zip(WAYS, (search, near, turn, arrows, both))}
-                for b in budgets}
+        return dict(zip(WAYS, (search, near, turn, arrows, both)))
+
+    def brought_back(start, target, back):
+        """For each budget, which ways return `target` when started from `start`."""
+        got = returned(start, back)
+        return {b: {name: target in got[name][:b] for name in WAYS} for b in budgets}
 
     ways = WAYS
     for back, title in ((True, "Looking back from the later statement"), (False, "Looking forward from the earlier statement")):
@@ -207,7 +243,7 @@ def report(store, pairs, hits, budgets, bands, scope):
         if back and histories:
             top = budgets[-1]
             w.append(f"By how far apart the two are, at {top} allowed:\n")
-            w.append(f"| Statements apart | Histories | {HEAD} |")
+            w.append(f"| Statements apart | Pairs | {HEAD} |")
             w.append("|---|---|---|---|---|---|---|")
             edges = [0, *bands, None]
             for lo, hi in zip(edges, edges[1:]):
@@ -217,6 +253,46 @@ def report(store, pairs, hits, budgets, bands, scope):
                 w.append(f"| {name} | {len(mine)} | " + " | ".join(str(sum(g[top][n] for g in mine)) for n in ways) + " |")
             w.append("")
 
+    # A history given whole: from its last statement, does every earlier
+    # one come back, each way allowed the same number as before.
+    told = []
+    for h in whole:
+        if all(x in store.pos for x in h["statements"]) and len(h["statements"]) > 1:
+            told.append({**h, "statements": sorted(h["statements"], key=store.pos.get)})
+    if told:
+        counts = []
+        for h in told:
+            *earlier, last = h["statements"]
+            got = returned(last, True)
+            counts.append({b: {name: sum(x in got[name][:b] for x in earlier) for name in ways} for b in budgets})
+        owed = sum(len(h["statements"]) - 1 for h in told)
+        w.append("### Whole histories\n")
+        w.append(
+            f"From a history's last statement, every earlier statement of it was brought back, of {len(told)}. "
+            f"In brackets, the earlier statements brought back, of {owed}:\n"
+        )
+        w.append(f"| Statements allowed | {HEAD} |")
+        w.append("|---|---|---|---|---|---|")
+
+        def cell(rows, b, name):
+            all_of = sum(c[b][name] == len(h["statements"]) - 1 for h, c in rows)
+            return f"{all_of} ({sum(c[b][name] for _, c in rows)})"
+
+        rows = list(zip(told, counts))
+        for b in budgets:
+            w.append(f"| {b} | " + " | ".join(cell(rows, b, name) for name in ways) + " |")
+        w.append("")
+        reaches = [r for r in dict.fromkeys(h["reach"] for h in told) if r]
+        if reaches:
+            top = budgets[-1]
+            w.append(f"By how far a history reaches, at {top} allowed:\n")
+            w.append(f"| Reach | Histories | {HEAD} |")
+            w.append("|---|---|---|---|---|---|---|")
+            for reach in reaches:
+                mine = [(h, c) for h, c in rows if h["reach"] == reach]
+                w.append(f"| {reach} | {len(mine)} | " + " | ".join(cell(mine, top, name) for name in ways) + " |")
+            w.append("")
+
     # One step is an arrow between two statements a case says are not
     # related. Two steps may be right: both related to a third.
     for steps, name in ((1, "an arrow joins"), (2, "the arrows reach within two steps")):
@@ -224,7 +300,7 @@ def report(store, pairs, hits, budgets, bands, scope):
         w.append(f"**Controls {name}:** {len(joined)} of {len(controls)}"
                  + (": " + ", ".join(p["id"] for p in joined) if joined else "") + ".\n")
 
-    w.append("Each history: how far apart, steps along arrows (`-` when more than two), place in the search.\n")
+    w.append("Each pair: how far apart, steps along arrows (`-` when more than two), place in the search.\n")
     for p in histories:
         steps = store.reached(p["later"])
         step = next((str(i) for i, s in enumerate(steps, 1) if p["earlier"] in s), "-")
@@ -242,12 +318,13 @@ def main():
     ap.add_argument("export")
     ap.add_argument("--cases")
     ap.add_argument("--pairs")
+    ap.add_argument("--journal")
     ap.add_argument("--hits")
     ap.add_argument("--budgets", default="3,5,10")
     ap.add_argument("--bands", default="5,48")
     args = ap.parse_args()
-    if bool(args.cases) == bool(args.pairs):
-        sys.exit("recover.py: give --cases or --pairs, one of them")
+    if sum(map(bool, (args.cases, args.pairs, args.journal))) != 1:
+        sys.exit("recover.py: give --cases, --journal or --pairs, one of them")
     records = []
     with open(args.export, encoding="utf-8") as f:
         for line in f:
@@ -258,10 +335,13 @@ def main():
             if isinstance(value, dict) and "record_kind" in value:
                 records.append(value)
     if args.cases:
-        pairs = cases_pairs(args.cases)
+        entries = cases_pairs(args.cases)
+    elif args.journal:
+        entries = journal_pairs(args.journal)
     else:
         with open(args.pairs, encoding="utf-8") as f:
-            pairs = json.load(f)
+            entries = json.load(f)
+    pairs, whole = spread(entries)
     hits = None
     if args.hits:
         with open(args.hits, encoding="utf-8") as f:
@@ -272,7 +352,7 @@ def main():
     print("# Recovering a history\n")
     print("Search: " + ("the ranking given with --hits." if hits is not None else "a word ranking computed from the export's text.") + "\n")
     for scope in scopes:
-        print(report(Store(records, scope), [dict(p) for p in pairs], hits, budgets, bands, scope))
+        print(report(Store(records, scope), [dict(p) for p in pairs], whole, hits, budgets, bands, scope))
 
 
 if __name__ == "__main__":

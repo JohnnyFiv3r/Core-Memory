@@ -8,10 +8,14 @@ import json
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
-RECOVER = Path(__file__).resolve().parent / "recover.py"
+HERE = Path(__file__).resolve().parent
+RECOVER = HERE / "recover.py"
+JOURNAL = HERE / "journal.toml"
+TO_EVENTS = HERE / "journal_to_events.py"
 
 # Twelve statements. The plan is made in s1 and dropped in s12, in other
 # words; s2 repeats s12's words and has nothing to do with it; s11 is the
@@ -47,7 +51,7 @@ def export(arrows=(), groups=(), scope="demo"):
     return records
 
 
-def run(records, pairs=None, cases=None, hits=None, extra=()):
+def run(records, pairs=None, cases=None, hits=None, extra=(), journal=None):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         (tmp / "export.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
@@ -61,6 +65,8 @@ def run(records, pairs=None, cases=None, hits=None, extra=()):
         if hits is not None:
             (tmp / "hits.json").write_text(json.dumps(hits), encoding="utf-8")
             args += ["--hits", str(tmp / "hits.json")]
+        if journal is not None:
+            args += ["--journal", str(journal)]
         return subprocess.run(args, capture_output=True, text=True, check=False)
 
 
@@ -68,11 +74,22 @@ def table(out, title):
     """The rows of the first table under `title`, as lists of cells."""
     rows = []
     for line in out.split(title, 1)[1].splitlines():
-        if line.startswith("|") and not line.startswith("|---") and not line.startswith("| Statements"):
+        if line.startswith("|---"):
+            rows.clear()  # the row above it was the heading
+        elif line.startswith("|"):
             rows.append([c.strip() for c in line.strip("|").split("|")])
         elif rows:
             break
     return rows
+
+
+def journal_events():
+    """The working log as events, by its own converter."""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "events.jsonl"
+        done = subprocess.run([sys.executable, "-I", str(TO_EVENTS), str(JOURNAL), "log", str(out)],
+                              capture_output=True, text=True, check=True)
+        return done.stdout, [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
 
 
 PLAN = [{"id": "plan", "earlier": "s1", "later": "s12"}]
@@ -130,7 +147,7 @@ class Recover(unittest.TestCase):
         pairs = PLAN + [{"id": "not-these", "earlier": "s2", "later": "s12", "kind": "control"}]
         out = run(export(arrows=[("s12", "s2")]), pairs=pairs).stdout
         self.assertIn("**Controls an arrow joins:** 1 of 1: not-these.", out)
-        self.assertIn("1 histories and 1 controls", out)
+        self.assertIn("1 pairs and 1 controls", out)
 
     def test_a_control_reached_through_a_third_statement_is_told_apart(self):
         pairs = PLAN + [{"id": "not-these", "earlier": "s2", "later": "s12", "kind": "control"}]
@@ -171,7 +188,7 @@ not = ["ends"]
 """
         out = run(export(arrows=[("s12", "s1")]), cases=cases).stdout
         # The third pair says only what the two are not, so it is neither.
-        self.assertIn("1 histories and 1 controls", out)
+        self.assertIn("1 pairs and 1 controls", out)
         self.assertIn("- T#1: s1 and s12, 11 apart, arrows 1", out)
 
     def test_bands_split_by_how_far_apart(self):
@@ -183,7 +200,106 @@ not = ["ends"]
     def test_it_asks_for_one_source_of_pairs(self):
         done = run(export())
         self.assertNotEqual(done.returncode, 0)
-        self.assertIn("give --cases or --pairs", done.stderr)
+        self.assertIn("give --cases, --journal or --pairs", done.stderr)
+
+    def test_a_history_of_three_is_whole_when_both_earlier_statements_come_back(self):
+        # s1, then s6, then s12. With an arrow at each step, s12 reaches s6
+        # in one and s1 in two.
+        plan = [{"id": "plan", "statements": ["s1", "s6", "s12"]}]
+        out = run(export(arrows=[("s12", "s6"), ("s6", "s1")]), pairs=plan).stdout
+        self.assertIn("2 pairs and 0 controls", out)
+        self.assertIn("- plan#1: s1 and s6, 5 apart, arrows 1", out)
+        self.assertIn("- plan#2: s6 and s12, 6 apart, arrows 1", out)
+        self.assertIn("was brought back, of 1. In brackets, the earlier statements brought back, of 2:", out)
+        rows = table(out, "### Whole histories")
+        # Nearness reaches s6 with ten allowed and never s1.
+        self.assertEqual(rows[0], ["3", "0 (0)", "0 (0)", "0 (0)", "1 (2)", "1 (2)"])
+        self.assertEqual(rows[2][:3], ["10", "0 (0)", "0 (1)"])
+        # With the second arrow missing, one of the two comes back.
+        out = run(export(arrows=[("s12", "s6")]), pairs=plan).stdout
+        self.assertEqual(table(out, "### Whole histories")[0][4], "0 (1)")
+
+    def test_a_history_of_two_given_whole_keeps_its_name_as_a_pair(self):
+        out = run(export(arrows=[("s12", "s1")]), pairs=[{"id": "plan", "statements": ["s12", "s1"]}]).stdout
+        self.assertIn("- plan: s1 and s12, 11 apart, arrows 1", out)
+        self.assertEqual(table(out, "### Whole histories")[0][4], "1 (1)")
+
+    def test_pairs_alone_give_no_table_of_whole_histories(self):
+        self.assertNotIn("Whole histories", run(export(arrows=[("s12", "s1")]), pairs=PLAN).stdout)
+
+
+class Journal(unittest.TestCase):
+    """The working log: that it says what its header says it does."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(JOURNAL, "rb") as f:
+            cls.journal = tomllib.load(f)
+        cls.ids = [said["id"] for sitting in cls.journal["sitting"] for said in sitting["said"]]
+        cls.pos = {x: i for i, x in enumerate(cls.ids)}
+
+    def test_statements_are_numbered_in_order(self):
+        self.assertEqual(self.ids, [f"j{n:03d}" for n in range(1, len(self.ids) + 1)])
+        days = [sitting["day"] for sitting in self.journal["sitting"]]
+        self.assertEqual(days, sorted(set(days)))
+
+    def test_every_history_lies_as_far_apart_as_it_says(self):
+        seen = set()
+        for h in self.journal["history"]:
+            self.assertNotIn(h["id"], seen)
+            seen.add(h["id"])
+            at = [self.pos[x] for x in h["statements"]]
+            self.assertEqual(at, sorted(at), h["id"])
+            steps = [b - a for a, b in zip(at, at[1:])]
+            self.assertTrue(steps, h["id"])
+            if h["reach"] == "near":
+                self.assertTrue(all(step <= 5 for step in steps), h["id"])
+            elif h["reach"] == "mid":
+                self.assertTrue(all(6 <= step <= 48 for step in steps), h["id"])
+            else:
+                self.assertEqual(h["reach"], "far", h["id"])
+                # Further than a window of 48 grown by a third, and no
+                # step in between: shown together sometimes proves little.
+                self.assertGreater(max(steps), 64, h["id"])
+                self.assertFalse([step for step in steps if 48 < step <= 64], h["id"])
+
+    def test_controls_name_two_statements_of_different_histories(self):
+        of = {x: h["id"] for h in self.journal["history"] for x in h["statements"]}
+        for c in self.journal["control"]:
+            self.assertLess(self.pos[c["a"]], self.pos[c["b"]], c["id"])
+            self.assertFalse(c["a"] in of and of.get(c["a"]) == of.get(c["b"]), c["id"])
+
+    def test_the_log_becomes_one_event_a_statement_in_seven_sessions(self):
+        said, events = journal_events()
+        self.assertEqual(said.strip(), f"{len(self.ids)} events")
+        self.assertEqual([e["external_id"] for e in events], self.ids)
+        times = [e["occurred_at"]["at"] for e in events]
+        self.assertEqual(times, sorted(set(times)))
+        self.assertEqual(len({e["structure"]["session"] for e in events}), len(self.journal["sitting"]))
+        self.assertEqual({(e["actor"]["id"], e["actor"]["role"]) for e in events},
+                         {("Maya", "user"), ("Kit", "assistant")})
+
+    def test_the_log_is_scored_with_no_judge_at_all(self):
+        # An export of the log as a store holds it before a judge reads it:
+        # events and their text, and no arrows.
+        _, events = journal_events()
+        records = []
+        for n, e in enumerate(events, 1):
+            records.append({"record_kind": "event", "event_id": f"e{n}", "seq": n, "time_at": e["occurred_at"]["at"],
+                            "key": {"scope": "log", "external_id": e["external_id"]}})
+            records.append({"record_kind": "chunk", "chunk_id": f"c{n}", "event_id": f"e{n}", "ordinal": 0,
+                            "text": e["content"]["text"]})
+        done = run(records, journal=JOURNAL)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        pairs = sum(len(h["statements"]) - 1 for h in self.journal["history"])
+        self.assertIn(f"{len(events)} statements, 0 arrows between them. {pairs} pairs and "
+                      f"{len(self.journal['control'])} controls; 0 name a statement", done.stdout)
+        self.assertIn(f"was brought back, of {len(self.journal['history'])}.", done.stdout)
+        # With no judge the arrows bring back nothing, and no control is joined.
+        self.assertEqual(table(done.stdout, "### Whole histories")[2][4], "0 (0)")
+        self.assertIn(f"**Controls an arrow joins:** 0 of {len(self.journal['control'])}.", done.stdout)
+        reach = {row[0]: row[1] for row in table(done.stdout, "By how far a history reaches")}
+        self.assertEqual(reach, {"far": "9", "mid": "5", "near": "3"})
 
 
 if __name__ == "__main__":
