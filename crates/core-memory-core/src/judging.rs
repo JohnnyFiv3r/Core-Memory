@@ -44,9 +44,10 @@ const READ_TOGETHER_WITHIN_MS: u64 = 302_400_000;
 const SPARE_PART: u32 = 3;
 
 /// How many beads a search looks for, further back than the window, for
-/// each new bead. The statement a new one changes or reports on is nearly
-/// always among the best two that share its words, where it shares any,
-/// and each one more is a bead that only looks alike, read on every read.
+/// each new bead. On the one log this was measured on, the best two for
+/// each held every far statement that a new one took up, and the best one
+/// alone missed some. Each one more is a bead that only looks alike, read
+/// on every read.
 const FOUND_PER_NEW: u32 = 2;
 
 /// A judge ready to run: its settings and its binding, validated.
@@ -170,6 +171,9 @@ pub struct JudgeReport {
     pub new_beads: u32,
     /// Beads shown beside them.
     pub window_beads: u32,
+    /// Of those, the beads a search found from further back than the
+    /// window.
+    pub found_beads: u32,
     /// New beads whose judgment was stored.
     pub judged: u32,
     pub verdicts: u32,
@@ -425,15 +429,19 @@ impl Engine {
         // nothing waits on it. A search that ran out of time found nothing,
         // and the read goes ahead without it.
         let found = match reading.held {
-            None if settings.max_found_beads > 0 => store.find_for_judgment(&JudgeFind {
-                workspace: &reading.batch.workspace,
-                new: &new,
-                destination: &judge.destination,
-                beyond: settings.max_window_beads,
-                within_ms: settings.window_ms,
-                per_bead: FOUND_PER_NEW,
-                limit: settings.max_found_beads,
-            })?,
+            None if settings.max_found_beads > 0 => {
+                let find = JudgeFind {
+                    workspace: &reading.batch.workspace,
+                    new: &new,
+                    destination: &judge.destination,
+                    beyond: settings.max_window_beads,
+                    within_ms: settings.window_ms,
+                    per_bead: FOUND_PER_NEW,
+                    limit: settings.max_found_beads,
+                };
+                // It writes nothing, so it may be asked again.
+                asked_again(|| store.find_for_judgment(&find))?
+            }
             _ => Vec::new(),
         };
         let window = match reading.held {
@@ -481,6 +489,7 @@ impl Engine {
             refused => return self.put_off(store, reading, &refused, &new, false, report),
         };
         report.window_beads = shown.window.len() as u32;
+        report.found_beads = shown.found as u32;
         // New beads that may not be shown are settled with the first call.
         let mut aside: Vec<WorkUpdate> = not_shown
             .iter()

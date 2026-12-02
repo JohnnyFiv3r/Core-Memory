@@ -1213,7 +1213,8 @@ A read's row names the two apart: `window_beads` are the beads chosen by
 time, which the next read's window opens from, and `found_beads` those a
 search found. Every bead shown beside a new one makes a pair with it and
 gets a verdict, a found bead as any other, and an arrow to a found bead is
-written or held as any other. A repair shows the found beads its first
+written or held as any other. The round's log line counts them
+(`found_beads`, part of `window_beads`). A repair shows the found beads its first
 call showed. A check is shown those of them that lay between its two
 statements, as it is the window's.
 

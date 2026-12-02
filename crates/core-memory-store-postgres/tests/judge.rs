@@ -2988,10 +2988,11 @@ fn a_read_is_shown_what_a_search_finds_further_back_beside_the_nearest() {
     assert_eq!(
         (
             report.window_beads as usize,
+            report.found_beads,
             report.verdicts as usize,
             report.chains
         ),
-        (listed.len() + 2, listed.len() + 2, 1)
+        (listed.len() + 2, 2, listed.len() + 2, 1)
     );
     assert_eq!(
         chain(&w),

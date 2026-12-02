@@ -1261,12 +1261,12 @@ pub trait Store {
     fn claim_judgment(&mut self, claim: &JudgeClaim) -> Result<Option<JudgeBatch>, StoreError>;
 
     /// Searches the workspace for beads that hold the words of the new
-    /// ones and lie further back than a window reaches: for each new bead
-    /// of text, the best `per_bead`, best first, the new beads taken in
-    /// turn. It reads and writes nothing else, holds no lock on the
-    /// workspace, and gives up on a search that runs past its time: a read
-    /// goes ahead without what was not found. What it returns is a list
-    /// of candidates. [`Store::permit_judgment`] decides which may be shown.
+    /// ones and lie further back than a window reaches: for each new
+    /// bead, the best `per_bead`, the best of each first. It writes
+    /// nothing, holds no lock on the workspace, and gives up on a search
+    /// that runs past its time: a read goes ahead without what was not
+    /// found. What it returns is a list of candidates.
+    /// [`Store::permit_judgment`] decides which may be shown.
     fn find_for_judgment(&mut self, find: &JudgeFind<'_>) -> Result<Vec<BeadId>, StoreError>;
 
     /// Decides which beads may be shown to a judge, and if any new bead

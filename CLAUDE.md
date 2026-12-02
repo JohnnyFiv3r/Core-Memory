@@ -223,8 +223,9 @@ are, and the judge decides how they relate.
   still time's to say.
 - A read is also shown a few beads that a search finds from further back
   than its window, for the words of the new ones. They are offered before
-  the permit, by a search that holds no lock on the workspace, and the
-  permit decides which are shown, by the rules of the window. They never
+  the permit, by a search that holds no lock on the workspace and stops
+  at the time one search may take, and the permit decides which are
+  shown, by the rules of the window. They never
   take the place of a bead of the window, and nothing of them changes how
   a bead of the window is written: the window's text is the same bytes
   with them as without. A judge is told that shared words are why they

@@ -792,6 +792,10 @@ impl PostgresStore {
         // Where the search starts: before the `beyond` beads nearest the
         // new ones, which a window shows. With no more than those before
         // them there is nothing further back, and nothing is searched.
+        // Beads of every kind and state are counted, so that what is read
+        // to find the place is `beyond` rows of an index and no more. A
+        // window may then reach further back than the search starts, and
+        // the permit leaves out what it already holds.
         let (at, seq) = match find.beyond.checked_sub(1) {
             None => (from, from_seq),
             Some(skipped) => {
@@ -800,7 +804,6 @@ impl PostgresStore {
                         "SELECT b.time_at, b.seq
                            FROM core_memory.beads AS b
                           WHERE b.workspace_id = $1 AND (b.time_at, b.seq) < ($2, $3)
-                            AND b.state = 'live' AND b.kind IN ('chunk', 'tool')
                           ORDER BY b.time_at DESC, b.seq DESC
                          OFFSET $4
                           LIMIT 1",
