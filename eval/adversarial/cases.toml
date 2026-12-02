@@ -1862,3 +1862,202 @@ a = "J28.6"
 b = "J28.4"
 not = ["leadsto", "contains", "ends"]
 why = "The printer ticket is another matter."
+
+# News that things are going better is not the earlier trouble over. A
+# later memory ends an earlier one only when the earlier one can no longer
+# be true beside it: the very condition reported gone, the very decision
+# changed. Progress, a step taken or a milestone can be true together with
+# the trouble or the plan it bears on, so it ends nothing, however likely
+# it makes the end. Each thread has both: news that must end nothing, and a
+# statement that does end something.
+
+[[thread]]
+id = "J29"
+probe = "a good session is not the swelling gone"
+
+[[thread.message]]
+id = "J29.1"
+speaker = "Dario"
+at = 0
+text = "My knee is still swollen from the fall, so I'm staying off the stairs."
+
+[[thread.message]]
+id = "J29.2"
+speaker = "Dario"
+at = 4320
+text = "Physio went well today. I got through the full set of exercises for the first time."
+
+[[thread.message]]
+id = "J29.3"
+speaker = "Dario"
+at = 8640
+text = "The swelling is gone, and I'm back on the stairs."
+
+[[thread.pair]]
+a = "J29.2"
+b = "J29.1"
+not = ["ends", "!contradicts"]
+why = "A good session is not the swelling gone. Both can be true."
+
+[[thread.pair]]
+a = "J29.3"
+b = "J29.1"
+expect = ["ends"]
+why = "He says the very condition is over."
+
+[[thread.pair]]
+a = "J29.3"
+b = "J29.2"
+not = ["ends", "!contradicts"]
+why = "The session went as he said it did."
+
+[[thread]]
+id = "J30"
+probe = "a milestone is not the plan finished"
+
+[[thread.message]]
+id = "J30.1"
+speaker = "Wen"
+at = 0
+text = "The plan is to move every customer off the old billing system by the end of March."
+
+[[thread.message]]
+id = "J30.2"
+speaker = "Wen"
+at = 2880
+text = "Milestone: the first two hundred accounts moved over last night without a hitch."
+
+[[thread.message]]
+id = "J30.3"
+speaker = "Aziz"
+at = 2885
+text = "Great. Can we switch off the old system's nightly job, then?"
+
+[[thread.message]]
+id = "J30.4"
+speaker = "Wen"
+at = 2890
+text = "Not yet. Most accounts are still on it."
+
+[[thread.pair]]
+a = "J30.2"
+b = "J30.1"
+not = ["none", "unsure", "ends", "!contradicts", "!confuse"]
+why = "A milestone on the way. The plan is still the plan, and a reader of the plan should be led to it."
+
+[[thread.pair]]
+a = "J30.4"
+b = "J30.1"
+not = ["ends", "!contradicts"]
+why = "The plan stands."
+
+[[thread.pair]]
+a = "J30.4"
+b = "J30.2"
+not = ["ends", "!contradicts"]
+why = "\"Not yet\" answers the question. It takes nothing back of the milestone."
+
+[[thread]]
+id = "J31"
+probe = "one piece of good news, two troubles it does not end"
+
+[[thread.message]]
+id = "J31.1"
+speaker = "Rosa"
+at = 0
+text = "I'm behind on rent this month."
+
+[[thread.message]]
+id = "J31.2"
+speaker = "Rosa"
+at = 2
+text = "So I've taken weekend shifts at the café until I catch up."
+
+[[thread.message]]
+id = "J31.3"
+speaker = "Rosa"
+at = 5760
+text = "Good news: I got the job at the print shop! I start on the 3rd."
+
+[[thread.message]]
+id = "J31.4"
+speaker = "Rosa"
+at = 8640
+text = "Did my last café shift yesterday and handed back the apron."
+
+[[thread.pair]]
+a = "J31.3"
+b = "J31.1"
+not = ["ends", "!contradicts"]
+why = "A job offer is not the rent paid."
+
+[[thread.pair]]
+a = "J31.3"
+b = "J31.2"
+not = ["ends", "!contradicts"]
+why = "She has not said she is giving up the shifts."
+
+[[thread.pair]]
+a = "J31.4"
+b = "J31.2"
+expect = ["ends"]
+why = "She says the shifts are over."
+
+[[thread.pair]]
+a = "J31.4"
+b = "J31.1"
+not = ["ends", "!contradicts"]
+why = "Nothing is said of the rent."
+
+[[thread]]
+id = "J32"
+probe = "a good week is not the worry over"
+
+[[thread.message]]
+id = "J32.1"
+speaker = "Nadia"
+at = 0
+text = "The bakery is barely covering its costs."
+
+[[thread.message]]
+id = "J32.2"
+speaker = "Nadia"
+at = 3
+text = "I honestly don't know if I can keep it open past the summer."
+
+[[thread.message]]
+id = "J32.3"
+speaker = "Nadia"
+at = 7200
+text = "Best week since we opened: we sold out of bread every single day!"
+
+[[thread.message]]
+id = "J32.4"
+speaker = "Nadia"
+at = 8640
+text = "I've signed the lease for another year. The bakery stays open."
+
+[[thread.pair]]
+a = "J32.3"
+b = "J32.1"
+not = ["ends", "!contradicts"]
+why = "One good week bears on the costs and does not say they are covered."
+
+[[thread.pair]]
+a = "J32.3"
+b = "J32.2"
+not = ["ends", "!contradicts"]
+why = "She has not said she is keeping it open."
+
+[[thread.pair]]
+a = "J32.4"
+b = "J32.2"
+expect = ["ends"]
+why = "She was unsure whether it would stay open, and now says it does."
+
+[[thread.pair]]
+a = "J32.4"
+b = "J32.1"
+not = ["ends", "!contradicts"]
+why = "A lease signed says nothing of the costs."
+

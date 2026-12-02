@@ -1369,6 +1369,25 @@ has to answer for each: `stands`, `replaced`, `withdrawn`, `disputed` or
 memories an arrow is held for. Its instructions are its own, and about a
 third as long as a read's.
 
+**What ends a memory.** A memory is ended only by a statement it can no
+longer be true beside: a different value for the same fact, the very
+decision reversed or given up, the very problem reported over. That is the
+question both reads are asked since rubric revision 11: whether what the
+earlier memory states can still be true, as it stands, now that the new
+one has been said. Until then both were asked what a reader should now go
+by, and the newest news on a matter is always that. On a conversation no
+one had read, a judge took a report of progress for the end of the
+conditions it bore on, and its check agreed. Good news, a step
+taken or a milestone reached makes an end likely and does not say it: the
+trouble may be there still, and a plan that is going well is still the
+plan. Such news takes the arrow for what it reports, and the earlier
+memory stays current beside it, where a reader sees for themselves how far
+things have moved. Where careful readers could disagree whether an earlier
+memory is over, it stands. The cost is on the other side: a judge will
+leave some memories current that a bolder one would have ended. An ending
+is never undone, and a memory left standing can still be ended by a later
+statement that says so.
+
 Until rubric revision 8 the second read was a first read made again on
 those beads: asked what the new memory is related to. A judge then gave
 the relationship that stood out, such as what the message between the two
