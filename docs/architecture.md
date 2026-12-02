@@ -530,6 +530,11 @@ each one it applies and refuses a database whose history differs.
 and 2.6.0 released migrations 6 and 7. 2.6.1 and 2.6.2 added none. A database
 created by a build from before 2.0.0 must be recreated, not migrated.
 
+Migration 8, not yet released, adds one column, `judge_reads.found_beads`:
+the beads a search found for a read, kept beside the beads its window
+chose by time (see [A judge read](#a-judge-read)). Rows written before it
+found none and say so. Nothing else a host sees changes.
+
 Migration 7 lets a contradiction wait for its check. It changes the
 primary key and two checks of `pending_chains`, which now holds a row for
 each kind of arrow a statement waits with, and the check that ties a
@@ -1163,6 +1168,55 @@ new bead: that happens when beads stored before there was a judge are
 queued after later ones were read beside them. A pair the limits kept out
 of every window was never shown, and nothing is recorded for it.
 
+**What a search finds.** The beads nearest in time are not always the ones
+a new bead is about. A statement that changes a decision made months
+before, or reports on a plan from another session, is read without it once
+more than a window's worth of beads lie between: the two are never
+related, and the earlier one is never marked as ended. A search finds such
+a bead for nothing, since the later statement mostly uses its words. What
+a search cannot say is that the earlier one no longer stands. So a read is
+shown both: the window, and a few beads a search finds from further back.
+
+Before the permit, the engine searches the workspace for each new bead's
+words: the first 2,000 characters of a chunk, or what a model wrote of a
+tool call. It is the search by words of [recall](#recall), where a bead
+matches if it holds any of the words and the rarer the words it holds the
+better it ranks, confined to the scopes the judge may be shown and to the
+beads older than the `max_window_beads` nearest before the new ones, and
+no further back than `window_ms` where that is set. The best two for each
+new bead are offered, the best of each first, up to `max_found_beads` (12;
+nought turns the search off). The search holds no lock on the workspace
+and writes nothing, and each runs under the time one search of a recall
+may take. On a store grown so large that a search runs past it, the
+looking ends there and the read goes ahead with what was found so far.
+
+What is offered is not yet shown. The permit decides, under the lock, as
+it does for the window: a found bead is shown only while its scope is
+active and has granted the destination, is not waiting to be judged
+itself, has not been read by this judge with every new bead, and is from
+before the new beads. It is taken after the window is chosen and never in
+the place of a bead of it: the window is what it would be with no search,
+and found beads fill only what `max_window_bytes` leaves.
+
+The judge is shown them in a list of their own, `earlier`, after the
+others, under the handles that follow the window's, and is told why they
+are there: a search found a new bead's words in them, which is no reason
+to relate the two, and most have nothing to do with it. What was found
+changes from one read to the next, so nothing of it may change how a bead
+of the window is written: the text of the window is the same bytes with
+found beads as without, and a provider that kept it finds it again.
+Handles for a thread, a session or an author that only found beads have
+are numbered after the others, and a bead of the window is not told that
+it replies to a found one.
+
+A read's row names the two apart: `window_beads` are the beads chosen by
+time, which the next read's window opens from, and `found_beads` those a
+search found. Every bead shown beside a new one makes a pair with it and
+gets a verdict, a found bead as any other, and an arrow to a found bead is
+written or held as any other. A repair shows the found beads its first
+call showed. A check is shown those of them that lay between its two
+statements, as it is the window's.
+
 Each bead is decided on its own: it is shown only while its scope is active
 and has granted the judge's destination. The permit locks the workspace,
 reads the text and writes the receipt, as it does for any other model call
@@ -1176,7 +1230,8 @@ arrows' source, each decided on its own: one that may no longer be shown
 is left out.
 
 **How a bead is shown.** Each bead has a handle: `B1`, `B2`, ... for the
-window and `N1`, `N2`, ... for the new beads. The beads are written as one
+window and what a search found, and `N1`, `N2`, ... for the new beads. The
+beads of the window and the new ones are written as one
 list in the order of their times, the new ones among the others, so that
 the judge reads what happened in the order it happened: a new bead that
 arrived late stands where its time puts it, before the stored beads that

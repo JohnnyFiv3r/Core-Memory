@@ -221,6 +221,14 @@ are, and the judge decides how they relate.
   shows fewer of the nearest than the number, and never more bytes than
   its limit. Only its length is chosen this way: which beads are near is
   still time's to say.
+- A read is also shown a few beads that a search finds from further back
+  than its window, for the words of the new ones. They are offered before
+  the permit, by a search that holds no lock on the workspace, and the
+  permit decides which are shown, by the rules of the window. They never
+  take the place of a bead of the window, and nothing of them changes how
+  a bead of the window is written: the window's text is the same bytes
+  with them as without. A judge is told that shared words are why they
+  are shown and no reason to relate them.
 - A group is one memory, and `same-memory` joins: beads joined by it,
   directly or through one another, are one group, with the group any of
   them already belongs to. Two groups already recorded are never made one.

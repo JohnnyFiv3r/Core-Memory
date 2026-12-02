@@ -477,6 +477,7 @@ binding = "small"
 # window_ms = 604800000      # not set by default: also leave out any written further off than this
 # max_window_bytes = 64000   # most bytes of their text, in all
 # max_conflict_beads = 6     # most memories of open disputes, taken first
+# max_found_beads = 12       # most memories from further back that a search finds for the new ones; 0 turns it off
 # max_new_beads = 8          # new memories in one read
 # second_read = true         # check a replacement or a contradiction before it is written
 # check_after_ms = 86400000  # how long that check waits, so it can be shown what was said meanwhile
@@ -509,6 +510,20 @@ hours. In a slow one they reach back as far as it takes, and every new
 memory is then worth a judge's call, where one with nothing near it in
 time used to be settled without one. Set `window_ms` to leave out what is
 older than that, as every version before 2.6 did at seven days.
+
+Nearness in time is not always what matters. A statement that changes a
+decision from another session is read without that decision once more than
+a list's worth of memories lie between, so the two are never related and
+the old decision is never marked as over. For each new memory the engine
+therefore searches further back than the list reaches for memories that
+hold its words, and shows the judge the best of them, up to
+`max_found_beads` in all, in a list of their own after the others. They
+never take the place of a near memory, and they add little: a dozen
+memories beside 48 or more. The judge is told that shared words are why
+they are shown and no reason to relate them. The search asks no model and
+costs nothing but the database's time; on a store so large that it runs
+past the time [a search may take](#recalling), the read goes ahead without
+it. Set `max_found_beads = 0` for a judge that is shown only what is near.
 
 The judge needs each scope's consent to its destination, as a reader does,
 and `core-memory read run`, `read status`, `read queue` and `serve` work for
@@ -1263,6 +1278,11 @@ view, column or function, and takes a moment on a store of any size. From
 then on a verdict of a second read says whether a memory still stands, as
 [Judging how memories relate](#judging-how-memories-relate) describes:
 `none` there is the check's answer that it does.
+
+Migration 8, in the next release, adds one column, `found_beads`, to the
+`judge_reads` table: the memories a search found for a read, beside those
+chosen by time. It takes a moment on a store of any size and changes
+nothing else a host reads or calls.
 
 The engine turns PostgreSQL's just-in-time compiler off for its own
 sessions (`SET jit = off`). On a server that has it on, which is the

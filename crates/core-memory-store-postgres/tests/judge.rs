@@ -3395,19 +3395,28 @@ fn version_8_adds_what_a_search_found_to_a_judges_read_and_nothing_else_a_host_s
             .map(|line| line.split(' ').take(3).collect::<Vec<_>>().join(" "))
             .collect()
     };
-    // Nothing that was there has changed, and one column is new, with
-    // the rule that it is never null.
+    // Nothing that was there has changed, and one column is new. That it
+    // is never null is part of the column, and PostgreSQL 18 lists it as
+    // a rule of its own as well.
     assert_eq!(
         named(before.iter().filter(|line| !after.contains(line)).collect()),
         Vec::<String>::new()
     );
-    assert_eq!(
-        named(after.iter().filter(|line| !before.contains(line)).collect()),
-        [
-            "column judge_reads.found_beads uuid[]",
-            "constraint judge_reads judge_reads_found_beads_not_null",
-        ]
-    );
+    let added: Vec<String> = named(after.iter().filter(|line| !before.contains(line)).collect())
+        .into_iter()
+        .filter(|line| line != "constraint judge_reads judge_reads_found_beads_not_null")
+        .collect();
+    assert_eq!(added, ["column judge_reads.found_beads uuid[]"]);
+    let never_null: bool = client
+        .query_one(
+            "SELECT a.attnotnull FROM pg_catalog.pg_attribute AS a
+              WHERE a.attrelid = 'core_memory.judge_reads'::regclass
+                AND a.attname = 'found_beads'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(never_null);
 }
 
 /// `event` with its source naming the event `of` as what it is a revision
