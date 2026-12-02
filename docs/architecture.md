@@ -1388,6 +1388,21 @@ leave some memories current that a bolder one would have ended. An ending
 is never undone, and a memory left standing can still be ended by a later
 statement that says so.
 
+An ending is not reasoned out either (rubric revision 12). The later
+memory has to speak of the very thing the earlier one states, by name or
+by pointing back at it in few words, and say what has become of it.
+Revision 11 was not enough for this, on the judge that had shown the
+fault or on ours. Someone who had twice said they were still looking for
+premises was later asked what they liked about running the business, and
+answered. Both reads took the earlier statements as replaced, and
+reasonably: the two cannot both be true. But nobody had said how the
+looking came out. The answer took a state of affairs for granted, and
+the end of the search was the judge's own conclusion. Where a judge gets
+from a memory to the end of another only by reasoning to something the
+memory does not mention, nothing is ended. The two are related for what
+was said, or put in dispute if they cannot both hold, and both stay
+current.
+
 Until rubric revision 8 the second read was a first read made again on
 those beads: asked what the new memory is related to. A judge then gave
 the relationship that stood out, such as what the message between the two

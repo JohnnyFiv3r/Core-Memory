@@ -90,7 +90,17 @@ use crate::store::{
 /// can still be true as it stands, say that news of progress in either
 /// direction ends nothing, and leave standing what careful readers could
 /// disagree about.
-pub const RUBRIC_REV: u32 = 11;
+/// Revision 12: an ending needs the later memory to speak of the very
+/// thing the earlier one states. Revision 11 was not enough, on the judge
+/// that showed the fault or on ours: someone who had said they were still
+/// looking for premises was later asked what they liked about running
+/// the business, and answered. Both reads took the earlier statements as
+/// replaced, since the two cannot both be true. But nobody had said how
+/// the looking came out, and the conclusion was the judge's own. Where an
+/// ending is reached only by reasoning from what a memory says to
+/// something it does not mention, nothing is ended: the two are related
+/// for what was said, or put in dispute if they cannot both hold.
+pub const RUBRIC_REV: u32 = 12;
 /// Revision of the reply validator. Part of every binding revision.
 /// Revision 3 reads arrows, whatever their case.
 /// Revision 4: a name is found loosely as a reader's quote is (reader
@@ -187,6 +197,7 @@ For each development that a new memory is part of, find the other memory and che
 - Whether it happened. A plan, an offer, a wish, a promise or a "maybe" is not the thing done, and agreeing to do something is not doing it. An arrow that says something was done, or came about, needs a memory that says so.
 - Whether it is one particular thing: the same person, project, purchase, event or decision, and not only the same subject.
 - Whether it still stands. A report of how a plan, a goal or a problem is going, well or badly, says more of it and ends nothing: a plan that is going well is still the plan, and a trouble that is easing is not a trouble gone. An earlier memory is ended only by one it can no longer be true beside: the plan changed or given up, the problem itself reported over.
+- Whether the later one speaks of it. An arrow that ends a memory needs the later memory to speak of the very thing the earlier one states, by name or by pointing back at it in few words ("it", "that", "in that case"), and to say what has become of it. If you get from the later memory to the end of the earlier one only by reasoning ("she is writing from Lisbon, so the visa must have come through"), the conclusion is yours and not the memory's: nobody has said how the earlier matter came out. Then nothing is ended. Relate the two for what the later one does say, and if they cannot both be true, give "!contradicts".
 Then give the two every arrow that says what they establish, and none that says more. Named from the later memory's side, an arrow is usually:
 - The later one takes the earlier up as its reason: "cause-by". As what had to be so first: "enabled-by". As where its fact came from: "source". It only refers back to it: "see".
 - It carries the earlier plan or request out: "implem". Says more of the plan, or reports how it is going: "pt-of" or "attr-of". Changes it: "repl". Drops it: "withdraws". Answers a question that waited: "answers".
@@ -292,6 +303,7 @@ Before you give any answer but "stands", check:
 - Whether it is one particular thing: the same plan, decision, fact, date or fault, and not only the same subject. More said of a thing, or the same said of another thing, changes nothing.
 - Whether both can be true. Set the two side by side. If someone could say the earlier one and then the new one without taking anything back, the earlier one stands. Good news, a step taken, a first success or a milestone reached makes it likely that an earlier trouble, worry or state is over, and likely is not enough: the trouble may be there still, and a plan that is going well is still the plan. A statement that adds to another, qualifies it, or weighs the same facts differently changes nothing either.
 - Whether it has been said. A change that is only proposed, asked for or wished for has not been made, and what it would change still stands.
+- Whether the new memory speaks of it. To end an earlier memory, the new one has to speak of the very thing the earlier one states, by name or by pointing back at it in few words ("it", "that", "in that case"), and say what has become of it. If you get from the new memory to the end of the earlier one only by reasoning ("she is writing from Lisbon, so the visa must have come through"), the conclusion is yours and not the memory's, and nothing is ended: nobody has said how the earlier matter came out. If the two then cannot both be true, they are "disputed". Otherwise the earlier one stands.
 Where careful readers could disagree whether the earlier memory is over, it is not over: it stands.
 
 A memory with "current": false stands or not as any other does: answer for what it states.
@@ -4547,7 +4559,7 @@ mod tests {
         // revision it belongs to.
         assert_eq!(
             rev.to_string(),
-            "f53c5f4ea12561d4e0aee726ba00f5a60b016e35c0f8d44d30970c996fa721a8"
+            "e51403939effa4f5e36cc9024e55c85e37bf0001bb79eee4ba913fd9537697bf"
         );
         // A judge and a reader on one binding are different readers.
         assert_ne!(rev, crate::read::binding_rev(&binding).unwrap());
