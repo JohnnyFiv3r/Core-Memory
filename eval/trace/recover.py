@@ -1,0 +1,257 @@
+"""Can a history be recovered from memory? No model, no database, no network.
+
+    recover.py <export.jsonl> --cases <cases.toml>
+    recover.py <export.jsonl> --pairs <pairs.json> [--hits <hits.json>]
+               [--budgets 3,5,10] [--bands 5,48]
+
+A pair is two statements of one history: a later one that changes, settles,
+carries out or reports on an earlier one. Starting from one of the two, this
+asks whether the other is brought back, three ways, each allowed the same
+number of statements:
+
+  search    the statements whose words are most like the starting one's
+  near      the statements next to it in time
+  arrows    the statements a judge related to it, one step away and then two
+
+and a fourth, `arrows then search`, which is how a caller uses the engine:
+what the arrows give, filled up from the search.
+
+Search and nearness need no judge, so they are what a judge's arrows have to
+beat. It looks back from the later statement, at earlier ones only, and
+forward from the earlier statement, at later ones only, so no way spends its
+allowance on the wrong side.
+
+The export is `core-memory export` of a store a judge has read. Statements
+are named by the `external_id` their source gave them, and only IDs and
+counts are printed, never text.
+
+--cases takes the hard cases' pairs: those a case expects to be related are
+the histories, and those it expects not to be are the controls.
+
+--pairs takes a list of {"id", "earlier", "later"}, with "kind": "control"
+for two statements that should not be related.
+
+--hits replaces the search with a real one. It maps a statement's
+`external_id` to the IDs a search for that statement's text returned, best
+first: {"D5:4": ["D3:1", "D4:9"]}. Without it the search is a standard word
+ranking (BM25, with light stemming) over the export's own text.
+"""
+
+import argparse
+import collections
+import json
+import math
+import re
+import sys
+import tomllib
+
+# An answer that says two statements are not related.
+UNRELATED = {"none", "unsure"}
+STOP = set(
+    "a an the and or but if of to in on at for with from by is are was were be been am i you he she it "
+    "we they me my your his her our their this that these those do does did have has had not no so as "
+    "just really very too also can will would could should what when where who how why about up out "
+    "there here then than them some any all".split()
+)
+
+
+def stem(word):
+    for suffix in ("ingly", "edly", "ing", "ies", "ied", "ed", "es", "ly", "s"):
+        if len(word) > len(suffix) + 2 and word.endswith(suffix):
+            return word[: -len(suffix)] + ("y" if suffix in ("ies", "ied") else "")
+    return word
+
+
+def words(text):
+    return [stem(w) for w in re.findall(r"[a-z0-9']+", text.lower()) if w not in STOP]
+
+
+class Store:
+    """One scope of an export: its statements in time order, their text, and
+    the judge's arrows as a graph over statements and groups."""
+
+    def __init__(self, records, scope):
+        events = [r for r in records if r["record_kind"] == "event" and r["key"]["scope"] == scope]
+        events.sort(key=lambda r: (r.get("time_at") or "", r["seq"]))
+        self.ids = [r["key"]["external_id"] for r in events]
+        self.pos = {x: i for i, x in enumerate(self.ids)}
+        by_event = {r["event_id"]: r["key"]["external_id"] for r in events}
+        # A chunk's bead has the chunk's ID; a tool call's has its event's.
+        bead = dict(by_event)
+        text = collections.defaultdict(list)
+        for r in records:
+            if r["record_kind"] == "chunk" and r["event_id"] in by_event:
+                bead[r["chunk_id"]] = by_event[r["event_id"]]
+                text[by_event[r["event_id"]]].append((r["ordinal"], r.get("text", "")))
+        self.docs = {x: words(" ".join(t for _, t in sorted(text[x]))) for x in self.ids}
+        groups = {r["bead_id"] for r in records if r["record_kind"] == "bead" and r.get("bead_kind") == "group"}
+        self.next = collections.defaultdict(set)
+        self.arrows = 0
+        for r in records:
+            if r["record_kind"] != "edge":
+                continue
+            ends = [bead.get(b) or (("group", b) if b in groups else None) for b in (r["from_bead"], r["to_bead"])]
+            if None in ends or ends[0] == ends[1]:
+                continue
+            self.arrows += 1
+            self.next[ends[0]].add(ends[1])
+            self.next[ends[1]].add(ends[0])
+        self.df = collections.Counter(w for d in self.docs.values() for w in set(d))
+        self.mean = sum(len(d) for d in self.docs.values()) / max(len(self.docs), 1)
+
+    def reached(self, start):
+        """The statements one step from `start` along arrows, then those two
+        steps away. A group is a step: two statements of one group are two
+        steps apart."""
+        seen, edge, steps = {start}, {start}, []
+        for _ in range(2):
+            edge = {m for n in edge for m in self.next[n] if m not in seen}
+            seen |= edge
+            steps.append([m for m in edge if isinstance(m, str)])
+        return steps
+
+    def ranked(self, start):
+        """Every other statement that shares a word with `start`, best first."""
+        query, n = set(self.docs[start]), len(self.docs)
+        score = {}
+        for x, doc in self.docs.items():
+            if x == start or not doc:
+                continue
+            tf, s = collections.Counter(doc), 0.0
+            for w in query & tf.keys():
+                idf = math.log(1 + (n - self.df[w] + 0.5) / (self.df[w] + 0.5))
+                s += idf * tf[w] * 2.2 / (tf[w] + 1.2 * (0.25 + 0.75 * len(doc) / self.mean))
+            if s > 0:
+                score[x] = s
+        return sorted(score, key=lambda x: (-score[x], self.pos[x]))
+
+
+def cases_pairs(path):
+    with open(path, "rb") as f:
+        cases = tomllib.load(f)
+    pairs = []
+    for thread in cases.get("thread", []):
+        for i, pair in enumerate(thread.get("pair", []), 1):
+            if "expect" in pair:
+                related = any(a not in UNRELATED for a in pair["expect"])
+                control = all(a in UNRELATED for a in pair["expect"])
+            else:
+                related, control = "none" in pair.get("not", []), False
+            if related or control:
+                pairs.append(
+                    {"id": f"{thread['id']}#{i}", "earlier": pair["a"], "later": pair["b"],
+                     "kind": "history" if related else "control"}
+                )
+    return pairs
+
+
+def report(store, pairs, hits, budgets, bands, scope):
+    w = [f"## {scope}\n"]
+    known = [p for p in pairs if p["earlier"] in store.pos and p["later"] in store.pos]
+    for p in known:
+        if store.pos[p["earlier"]] > store.pos[p["later"]]:
+            p["earlier"], p["later"] = p["later"], p["earlier"]
+    histories = [p for p in known if p.get("kind") != "control"]
+    controls = [p for p in known if p.get("kind") == "control"]
+    w.append(
+        f"{len(store.ids)} statements, {store.arrows} arrows between them. {len(histories)} histories and "
+        f"{len(controls)} controls; {len(pairs) - len(known)} pairs name a statement this scope does not hold.\n"
+    )
+
+    def brought_back(start, target, back):
+        """For each budget, which ways return `target` when started from `start`."""
+        side = (lambda x: store.pos[x] < store.pos[start]) if back else (lambda x: store.pos[x] > store.pos[start])
+        near = sorted((x for x in store.ids if side(x)), key=lambda x: abs(store.pos[x] - store.pos[start]))
+        search = [x for x in (hits[start] if hits is not None else store.ranked(start)) if x in store.pos and side(x)]
+        arrows = []
+        for step in store.reached(start):
+            arrows += sorted((x for x in step if side(x)), key=lambda x: abs(store.pos[x] - store.pos[start]))
+        both = arrows + [x for x in search if x not in arrows]
+        return {b: {name: target in got[:b] for name, got in
+                    (("search", search), ("near", near), ("arrows", arrows), ("arrows then search", both))}
+                for b in budgets}
+
+    ways = ("search", "near", "arrows", "arrows then search")
+    for back, title in ((True, "Looking back from the later statement"), (False, "Looking forward from the earlier statement")):
+        got = [brought_back(p["later"], p["earlier"], True) if back else brought_back(p["earlier"], p["later"], False)
+               for p in histories]
+        w.append(f"### {title}\n")
+        w.append(f"The other statement was brought back, of {len(histories)}:\n")
+        w.append("| Statements allowed | Search | Near in time | Arrows | Arrows then search |")
+        w.append("|---|---|---|---|---|")
+        for b in budgets:
+            w.append(f"| {b} | " + " | ".join(str(sum(g[b][name] for g in got)) for name in ways) + " |")
+        w.append("")
+        if back and histories:
+            top = budgets[-1]
+            w.append(f"By how far apart the two are, at {top} allowed:\n")
+            w.append("| Statements apart | Histories | Search | Near in time | Arrows | Arrows then search |")
+            w.append("|---|---|---|---|---|---|")
+            edges = [0, *bands, None]
+            for lo, hi in zip(edges, edges[1:]):
+                mine = [g for p, g in zip(histories, got)
+                        if lo < store.pos[p["later"]] - store.pos[p["earlier"]] <= (hi if hi is not None else 10**9)]
+                name = f"{lo + 1} to {hi}" if hi is not None else f"more than {lo}"
+                w.append(f"| {name} | {len(mine)} | " + " | ".join(str(sum(g[top][n] for g in mine)) for n in ways) + " |")
+            w.append("")
+
+    # One step is an arrow between two statements a case says are not
+    # related. Two steps may be right: both related to a third.
+    for steps, name in ((1, "an arrow joins"), (2, "the arrows reach within two steps")):
+        joined = [p for p in controls if p["earlier"] in {x for s in store.reached(p["later"])[:steps] for x in s}]
+        w.append(f"**Controls {name}:** {len(joined)} of {len(controls)}"
+                 + (": " + ", ".join(p["id"] for p in joined) if joined else "") + ".\n")
+
+    w.append("Each history: how far apart, steps along arrows (`-` when more than two), place in the search.\n")
+    for p in histories:
+        steps = store.reached(p["later"])
+        step = next((str(i) for i, s in enumerate(steps, 1) if p["earlier"] in s), "-")
+        search = [x for x in (hits[p["later"]] if hits is not None else store.ranked(p["later"]))
+                  if x in store.pos and store.pos[x] < store.pos[p["later"]]]
+        place = search.index(p["earlier"]) + 1 if p["earlier"] in search else "-"
+        apart = store.pos[p["later"]] - store.pos[p["earlier"]]
+        w.append(f"- {p['id']}: {p['earlier']} and {p['later']}, {apart} apart, arrows {step}, search {place}")
+    w.append("")
+    return "\n".join(w)
+
+
+def main():
+    ap = argparse.ArgumentParser(usage=__doc__)
+    ap.add_argument("export")
+    ap.add_argument("--cases")
+    ap.add_argument("--pairs")
+    ap.add_argument("--hits")
+    ap.add_argument("--budgets", default="3,5,10")
+    ap.add_argument("--bands", default="5,48")
+    args = ap.parse_args()
+    if bool(args.cases) == bool(args.pairs):
+        sys.exit("recover.py: give --cases or --pairs, one of them")
+    records = []
+    with open(args.export, encoding="utf-8") as f:
+        for line in f:
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict) and "record_kind" in value:
+                records.append(value)
+    if args.cases:
+        pairs = cases_pairs(args.cases)
+    else:
+        with open(args.pairs, encoding="utf-8") as f:
+            pairs = json.load(f)
+    hits = None
+    if args.hits:
+        with open(args.hits, encoding="utf-8") as f:
+            hits = collections.defaultdict(list, json.load(f))
+    budgets = sorted(int(b) for b in args.budgets.split(","))
+    bands = sorted(int(b) for b in args.bands.split(","))
+    scopes = sorted({r["key"]["scope"] for r in records if r["record_kind"] == "event"})
+    print("# Recovering a history\n")
+    print("Search: " + ("the ranking given with --hits." if hits is not None else "a word ranking computed from the export's text.") + "\n")
+    for scope in scopes:
+        print(report(Store(records, scope), [dict(p) for p in pairs], hits, budgets, bands, scope))
+
+
+if __name__ == "__main__":
+    main()
