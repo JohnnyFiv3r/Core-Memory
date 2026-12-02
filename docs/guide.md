@@ -473,7 +473,7 @@ relationship does more harm than a wrong type.
 ```toml
 [judge]
 binding = "small"
-# max_window_beads = 48      # most memories shown beside the new ones, in all
+# max_window_beads = 48      # the nearest memories shown beside the new ones; up to a third more, see below
 # window_ms = 604800000      # not set by default: also leave out any written further off than this
 # max_window_bytes = 64000   # most bytes of their text, in all
 # max_conflict_beads = 6     # most memories of open disputes, taken first
@@ -487,6 +487,17 @@ taken first, then the others nearest in time first, so the ones farthest in
 time are the first to be left out. The judge sees the chosen ones in time
 order. Raising `max_window_beads` adds text only if there are more memories to
 show and `max_window_bytes` leaves room.
+
+The list may hold up to a third more than `max_window_beads`, 64 where it
+is 48. A list of exactly the nearest 48 would begin with a different memory
+at every read. Instead it begins where the read before it began and grows,
+and when it would pass 64 it starts again from the nearest 48. Most reads
+then begin with the same text as the one before, and a provider that keeps
+what it was sent charges a fraction of the price for that part: Anthropic a
+tenth or less when the next read comes within five minutes, where the
+engine marks the part to keep, and OpenAI by itself. A provider that keeps
+nothing is sent up to a third more text for the same result.
+`max_window_bytes` is a hard limit all the same.
 
 How many are shown is the only limit on how old they may be. A new memory
 is read beside the 48 before it whether they were written this morning or
