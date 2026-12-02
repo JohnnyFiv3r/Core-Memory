@@ -613,8 +613,10 @@ fn near<C: GenericClient>(
 }
 
 /// How many judge reads of a workspace are looked through, latest first,
-/// for the one a window runs on from. A check stands between two reads at
-/// most, and a judge whose binding has changed finds none.
+/// for the one a window runs on from. A few checks may stand between one
+/// read and the next. Where more do, or the judge's binding has changed
+/// and it has no read of its own yet, none is found and the window starts
+/// again: what is read to find a window stays bounded.
 const READS_BACK: i64 = 8;
 
 /// How many of `wanted` a window that keeps its start reaches for, where

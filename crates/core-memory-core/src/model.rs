@@ -211,7 +211,7 @@ pub struct ModelRequest {
     /// change nothing of what is sent: a transport whose provider keeps
     /// prompts cuts the text there and marks the last, and any other sends
     /// `user` whole. Empty where nothing is expected to come again.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stable_cuts: Vec<usize>,
     pub response_schema: serde_json::Value,
     /// Whether the provider is asked to hold the reply to
