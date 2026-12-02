@@ -82,19 +82,19 @@ class Recover(unittest.TestCase):
     def test_an_arrow_brings_back_what_search_and_nearness_do_not(self):
         done = run(export(arrows=[("s12", "s1")]), pairs=PLAN)
         self.assertEqual(done.returncode, 0, done.stderr)
-        # allowed, search, near, arrows, arrows then search
-        self.assertEqual(table(done.stdout, "Looking back")[0], ["3", "0", "0", "1", "1"])
-        self.assertEqual(table(done.stdout, "Looking forward")[0], ["3", "0", "0", "1", "1"])
+        # allowed, search, near, search and near, arrows, arrows then both
+        self.assertEqual(table(done.stdout, "Looking back")[0], ["3", "0", "0", "0", "1", "1"])
+        self.assertEqual(table(done.stdout, "Looking forward")[0], ["3", "0", "0", "0", "1", "1"])
         self.assertIn("- plan: s1 and s12, 11 apart, arrows 1, search -", done.stdout)
 
     def test_no_arrow_and_nothing_is_brought_back(self):
         done = run(export(), pairs=PLAN)
-        self.assertEqual(table(done.stdout, "Looking back")[2], ["10", "0", "0", "0", "0"])
+        self.assertEqual(table(done.stdout, "Looking back")[2], ["10", "0", "0", "0", "0", "0"])
         self.assertIn("arrows -, search -", done.stdout)
 
     def test_two_statements_of_one_group_are_two_steps_apart(self):
         done = run(export(groups=[("s1", "s12")]), pairs=PLAN)
-        self.assertEqual(table(done.stdout, "Looking back")[0], ["3", "0", "0", "1", "1"])
+        self.assertEqual(table(done.stdout, "Looking back")[0], ["3", "0", "0", "0", "1", "1"])
         self.assertIn("arrows 2, search -", done.stdout)
 
     def test_nearer_arrows_use_the_allowance_first(self):
@@ -102,13 +102,21 @@ class Recover(unittest.TestCase):
         # one eleven statements back is left out, and with five it is in.
         arrows = [("s12", "s1"), ("s12", "s8"), ("s12", "s9"), ("s12", "s10")]
         rows = table(run(export(arrows=arrows), pairs=PLAN).stdout, "Looking back")
-        self.assertEqual(rows[0], ["3", "0", "0", "0", "0"])
-        self.assertEqual(rows[1], ["5", "0", "0", "1", "1"])
+        self.assertEqual(rows[0], ["3", "0", "0", "0", "0", "0"])
+        self.assertEqual(rows[1], ["5", "0", "0", "0", "1", "1"])
 
     def test_search_finds_shared_words_and_fills_what_arrows_leave(self):
         pairs = [{"id": "echo", "earlier": "s2", "later": "s12"}]
         rows = table(run(export(), pairs=pairs).stdout, "Looking back")
-        self.assertEqual(rows[0], ["3", "1", "0", "0", "1"])
+        self.assertEqual(rows[0], ["3", "1", "0", "1", "0", "1"])
+
+    def test_search_and_nearness_in_turn_find_what_either_does(self):
+        # s2 shares s12's words and is ten statements back; s11 is next to
+        # s12 and shares none. Search finds one, nearness the other, and the
+        # two in turn find both with the same three allowed.
+        pairs = [{"id": "echo", "earlier": "s2", "later": "s12"}, {"id": "talk", "earlier": "s11", "later": "s12"}]
+        rows = table(run(export(), pairs=pairs).stdout, "Looking back")
+        self.assertEqual(rows[0][:4], ["3", "1", "1", "2"])
 
     def test_looking_back_never_returns_a_later_statement(self):
         # s11 is next to s12 and after s2: looking forward from s2 it is not
@@ -133,7 +141,7 @@ class Recover(unittest.TestCase):
     def test_a_real_search_replaces_the_word_ranking(self):
         done = run(export(), pairs=PLAN, hits={"s12": ["s1"], "s1": ["s12"]})
         self.assertIn("Search: the ranking given with --hits.", done.stdout)
-        self.assertEqual(table(done.stdout, "Looking back")[0], ["3", "1", "0", "0", "1"])
+        self.assertEqual(table(done.stdout, "Looking back")[0], ["3", "1", "0", "1", "0", "1"])
 
     def test_pairs_are_taken_from_the_hard_cases(self):
         cases = """

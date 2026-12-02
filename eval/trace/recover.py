@@ -6,17 +6,20 @@
 
 A pair is two statements of one history: a later one that changes, settles,
 carries out or reports on an earlier one. Starting from one of the two, this
-asks whether the other is brought back, three ways, each allowed the same
-number of statements:
+asks whether the other is brought back, each way allowed the same number of
+statements:
 
-  search    the statements whose words are most like the starting one's
-  near      the statements next to it in time
-  arrows    the statements a judge related to it, one step away and then two
+  search           the statements whose words are most like the starting one's
+  near             the statements next to it in time
+  search and near  the two taken in turn, nearest first: the best that can be
+                   done with no judge
+  arrows           the statements a judge related to it, one step away and
+                   then two
+  arrows, then search and near
+                   how a caller uses the engine: what the arrows give, filled
+                   up from the other two in turn
 
-and a fourth, `arrows then search`, which is how a caller uses the engine:
-what the arrows give, filled up from the search.
-
-Search and nearness need no judge, so they are what a judge's arrows have to
+The first three need no judge, so they are what a judge's arrows have to
 beat. It looks back from the later statement, at earlier ones only, and
 forward from the earlier statement, at later ones only, so no way spends its
 allowance on the wrong side.
@@ -145,6 +148,23 @@ def cases_pairs(path):
     return pairs
 
 
+def in_turn(first, second, count):
+    """The first `count` of two lists taken in turn, each statement once."""
+    got, seen = [], set()
+    for i in range(max(len(first), len(second))):
+        for ranked in (first, second):
+            if i < len(ranked) and ranked[i] not in seen:
+                seen.add(ranked[i])
+                got.append(ranked[i])
+        if len(got) >= count:
+            break
+    return got[:count]
+
+
+WAYS = ("search", "near", "search and near", "arrows", "arrows, then search and near")
+HEAD = "Search | Near in time | Search and near | Arrows | Arrows, then search and near"
+
+
 def report(store, pairs, hits, budgets, bands, scope):
     w = [f"## {scope}\n"]
     known = [p for p in pairs if p["earlier"] in store.pos and p["later"] in store.pos]
@@ -166,27 +186,29 @@ def report(store, pairs, hits, budgets, bands, scope):
         arrows = []
         for step in store.reached(start):
             arrows += sorted((x for x in step if side(x)), key=lambda x: abs(store.pos[x] - store.pos[start]))
-        both = arrows + [x for x in search if x not in arrows]
+        # Enough of the two in turn to fill what the arrows leave.
+        turn = in_turn(near, search, budgets[-1] + len(arrows))
+        both = arrows + [x for x in turn if x not in arrows]
         return {b: {name: target in got[:b] for name, got in
-                    (("search", search), ("near", near), ("arrows", arrows), ("arrows then search", both))}
+                    zip(WAYS, (search, near, turn, arrows, both))}
                 for b in budgets}
 
-    ways = ("search", "near", "arrows", "arrows then search")
+    ways = WAYS
     for back, title in ((True, "Looking back from the later statement"), (False, "Looking forward from the earlier statement")):
         got = [brought_back(p["later"], p["earlier"], True) if back else brought_back(p["earlier"], p["later"], False)
                for p in histories]
         w.append(f"### {title}\n")
         w.append(f"The other statement was brought back, of {len(histories)}:\n")
-        w.append("| Statements allowed | Search | Near in time | Arrows | Arrows then search |")
-        w.append("|---|---|---|---|---|")
+        w.append(f"| Statements allowed | {HEAD} |")
+        w.append("|---|---|---|---|---|---|")
         for b in budgets:
             w.append(f"| {b} | " + " | ".join(str(sum(g[b][name] for g in got)) for name in ways) + " |")
         w.append("")
         if back and histories:
             top = budgets[-1]
             w.append(f"By how far apart the two are, at {top} allowed:\n")
-            w.append("| Statements apart | Histories | Search | Near in time | Arrows | Arrows then search |")
-            w.append("|---|---|---|---|---|---|")
+            w.append(f"| Statements apart | Histories | {HEAD} |")
+            w.append("|---|---|---|---|---|---|---|")
             edges = [0, *bands, None]
             for lo, hi in zip(edges, edges[1:]):
                 mine = [g for p, g in zip(histories, got)

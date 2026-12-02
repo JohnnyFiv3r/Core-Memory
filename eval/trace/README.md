@@ -5,7 +5,7 @@ that statement changed, what prompted it or what became of it, unless those
 happen to use the same words. A judge's arrows are for that: from one
 statement of a history, the others should come back with it.
 
-This test asks whether they do, and whether two things that need no judge
+This test asks whether they do, and whether what can be done with no judge
 would have done as well. It makes no model call and needs no database: it
 reads the export of a store a judge has already read.
 
@@ -19,16 +19,17 @@ one of the two, is the other brought back?
 |---|---|---|
 | Search | the statements whose words are most like the starting one's | no |
 | Near in time | the statements just before it, or just after | no |
+| Search and near | the two taken in turn, nearest first | no |
 | Arrows | the statements the judge related to it, one step away, then two | yes |
-| Arrows then search | the arrows' statements, filled up from the search | yes |
+| Arrows, then search and near | the arrows' statements, filled up from the other two in turn | yes |
 
 Each way is allowed the same number of statements, so none wins by
 returning more. Looking back from the later statement, each returns earlier
 statements only; looking forward from the earlier one, later ones only.
 
-Search and nearness are what the arrows have to beat. Taking the messages
-around a search hit is the obvious thing to do without a judge, and it
-costs nothing.
+The first three are what the arrows have to beat. Searching, and taking
+the messages just before, is the obvious thing to do without a judge, and
+it costs nothing. The last is how a caller uses the engine.
 
 A control is two statements that should not be related. An arrow between
 them is a wrong arrow. Reaching one from the other in two steps is counted
@@ -107,25 +108,29 @@ histories and 6 controls.
 Looking back from the later statement, the earlier one was brought back, of
 40:
 
-| Statements allowed | Search | Near in time | Arrows | Arrows then search |
-|---|---|---|---|---|
-| 3 | 22 | 28 | 38 | 38 |
-| 5 | 24 | 31 | 38 | 38 |
-| 10 | 26 | 33 | 38 | 38 |
+| Statements allowed | Search | Near in time | Search and near | Arrows | Arrows, then search and near |
+|---|---|---|---|---|---|
+| 3 | 22 | 28 | 32 | 38 | 40 |
+| 5 | 24 | 31 | 34 | 38 | 40 |
+| 10 | 26 | 33 | 37 | 38 | 40 |
 
 By how far apart the two are, at 10 allowed:
 
-| Statements apart | Histories | Search | Near in time | Arrows | Arrows then search |
-|---|---|---|---|---|---|
-| 1 to 5 | 31 | 19 | 31 | 29 | 29 |
-| 6 to 48 | 9 | 7 | 2 | 9 | 9 |
+| Statements apart | Histories | Search | Near in time | Search and near | Arrows | Arrows, then search and near |
+|---|---|---|---|---|---|---|
+| 1 to 5 | 31 | 19 | 31 | 31 | 29 | 31 |
+| 6 to 48 | 9 | 7 | 2 | 6 | 9 | 9 |
 
+- **The arrows lead most where little is allowed.** With three statements
+  allowed, the best that needs no judge brings back 32 of 40, the arrows
+  38, and the arrows filled up from the other two all 40. With ten allowed
+  the lead is three.
 - **Close together, nearness is enough.** All 31 pairs within five
   statements come back by taking the statements just before, and the arrows
   miss two of them.
 - **Further apart, only the arrows hold.** Of the nine pairs six or more
-  apart, nearness brings back two and search seven. The arrows bring back
-  all nine.
+  apart, nearness brings back two, search seven and the two in turn six.
+  The arrows bring back all nine.
 - **No arrow joins a control.** One of the six is reached in two steps,
   through a third.
 - **These cases cannot show reach.** None of their pairs is more than 48
