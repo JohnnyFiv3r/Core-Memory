@@ -128,6 +128,7 @@ pub const RUBRIC_REV: u32 = 13;
 pub const JUDGE_VALIDATOR_REV: u32 = 8;
 
 const BINDING_REV_DOMAIN: &str = "core-memory/judge-binding-rev/v1";
+const TRIAGE_REV_DOMAIN: &str = "core-memory/triage-binding-rev/v1";
 const MAX_REPORTED_ERRORS: usize = 20;
 /// Longest name accepted in a name link, in bytes.
 pub const MAX_NAME_BYTES: usize = 128;
@@ -382,9 +383,22 @@ pub struct JudgeConfig {
     #[serde(default = "default_retry_backoff_ms")]
     pub retry_backoff_ms: u64,
     /// How long claimed beads are reserved for one worker. Longer than two
-    /// calls take, since a rejected reply is repaired once.
+    /// calls take, since a rejected reply is repaired once. With a triage,
+    /// its binding's timeout is added to this: its one call is made under
+    /// the same lease, before the read.
     #[serde(default = "default_lease_ms")]
     pub lease_ms: u64,
+    /// The binding that sorts new beads before the judge reads them: a
+    /// cheaper model asked one question, whether a bead says anything a
+    /// judge should read for. A bead it sets aside is passed over: stored,
+    /// searched and shown beside later beads as any other, and not given a
+    /// read of its own. Not set, every bead is read.
+    #[serde(default)]
+    pub triage_binding: Option<String>,
+    /// Most beads shown to a triage beside the new ones, so that a short
+    /// reply is read with what it answers.
+    #[serde(default = "default_max_triage_context_beads")]
+    pub max_triage_context_beads: u32,
 }
 
 fn default_max_window_beads() -> u32 {
@@ -422,6 +436,55 @@ fn default_retry_backoff_ms() -> u64 {
 }
 fn default_lease_ms() -> u64 {
     300_000
+}
+fn default_max_triage_context_beads() -> u32 {
+    3
+}
+
+/// The revision of the triage instructions and of the shape of its reply.
+/// A change to either is a new revision, and with it a new binding
+/// revision for the triage's calls. The judge's own revision is not
+/// touched: a triage decides which beads a judge reads, and nothing of how
+/// it reads them.
+pub const TRIAGE_REV: u32 = 1;
+
+/// What a triage is asked: which of the new memories say something a judge
+/// should read for. It leans to keeping. A memory it sets aside is stored
+/// and searched as any other, is shown to later reads, and may be related
+/// by them; it is only not given a read of its own.
+const TRIAGE_PROMPT: &str = r#"You sort memories for a memory system. The system stores every message, document, record and tool call exactly as it was written, in pieces called memories. Every memory is kept and can be searched, whatever you say. A second, slower reader then works out how memories relate: what led to what, what replaced what, what became of a plan or a problem. You decide which new memories that reader is given.
+
+You are given "memories", in the order of their times, and "new", the ids of the ones that have just arrived. A memory whose id begins with N is new. One whose id begins with B was said near them in time, most often just before, and is there so that you can read the new ones in their place. Answer for every new memory, and for no other.
+
+What a memory shows:
+- "at": when it was written or took place.
+- "by": who wrote it, and "role": their part in a conversation, where the source says.
+- "thread" and "session": memories that share one belong to one conversation or one working session. "reply_to" and "parent": the memories it answers or belongs under, where the source says.
+- "text": its exact words. A call of a tool by an AI agent is shown as "tool", "action", "outcome" and "status" instead.
+
+Say "keep" if the memory says anything of substance: a fact about a person or a thing, a plan, a goal, a decision, a change of mind, a problem, a result, a preference, an offer or a request, or agreeing to or refusing one. Keep it when most of it is small talk and one clause carries the substance. Keep a tool call, and a piece of a document or a record.
+
+Read each new memory beside what was said just before it. A short reply can accept, refuse, decide or correct what the memory before it put forward: "yes", "let's not", "Friday then". Such a reply carries what it answers, and is kept. Keep it too when what it answers is not among the memories you are given.
+
+Say "aside" only if the memory says nothing beyond a greeting, a farewell, thanks, praise, a reaction, encouragement, or a question that asks and tells nothing.
+
+When you are unsure, say "keep". A memory wrongly kept costs a little reading. One wrongly set aside is not read for what it changes or builds on.
+
+Reply with JSON only: {"sorted": [{"id": "N1", "say": "keep"}]}, with one entry for every new memory."#;
+
+/// The revision of a triage's binding: the binding's own identity, the
+/// instructions and the shape of the reply. A triage's calls carry it, so
+/// a change to any of them is seen in the receipts.
+pub fn triage_binding_rev(binding: &BindingConfig) -> Result<Sha256Digest, serde_json::Error> {
+    canonical_json_digest(
+        TRIAGE_REV_DOMAIN,
+        &json!({
+            "binding": binding.identity(),
+            "triage_rev": TRIAGE_REV,
+            "triage": Sha256Digest::of(TRIAGE_PROMPT.as_bytes()),
+            "triage_schema": canonical_json_digest(TRIAGE_REV_DOMAIN, &triage_schema())?,
+        }),
+    )
 }
 
 /// `binding_rev` of a judge: a hash of everything that affects what it
@@ -735,6 +798,42 @@ fn check_schema() -> Value {
                     "properties": {
                         "id": {"type": "string"},
                         "now": {"type": "string", "enum": Standing::NAMES},
+                    },
+                },
+            },
+        },
+    })
+}
+
+/// Builds the request for a triage: which of the new beads a judge should
+/// read. The beads are shown as a read shows them, the few before the new
+/// ones among them, so that a short reply is read beside what it answers.
+pub fn render_triage(shown: &Shown, max_output_tokens: u32) -> ModelRequest {
+    ModelRequest {
+        system: TRIAGE_PROMPT.to_string(),
+        user: user_message(shown),
+        response_schema: triage_schema(),
+        enforce_schema: true,
+        max_output_tokens,
+    }
+}
+
+/// The shape of a triage's reply.
+fn triage_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sorted"],
+        "properties": {
+            "sorted": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "say"],
+                    "properties": {
+                        "id": {"type": "string"},
+                        "say": {"type": "string", "enum": ["keep", "aside"]},
                     },
                 },
             },
@@ -1395,6 +1494,116 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
     } else {
         Err(problems.rejected())
     }
+}
+
+/// What a valid triage reply says of the new beads it was shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sorted {
+    /// Every new bead, each of which the reply answered for.
+    pub sorted: Vec<BeadId>,
+    /// Those of them a judge need not read: the reply set them aside.
+    pub passed_over: Vec<BeadId>,
+}
+
+/// Reads a triage's reply. It has to answer for every new bead, once, and
+/// for no other. A reply that does not is rejected whole: a triage that
+/// cannot be read sets nothing aside.
+///
+/// Only a bead of text is ever passed over. A tool call is kept whatever
+/// the reply says of it: it is shown as two lines a model wrote, which is
+/// too little to set it aside on.
+pub fn validate_triage(reply: &str, shown: &Shown) -> Result<Sorted, Rejected> {
+    let listing = Listing::of(shown);
+    let new = listing.new_count();
+    let mut problems = Problems::default();
+    let value: Value = match crate::model::reply_json(strip_fence(reply)) {
+        Ok(value) => value,
+        Err(problem) => return Err(Rejected::one(Fault::NotJson, problem)),
+    };
+    let Some(object) = value.as_object() else {
+        return Err(Rejected::one(
+            Fault::Shape,
+            "reply must be a JSON object".into(),
+        ));
+    };
+    if let Some(problem) = unexpected(object, &["sorted"]) {
+        problems.push(Fault::Shape, format!("{problem} at the top level"));
+    }
+    let Some(items) = object.get("sorted").and_then(Value::as_array) else {
+        problems.push(Fault::Shape, "`sorted` must be an array".into());
+        return Err(problems.rejected());
+    };
+    // For each new bead, whether the reply set it aside.
+    let mut aside: Vec<Option<bool>> = vec![None; new];
+    for (n, item) in items.iter().enumerate() {
+        let Some(item) = item.as_object() else {
+            problems.push(Fault::Shape, format!("sorted[{n}] must be an object"));
+            continue;
+        };
+        if let Some(problem) = unexpected(item, &["id", "say"]) {
+            problems.push(Fault::Shape, format!("sorted[{n}]: {problem}"));
+        }
+        let Some(index) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|handle| listing.index(handle))
+            .filter(|index| listing.is_new(*index))
+        else {
+            problems.push(
+                Fault::UnknownMemory,
+                format!("sorted[{n}].id must be a new memory, N1..N{new}"),
+            );
+            continue;
+        };
+        let name = listing.handle(index);
+        let place = index - listing.window;
+        if aside[place].is_some() {
+            problems.push(
+                Fault::AnsweredTwice,
+                format!("{name} is answered more than once"),
+            );
+            continue;
+        }
+        aside[place] = match item.get("say").and_then(Value::as_str) {
+            Some("keep") => Some(false),
+            Some("aside") => Some(true),
+            _ => {
+                problems.push(
+                    Fault::Relationship,
+                    format!("{name}: `say` must be \"keep\" or \"aside\""),
+                );
+                continue;
+            }
+        };
+    }
+    let missing: Vec<usize> = (0..new)
+        .filter(|place| aside[*place].is_none())
+        .map(|place| listing.window + place)
+        .collect();
+    if !missing.is_empty() {
+        problems.push(
+            Fault::MissingEntry,
+            format!(
+                "no answer for {}; give every new memory an answer",
+                listing.handles(missing)
+            ),
+        );
+    }
+    if !problems.is_empty() {
+        return Err(problems.rejected());
+    }
+    let beads = &listing.beads[listing.window..];
+    Ok(Sorted {
+        sorted: beads.iter().map(|bead| bead.bead_id).collect(),
+        passed_over: beads
+            .iter()
+            .zip(&aside)
+            .filter(|(bead, aside)| {
+                **aside == Some(true) && matches!(bead.content, ShownContent::Text(_))
+            })
+            .map(|(bead, _)| bead.bead_id)
+            .collect(),
+    })
 }
 
 /// Validates the reply of a check for the beads of its call: an answer for
@@ -4616,5 +4825,105 @@ mod tests {
         }
         // Every arrow but a group bead's own is one a judge may give.
         assert_eq!(judged_arrows().count(), Arrow::ALL.len() - 1);
+    }
+
+    #[test]
+    fn a_triage_is_asked_which_new_memories_a_judge_should_read() {
+        let shown = read_of(
+            vec![bead(1, 0, "Shall we move the launch to Friday?")],
+            vec![bead(2, 1, "Yes."), bead(3, 2, "Thanks!"), tool(4, 3)],
+        );
+        let request = render_triage(&shown, 300);
+        assert!(request.enforce_schema);
+        assert_eq!(request.max_output_tokens, 300);
+        // It is shown the memories as a judge is, under the same handles.
+        assert_eq!(request.user, render(&shown, 300).user);
+        // It leans to keeping, reads a short reply beside what it answers,
+        // and is told that nothing it says loses a memory.
+        for part in [
+            "When you are unsure, say \"keep\".",
+            "A short reply can accept, refuse, decide or correct",
+            "Every memory is kept and can be searched, whatever you say.",
+            "Keep a tool call",
+        ] {
+            assert!(request.system.contains(part), "{part}");
+        }
+        // It is asked one thing. How memories relate is the judge's.
+        for arrow in judged_arrows() {
+            let name = format!("\"{}\"", arrow.as_str());
+            assert!(!request.system.contains(&name), "{name}");
+        }
+
+        let say = |answers: &[(&str, &str)]| {
+            json!({"sorted": answers
+                .iter()
+                .map(|(id, say)| json!({"id": id, "say": say}))
+                .collect::<Vec<_>>()})
+            .to_string()
+        };
+        let sorted = validate_triage(
+            &say(&[("N1", "keep"), ("N2", "aside"), ("N3", "aside")]),
+            &shown,
+        )
+        .unwrap();
+        assert_eq!(sorted.sorted, [id(2), id(3), id(4)]);
+        // A tool call is kept whatever the reply says of it.
+        assert_eq!(sorted.passed_over, [id(3)]);
+
+        // A reply answers for every new memory, once, and for no other. One
+        // that does not is rejected whole.
+        let faults = |reply: &str| validate_triage(reply, &shown).unwrap_err().faults;
+        assert_eq!(faults("Sure, here you go."), [Fault::NotJson]);
+        assert_eq!(faults("[]"), [Fault::Shape]);
+        assert_eq!(
+            faults(&say(&[("N1", "keep"), ("N2", "aside")])),
+            [Fault::MissingEntry]
+        );
+        assert_eq!(
+            faults(&say(&[
+                ("N1", "keep"),
+                ("N1", "aside"),
+                ("N2", "keep"),
+                ("N3", "keep")
+            ])),
+            [Fault::AnsweredTwice]
+        );
+        // A memory that only stood beside the new ones is not sorted.
+        assert_eq!(
+            faults(&say(&[
+                ("B1", "aside"),
+                ("N1", "keep"),
+                ("N2", "keep"),
+                ("N3", "keep")
+            ])),
+            [Fault::UnknownMemory]
+        );
+        let unsure = faults(&say(&[("N1", "maybe"), ("N2", "keep"), ("N3", "keep")]));
+        assert!(unsure.contains(&Fault::Relationship), "{unsure:?}");
+    }
+
+    #[test]
+    fn a_triage_has_a_revision_of_its_own() {
+        let binding: BindingConfig = serde_json::from_value(json!({
+            "id": "quick", "provider": "stand-in",
+            "endpoint": "https://sorter.example.com/v1",
+            "model": "stand-in-small", "max_output_tokens": 300
+        }))
+        .unwrap();
+        let rev = triage_binding_rev(&binding).unwrap();
+        // Changes with the instructions or the reply shape: bump
+        // `TRIAGE_REV`.
+        assert_eq!(
+            rev.to_string(),
+            "e5437b6c5f2e6b6ef3091b988591ec39ccdffd948b6409077bd9521a606dab22"
+        );
+        // A triage and a judge on one binding are different readers.
+        assert_ne!(rev, judge_binding_rev(&binding).unwrap());
+        let mut other = binding.clone();
+        other.model = "stand-in-large".into();
+        assert_ne!(rev, triage_binding_rev(&other).unwrap());
+        let mut tuned = binding;
+        tuned.timeout_ms = 5_000;
+        assert_eq!(rev, triage_binding_rev(&tuned).unwrap());
     }
 }

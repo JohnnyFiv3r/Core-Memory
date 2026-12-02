@@ -135,7 +135,9 @@ fn judge(w: &mut World, relates: &'static [(&'static str, &'static str, &'static
             },
         })
     });
-    while let JudgeRound::Handled(_) = w.engine.judge_once(&mut w.store, &transport).unwrap() {}
+    while let JudgeRound::Handled(_) = w.engine.judge_once(&mut w.store, &transport, None).unwrap()
+    {
+    }
 }
 
 fn ask(query: &str) -> RecallQuery {

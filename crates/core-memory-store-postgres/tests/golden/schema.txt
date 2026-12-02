@@ -406,6 +406,25 @@ table tool_outcomes
   index tool_outcomes_event_idx (event_id, seq)
   primary key tool_outcomes_pkey (workspace_id, seq)
 
+table triage_reads
+  call_id uuid not null
+  workspace_id text not null
+  seq bigint not null
+  sorted_beads uuid[] not null
+  passed_over uuid[] not null
+  triage_rev integer not null
+  binding_id text not null
+  binding_rev bytea not null
+  model text not null
+  sorted_at timestamp with time zone not null
+  may: engine select insert
+  row security: on; policies: engine (all to core_memory_engine)
+  trigger triage_reads_fixed BEFORE DELETE OR UPDATE FOR EACH ROW EXECUTE FUNCTION core_memory.refuse_change()
+  trigger triage_reads_no_truncate BEFORE TRUNCATE FOR EACH STATEMENT EXECUTE FUNCTION core_memory.refuse_change()
+  index triage_reads_passed_over_idx (passed_over)
+  primary key triage_reads_pkey (call_id)
+  unique triage_reads_workspace_id_seq_key (workspace_id, seq)
+
 table verdicts
   workspace_id text not null
   seq bigint not null

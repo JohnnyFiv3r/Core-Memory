@@ -14,7 +14,8 @@ use core_memory_core::store::{
     CheckpointState, EmbedBatch, EmbedFinish, ExportedEvent, JudgeBatch, JudgeClaim, JudgePermit,
     JudgePermitRequest, JudgeSettle, JudgmentFinish, JudgmentFinished, LeasedChunk, LeasedToolCall,
     MeaningReady, Permit, PermitRequest, PermittedChunk, PinKind, PinResult, Purpose, ReadBatch,
-    ScopeInfo, ScopeState, Sending, Store, StoredEvent, WorkCounts, WorkItem, WorkNext, WorkUpdate,
+    ScopeInfo, ScopeState, Sending, Store, StoredEvent, TriageFinish, TriageFinished, WorkCounts,
+    WorkItem, WorkNext, WorkUpdate,
 };
 use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, StoreError};
 use postgres::types::{Json, ToSql};
@@ -1258,6 +1259,11 @@ impl Store for PostgresStore {
         self.settled(finished)
     }
 
+    fn finish_triage(&mut self, finish: &TriageFinish<'_>) -> Result<TriageFinished, StoreError> {
+        let finished = self.write_finish_triage(finish);
+        self.settled(finished)
+    }
+
     fn work_counts(&mut self, purpose: Purpose) -> Result<WorkCounts, StoreError> {
         let counts = self.read_work_counts(purpose);
         self.settled(counts)
@@ -1452,7 +1458,7 @@ impl PostgresStore {
                 )
                 .map_err(backend)?;
             }
-            Some(Purpose::Judge | Purpose::SecondRead | Purpose::Embed) => {
+            Some(Purpose::Judge | Purpose::SecondRead | Purpose::Embed | Purpose::Triage) => {
                 return Err(corrupt(
                     "an admission queues reads, and names the judge and the embedder apart",
                 ));

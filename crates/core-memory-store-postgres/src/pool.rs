@@ -16,7 +16,7 @@ use core_memory_core::store::{
     CheckpointState, EmbedBatch, EmbedFinish, JudgeBatch, JudgeClaim, JudgePermit,
     JudgePermitRequest, JudgeSettle, JudgmentFinish, JudgmentFinished, LeasedToolCall,
     MeaningReady, Permit, PermitRequest, PinKind, PinResult, Purpose, ReadBatch, ScopeInfo, Store,
-    StoredEvent, WorkCounts, WorkUpdate,
+    StoredEvent, TriageFinish, TriageFinished, WorkCounts, WorkUpdate,
 };
 use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, StoreError};
 
@@ -226,6 +226,10 @@ impl Store for PoolStore<'_> {
         finish: &JudgmentFinish<'_>,
     ) -> Result<JudgmentFinished, StoreError> {
         self.checkout()?.finish_judgment(finish)
+    }
+
+    fn finish_triage(&mut self, finish: &TriageFinish<'_>) -> Result<TriageFinished, StoreError> {
+        self.checkout()?.finish_triage(finish)
     }
 
     fn finish_call(&mut self, finish: &CallFinish<'_>) -> Result<CallFinished, StoreError> {

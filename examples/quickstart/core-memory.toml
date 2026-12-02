@@ -38,6 +38,8 @@ types = [
 # max_window_bytes = 64000   # and at most this much of their text
 # max_new_beads = 8          # new memories judged in one call
 # second_read = true         # check a replacement or a contradiction before it is written
+# triage_binding = "small"   # not set by default: have a cheaper binding sort new memories
+#                            # first, so the judge reads only those that say something
 #
 # Each line above shows the default. max_window_beads sets how far the
 # judge looks: the 48 nearest memories are shown however long ago they

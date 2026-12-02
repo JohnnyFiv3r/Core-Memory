@@ -279,6 +279,10 @@ pub enum Purpose {
     SecondRead,
     /// Turning chunks into vectors, for recall by meaning.
     Embed,
+    /// Sorting new beads before a judge reads: which of them say something
+    /// a judge should read for. It is a call of its own and no kind of
+    /// queued work: the beads it sorts are a judge's work.
+    Triage,
 }
 
 impl Purpose {
@@ -289,6 +293,7 @@ impl Purpose {
             Purpose::Judge => "judge",
             Purpose::SecondRead => "second_read",
             Purpose::Embed => "embed",
+            Purpose::Triage => "triage",
         }
     }
 }
@@ -780,7 +785,7 @@ pub enum WindowOf<'a> {
 #[derive(Clone, Copy)]
 pub struct JudgePermitRequest<'a> {
     pub workspace: &'a str,
-    /// [`Purpose::Judge`] or [`Purpose::SecondRead`].
+    /// [`Purpose::Judge`], [`Purpose::SecondRead`] or [`Purpose::Triage`].
     pub purpose: Purpose,
     pub new: &'a [BeadId],
     pub window: WindowOf<'a>,
@@ -1006,6 +1011,43 @@ pub struct JudgmentFinished {
     pub dropped: u32,
 }
 
+/// What a valid reply of a triage says, to be stored in one transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriageWrite {
+    pub triage_rev: u32,
+    /// The new beads the reply answered for.
+    pub sorted: Vec<BeadId>,
+    /// Of them, those it set aside: a judge is not asked to read them as
+    /// new.
+    pub passed_over: Vec<BeadId>,
+}
+
+/// Records how a triage's call ended and what it said, in one transaction.
+#[derive(Debug, Clone)]
+pub struct TriageFinish<'a> {
+    pub call_id: CallId,
+    pub workspace: &'a str,
+    /// The lease the claim set on the beads' work. Only a bead whose work
+    /// is still held under it is passed over.
+    pub lease: Timestamp,
+    pub result: CallResult,
+    pub usage: Option<Usage>,
+    /// What to store. `None` unless the reply was valid.
+    pub sorted: Option<&'a TriageWrite>,
+    pub reader: &'a ReaderRef,
+    pub at: Timestamp,
+}
+
+/// What [`Store::finish_triage`] stored.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TriageFinished {
+    /// The beads passed over: their work for a judge is done. A bead the
+    /// reply set aside that was erased meanwhile, whose scope stopped
+    /// being active, or whose work another worker holds is not among
+    /// them.
+    pub passed_over: Vec<BeadId>,
+}
+
 /// Queue counts for one kind of work.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkCounts {
@@ -1220,6 +1262,13 @@ pub trait Store {
         &mut self,
         finish: &JudgmentFinish<'_>,
     ) -> Result<JudgmentFinished, StoreError>;
+
+    /// Records how a triage's call ended and, for a valid reply, which
+    /// beads it sorted and which it set aside, and settles the work of
+    /// those as done, in one transaction. A bead is passed over only while
+    /// it is live in an active scope and its work is held under the lease:
+    /// any other stays a judge's to read.
+    fn finish_triage(&mut self, finish: &TriageFinish<'_>) -> Result<TriageFinished, StoreError>;
 
     /// How much work of a kind is queued.
     fn work_counts(&mut self, purpose: Purpose) -> Result<WorkCounts, StoreError>;

@@ -220,6 +220,18 @@ are, and the judge decides how they relate.
   directly or through one another, are one group, with the group any of
   them already belongs to. Two groups already recorded are never made one.
 - A bead a judge makes holds no text: it is a group, and IDs.
+- A triage decides which new beads a judge reads, and nothing else. It is
+  a model's judgment, never a rule of code: no bead is passed over for its
+  length, its words or its kind. It writes no relationship and no verdict.
+  A bead it sets aside is passed over: stored, searched and recalled as
+  any other, shown beside later beads, open to their arrows, and recorded
+  by ID in `triage_reads`. A bead passed over was never read as new, and
+  that is never a no about it.
+- A triage cannot lose a bead its read by failing. With no transport, a
+  permit refused, a call that fails or a reply that does not answer for
+  every new bead once, nothing is set aside and every bead is read. Its
+  reply is not repaired, a bead is sorted once, and a tool call is never
+  passed over. It is off unless a binding is named for it.
 
 ### 5. One store, one transaction
 
@@ -393,6 +405,14 @@ Tests fail if a function or a store call takes another lock first.
   the beads the held arrows of a check are about, are shown all together
   or not at all. The beads a check shows between them are each decided on
   their own.
+- A triage's call goes through `Store::permit_judgment` as a judge's does,
+  with a purpose, a receipt, a destination and a budget of its own. A bead
+  is shown to it only while its scope is active and has granted the
+  triage's destination; a bead it may not be shown is not sorted, and is
+  read. A bead is passed over only if the call's receipt names it, it is
+  live in an active scope, and its work is still held under the lease.
+  What a triage says is stored as IDs: which beads it sorted, and which
+  of them were passed over.
 
 ---
 

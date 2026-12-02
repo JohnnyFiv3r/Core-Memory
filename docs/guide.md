@@ -481,6 +481,8 @@ binding = "small"
 # second_read = true         # check a replacement or a contradiction before it is written
 # check_after_ms = 86400000  # how long that check waits, so it can be shown what was said meanwhile
 # max_check_later_beads = 24 # most memories that followed the statement that a check is shown
+# triage_binding = "quick"   # not set by default: a cheaper model that sorts new memories first
+# max_triage_context_beads = 3 # most memories shown to it beside the new ones
 ```
 
 The list stops at `max_window_beads` or `max_window_bytes`, whichever is
@@ -609,6 +611,58 @@ one reading is written from its oldest statement on. Turn this off with
 
 A memory with no other near it to be compared with is not sent: there is
 no pair to read. Its pairs are read when memories near it arrive.
+
+### Sorting before the judge reads
+
+The judge is the costly call, and much of what a conversation holds
+gives it nothing to find: a greeting, thanks, a reaction. A triage is a
+second, cheaper binding that is asked one question of the new memories
+before the judge reads them: does this say anything a judge should read
+for?
+
+```toml
+[judge]
+binding = "careful"
+triage_binding = "quick"
+
+[[binding]]
+id = "quick"
+provider = "anthropic"
+endpoint = "https://api.anthropic.com"
+model = "<a small, pinned model>"
+max_output_tokens = 400
+timeout_ms = 30000
+api_key_env = "ANTHROPIC_API_KEY"
+```
+
+A memory it keeps is read by the judge in the same round. A memory it
+sets aside is passed over:
+
+- It is stored, and `recall` finds it by its words and its meaning as it
+  finds any other.
+- It is shown beside later memories, and the judge may relate one of
+  them to it.
+- It gets no read of its own, so what it alone would have been found to
+  build on or change is not found.
+
+The triage is told to keep what it is unsure of, and to read a short
+reply beside what it answers: "yes" to a proposal is kept. A tool call is
+always kept. If the triage cannot be asked or its reply cannot be used,
+every memory is read, and the round's log line says why in
+`triage_problem`.
+
+Its calls go where its own binding points, so each scope has to grant
+that destination as it granted the judge's:
+
+```bash
+core-memory scope allow acme --binding quick   # consent, for this scope and this destination
+```
+
+A memory of a scope that has not is read without being sorted. Each
+round's log line counts what was `sorted` and `passed_over` and the
+triage's own calls and tokens, apart from the judge's. To have the judge
+read what a triage set aside, take `triage_binding` out and run
+`core-memory read queue <scope> --reread`.
 
 All of it is exported, as `verdict`, `bead`, `edge` and `name_link` records.
 `export --scope` leaves out what joins that scope's memories to another

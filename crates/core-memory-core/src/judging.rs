@@ -11,6 +11,13 @@
 //! first, gives the same arrow: a read of the bead it runs from, the beads
 //! it would end, and what the first read showed between them.
 //!
+//! A judge may have a triage: a cheaper binding that is asked one question
+//! of the new beads before the read, whether each says anything a judge
+//! should read for. A bead it sets aside is passed over. It stays stored
+//! and searched, is shown beside later beads and may be related by their
+//! reads, and is not given a read of its own. A triage that cannot be
+//! asked, or whose reply cannot be read, sets nothing aside.
+//!
 //! Nothing here logs or returns a bead's text or a model's.
 
 use core_memory_contract::{BeadId, CallId, ReaderRef, Sha256Digest, Timestamp};
@@ -19,8 +26,9 @@ use crate::engine::Engine;
 use crate::error::{ConfigError, EngineError};
 use crate::ident::is_identifier;
 use crate::judge::{
-    Checked, Fault, JudgeConfig, Judged, Names, RUBRIC_REV, Recording, Rejected, content_bytes,
-    judge_binding_rev, judgment, render, render_check, second_judgment, validate, validate_check,
+    Checked, Fault, JudgeConfig, Judged, Names, RUBRIC_REV, Recording, Rejected, TRIAGE_REV,
+    content_bytes, judge_binding_rev, judgment, render, render_check, render_triage,
+    second_judgment, triage_binding_rev, validate, validate_check, validate_triage,
 };
 use crate::model::{BindingConfig, ModelRequest, ModelTransport, Usage};
 use crate::read::repair;
@@ -28,7 +36,8 @@ use crate::reader::{DEFER_MS, Failure, LEASE_MARGIN_MS, asked_again, counted, fa
 use crate::store::{
     CallResult, HeldArrows, JudgeBatch, JudgeClaim, JudgePermit, JudgePermitRequest, JudgeSettle,
     JudgeWork, JudgmentFinish, JudgmentFinished, JudgmentWrite, LeasedBead, Purpose, Sending,
-    Shown, Store, WindowOf, Withheld, WorkItem, WorkNext, WorkUpdate, tokens_in,
+    Shown, Store, TriageFinish, TriageWrite, WindowOf, Withheld, WorkItem, WorkNext, WorkUpdate,
+    tokens_in,
 };
 
 /// How far apart in time the new beads of one read may lie when the window
@@ -44,9 +53,32 @@ pub struct CompiledJudge {
     /// Where calls send text. What a scope consents to.
     pub destination: String,
     pub reader_ref: ReaderRef,
+    /// What sorts new beads before the read, if anything does.
+    pub triage: Option<CompiledTriage>,
+}
+
+/// A triage ready to run: the binding that sorts new beads before the
+/// judge reads them, validated.
+#[derive(Debug, Clone)]
+pub struct CompiledTriage {
+    pub binding: BindingConfig,
+    /// Where its calls send text. A scope consents to it as it does to the
+    /// judge's: a bead of a scope that has not is not sorted, and is read.
+    pub destination: String,
+    pub reader_ref: ReaderRef,
 }
 
 impl CompiledJudge {
+    /// How long claimed beads are reserved for one worker: the lease that
+    /// is set, and with a triage the time its one call may take.
+    pub fn lease_ms(&self) -> u64 {
+        self.settings.lease_ms.saturating_add(
+            self.triage
+                .as_ref()
+                .map_or(0, |triage| triage.binding.timeout_ms),
+        )
+    }
+
     pub(crate) fn compile(
         settings: JudgeConfig,
         bindings: &[BindingConfig],
@@ -117,6 +149,37 @@ impl CompiledJudge {
                  and a margin"
             )));
         }
+        within(
+            "max_triage_context_beads",
+            u64::from(settings.max_triage_context_beads),
+            1,
+            16,
+        )?;
+        let triage = match &settings.triage_binding {
+            None => None,
+            Some(id) => {
+                let Some(sorter) = bindings.iter().find(|b| &b.id == id) else {
+                    return Err(ConfigError::new(if is_identifier(id) {
+                        format!("judge.triage_binding `{id}` is not a configured [[binding]]")
+                    } else {
+                        "judge.triage_binding is not the id of a configured [[binding]]".to_string()
+                    }));
+                };
+                sorter.replies()?;
+                let rev: Sha256Digest = triage_binding_rev(sorter)
+                    .map_err(|e| ConfigError::new(format!("cannot hash binding: {e}")))?;
+                Some(CompiledTriage {
+                    destination: sorter.destination()?,
+                    reader_ref: ReaderRef {
+                        binding_id: sorter.id.clone(),
+                        binding_rev: rev,
+                        model: sorter.model.clone(),
+                        prompt_rev: TRIAGE_REV,
+                    },
+                    binding: sorter.clone(),
+                })
+            }
+        };
         let rev: Sha256Digest = judge_binding_rev(binding)
             .map_err(|e| ConfigError::new(format!("cannot hash binding: {e}")))?;
         Ok(Self {
@@ -129,6 +192,7 @@ impl CompiledJudge {
             },
             binding: binding.clone(),
             settings,
+            triage,
         })
     }
 }
@@ -147,8 +211,14 @@ pub struct JudgeReport {
     pub workspace: String,
     /// Whether this was the second read of a held arrow.
     pub second_read: bool,
-    /// New beads handed to the judge.
+    /// New beads handed out for this round.
     pub new_beads: u32,
+    /// Of them, those a triage sorted before the read.
+    pub sorted: u32,
+    /// Of those, the ones it set aside, which were passed over: they are
+    /// stored and searched and shown beside later beads, and were not
+    /// read as new.
+    pub passed_over: u32,
     /// Beads shown beside them.
     pub window_beads: u32,
     /// New beads whose judgment was stored.
@@ -187,6 +257,15 @@ pub struct JudgeReport {
     /// What was wrong with the replies this read rejected, a first reply
     /// that its repair put right included. Codes only.
     pub reply_faults: Vec<Fault>,
+    /// The calls of the triage and what they used. They are another
+    /// binding's, at another price, so they are counted apart from the
+    /// judge's above.
+    pub triage_calls: u32,
+    pub triage_input_tokens: u64,
+    pub triage_output_tokens: u64,
+    /// Why a triage that is configured sorted nothing in this round, if it
+    /// did not. Every bead was then handed to the judge.
+    pub triage_problem: Option<&'static str>,
 }
 
 impl JudgeReport {
@@ -309,10 +388,15 @@ impl Engine {
     /// held arrow a second time. Returns `Err` only when the store fails;
     /// everything a model or a provider does wrong is recorded and
     /// reported in the round.
+    ///
+    /// `transport` makes the calls of the judge's binding, and `triage`
+    /// those of its triage's, if it has one. A judge with a triage and no
+    /// transport for it reads every bead, and the round says so.
     pub fn judge_once(
         &self,
         store: &mut dyn Store,
         transport: &dyn ModelTransport,
+        triage: Option<&dyn ModelTransport>,
     ) -> Result<JudgeRound, EngineError> {
         let Some(judge) = &self.judge else {
             return Ok(JudgeRound::Idle);
@@ -320,7 +404,7 @@ impl Engine {
         let now = self.clock.now().truncated_to_micros();
         let claim = JudgeClaim {
             now,
-            lease_until: now.plus_millis(judge.settings.lease_ms),
+            lease_until: now.plus_millis(judge.lease_ms()),
             max_new: judge.settings.max_new_beads,
             max_attempts: judge.settings.max_attempts,
             // Any two beads this far from one bead are within the window
@@ -341,32 +425,188 @@ impl Engine {
         let Some(batch) = store.claim_judgment(&claim)? else {
             return Ok(JudgeRound::Idle);
         };
-        let reading = match &batch.work {
-            JudgeWork::Window(leased) => Reading {
-                judge,
-                batch: &batch,
-                purpose: Purpose::Judge,
-                leased: leased.clone(),
-                lease: claim.lease_until,
-                held: None,
-            },
-            JudgeWork::SecondRead { source, held } => Reading {
-                judge,
-                batch: &batch,
-                purpose: Purpose::SecondRead,
-                leased: vec![*source],
-                lease: claim.lease_until,
-                held: Some(held),
-            },
-        };
         let mut report = JudgeReport {
             workspace: batch.workspace.clone(),
-            second_read: reading.held.is_some(),
-            new_beads: reading.leased.len() as u32,
             ..JudgeReport::default()
+        };
+        let reading = match &batch.work {
+            JudgeWork::Window(leased) => {
+                report.new_beads = leased.len() as u32;
+                let leased = match &judge.triage {
+                    Some(sorter) => self.sort(
+                        store,
+                        triage,
+                        (judge, sorter),
+                        (&batch, leased, claim.lease_until),
+                        &mut report,
+                    )?,
+                    None => leased.clone(),
+                };
+                if leased.is_empty() {
+                    // Every bead was passed over, so there is nothing to
+                    // read. Their work is done.
+                    report.problem = Some("passed_over");
+                    return Ok(JudgeRound::Handled(report));
+                }
+                Reading {
+                    judge,
+                    batch: &batch,
+                    purpose: Purpose::Judge,
+                    leased,
+                    lease: claim.lease_until,
+                    held: None,
+                }
+            }
+            JudgeWork::SecondRead { source, held } => {
+                report.second_read = true;
+                report.new_beads = 1;
+                Reading {
+                    judge,
+                    batch: &batch,
+                    purpose: Purpose::SecondRead,
+                    leased: vec![*source],
+                    lease: claim.lease_until,
+                    held: Some(held),
+                }
+            }
         };
         self.read(store, transport, &reading, &mut report)?;
         Ok(JudgeRound::Handled(report))
+    }
+
+    /// Has the triage sort the beads that were handed out for the first
+    /// time, and returns the beads the judge is to read: every bead but
+    /// those passed over.
+    ///
+    /// Nothing a triage does can lose a bead its read. If it may not be
+    /// asked, its call fails or its reply cannot be read, nothing is set
+    /// aside and the round says why. Its reply is not repaired: the judge
+    /// reading a few beads it need not have costs less than asking again.
+    fn sort(
+        &self,
+        store: &mut dyn Store,
+        transport: Option<&dyn ModelTransport>,
+        (judge, triage): (&CompiledJudge, &CompiledTriage),
+        (batch, leased, lease): (&JudgeBatch, &[LeasedBead], Timestamp),
+        report: &mut JudgeReport,
+    ) -> Result<Vec<LeasedBead>, EngineError> {
+        // A bead handed out before was sorted then, or a call made for it
+        // failed. Either way it is read now.
+        let first: Vec<BeadId> = leased
+            .iter()
+            .filter(|bead| bead.attempts <= 1)
+            .map(|bead| bead.bead_id)
+            .collect();
+        if first.is_empty() {
+            return Ok(leased.to_vec());
+        }
+        let Some(transport) = transport else {
+            report.triage_problem = Some("no_transport");
+            return Ok(leased.to_vec());
+        };
+        let max_output_tokens = triage.binding.max_output_tokens;
+        let now = self.clock.now().truncated_to_micros();
+        let request = JudgePermitRequest {
+            workspace: &batch.workspace,
+            purpose: Purpose::Triage,
+            new: &first,
+            // The few beads nearest the new ones, so that a short reply is
+            // read beside what it answers. No dispute is brought in: what
+            // a bead says of an old one is the judge's to find.
+            window: WindowOf::Near {
+                within_ms: judge.settings.window_ms,
+                max_beads: judge.settings.max_triage_context_beads,
+                max_bytes: judge.settings.max_window_bytes,
+                conflict_beads: 0,
+            },
+            destination: &triage.destination,
+            reader: &triage.reader_ref,
+            attempt: 1,
+            repairs: None,
+            sending: &|shown| {
+                let request = render_triage(shown, max_output_tokens);
+                let bytes = content_bytes(shown);
+                (bytes > 0).then(|| Sending {
+                    bytes,
+                    reserved_tokens: u64::from(max_output_tokens)
+                        + tokens_in((request.system.len() + request.user.len()) as u64),
+                })
+            },
+            budget: triage.binding.budget,
+            at: now,
+        };
+        let permit = asked_again(|| store.permit_judgment(&request))?;
+        let (call_id, shown) = match permit {
+            JudgePermit::Granted { call_id, shown, .. } => (call_id, shown),
+            // No receipt was written and nothing is sent. The read that
+            // follows is refused or permitted on its own terms, and
+            // settles each bead.
+            refused => {
+                report.triage_problem = Some(match refused {
+                    JudgePermit::OverBudget => "over_budget",
+                    JudgePermit::NothingToCompare(_) => "nothing_to_compare",
+                    JudgePermit::NothingToJudge(_) => "nothing_to_sort",
+                    JudgePermit::Unsendable | JudgePermit::Granted { .. } => "nothing_to_show",
+                });
+                return Ok(leased.to_vec());
+            }
+        };
+        let finish = |store: &mut dyn Store,
+                      result: CallResult,
+                      usage: Option<Usage>,
+                      sorted: Option<&TriageWrite>| {
+            let finish = TriageFinish {
+                call_id,
+                workspace: &batch.workspace,
+                lease,
+                result,
+                usage,
+                sorted,
+                reader: &triage.reader_ref,
+                at: self.clock.now().truncated_to_micros(),
+            };
+            // The store records the end of a call once, so a store that
+            // is busy for a moment can be asked again.
+            asked_again(|| store.finish_triage(&finish))
+        };
+        report.triage_calls += 1;
+        let request = render_triage(&shown, max_output_tokens);
+        let response = match transport.send(&triage.binding, &request) {
+            Ok(response) => response,
+            Err(e) => {
+                let failed = failure(&e, 0);
+                report.triage_problem = Some(failed.problem);
+                finish(store, failed.result, None, None)?;
+                return Ok(leased.to_vec());
+            }
+        };
+        report.triage_input_tokens = response.usage.input_tokens;
+        report.triage_output_tokens = response.usage.output_tokens;
+        let sorted = match validate_triage(&response.text, &shown) {
+            Ok(sorted) => TriageWrite {
+                triage_rev: TRIAGE_REV,
+                sorted: sorted.sorted,
+                passed_over: sorted.passed_over,
+            },
+            Err(_) => {
+                report.triage_problem = Some("reply_invalid");
+                finish(store, CallResult::Rejected, Some(response.usage), None)?;
+                return Ok(leased.to_vec());
+            }
+        };
+        let finished = finish(
+            store,
+            CallResult::Accepted,
+            Some(response.usage),
+            Some(&sorted),
+        )?;
+        report.sorted = sorted.sorted.len() as u32;
+        report.passed_over = finished.passed_over.len() as u32;
+        Ok(leased
+            .iter()
+            .filter(|bead| !finished.passed_over.contains(&bead.bead_id))
+            .copied()
+            .collect())
     }
 
     fn read(
@@ -926,5 +1166,80 @@ max_output_tokens = 2000
         let stray = refused(r#"binding = "host=db user=engine password = hunter2""#, "");
         assert!(stray.contains("is not the id of a configured"), "{stray}");
         assert!(!stray.contains("hunter2"), "{stray}");
+    }
+
+    #[test]
+    fn a_triage_is_a_second_binding_and_is_off_unless_one_is_named() {
+        const QUICK: &str = r#"
+[[binding]]
+id = "quick"
+provider = "stand-in"
+endpoint = "https://Sorter.example.com/v1"
+model = "stand-in-small"
+max_output_tokens = 300
+timeout_ms = 20000
+"#;
+        let plain = engine(r#"binding = "careful""#, QUICK).unwrap();
+        let plain = plain.judge().unwrap();
+        assert!(plain.triage.is_none());
+        assert_eq!(plain.lease_ms(), 300_000);
+
+        let sorted = engine("binding = \"careful\"\ntriage_binding = \"quick\"", QUICK).unwrap();
+        let judge = sorted.judge().unwrap();
+        let triage = judge.triage.as_ref().unwrap();
+        // It sends text somewhere of its own, which a scope consents to.
+        assert_eq!(triage.destination, "sorter.example.com");
+        assert_eq!(
+            (
+                triage.reader_ref.binding_id.as_str(),
+                triage.reader_ref.model.as_str(),
+                triage.reader_ref.prompt_rev
+            ),
+            ("quick", "stand-in-small", crate::judge::TRIAGE_REV)
+        );
+        // A triage decides which beads a judge reads and nothing of how:
+        // the judge is the same judge with one and without.
+        assert_eq!(judge.reader_ref, plain.reader_ref);
+        assert_ne!(triage.reader_ref.binding_rev, judge.reader_ref.binding_rev);
+        // Its one call is made under the lease, which is longer by the
+        // time that call may take.
+        assert_eq!(judge.lease_ms(), 320_000);
+        assert_eq!(judge.settings.max_triage_context_beads, 3);
+
+        let refused = |judge: &str, binding: &str| engine(judge, binding).unwrap_err();
+        assert!(
+            refused("binding = \"careful\"\ntriage_binding = \"hasty\"", QUICK)
+                .contains("judge.triage_binding `hasty` is not a configured [[binding]]")
+        );
+        let stray = refused(
+            "binding = \"careful\"\ntriage_binding = \"password = hunter2\"",
+            QUICK,
+        );
+        assert!(
+            stray.contains("judge.triage_binding is not the id"),
+            "{stray}"
+        );
+        assert!(!stray.contains("hunter2"), "{stray}");
+        for setting in [
+            "max_triage_context_beads = 0",
+            "max_triage_context_beads = 17",
+        ] {
+            let said = refused(
+                &format!("binding = \"careful\"\ntriage_binding = \"quick\"\n{setting}"),
+                QUICK,
+            );
+            assert!(
+                said.contains("judge.max_triage_context_beads must be 1 to 16"),
+                "{setting}: {said}"
+            );
+        }
+        // A triage's reply is limited as any reply is.
+        assert!(
+            refused(
+                "binding = \"careful\"\ntriage_binding = \"quick\"",
+                &QUICK.replace("max_output_tokens = 300", "max_output_tokens = 0")
+            )
+            .contains("binding `quick`: max_output_tokens must be 1 or more")
+        );
     }
 }

@@ -640,6 +640,7 @@ fn read(config_path: &Path, command: ReadCommand) -> Result<ExitCode, Stop> {
                     "stored": totals.stored,
                     "judged": totals.judged,
                     "verdicts": totals.verdicts,
+                    "passed_over": totals.passed_over,
                     "embedded": totals.embedded,
                     "calls": totals.calls,
                     "input_tokens": totals.input_tokens,
@@ -727,7 +728,11 @@ fn read(config_path: &Path, command: ReadCommand) -> Result<ExitCode, Stop> {
             // did, which is what a judge is shown of it.
             if let Some(judge) = judge {
                 let again = reread.then_some(&judge.reader_ref);
-                let (chunks, tool_calls, _) = queued(store.queue_judgments(&scope, again, now)?)?;
+                // What the triage configured now passed over stays passed
+                // over. What another did is sorted again, or read.
+                let sorter = judge.triage.as_ref().map(|triage| &triage.reader_ref);
+                let (chunks, tool_calls, _) =
+                    queued(store.queue_judgments(&scope, again, sorter, now)?)?;
                 report::print(json!({
                     "scope": scope,
                     "work": Purpose::Judge.as_str(),

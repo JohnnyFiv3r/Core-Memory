@@ -18,7 +18,8 @@ use core_memory_core::StoreError;
 use core_memory_core::store::{
     ChainWrite, Change, DisputeWrite, HeldArrows, JudgeBatch, JudgeClaim, JudgePermit,
     JudgePermitRequest, JudgeWork, JudgmentFinish, JudgmentFinished, JudgmentWrite, LeasedBead,
-    Purpose, ScopeState, Sending, Shown, ShownBead, ShownContent, WindowOf, Withheld,
+    Purpose, ScopeState, Sending, Shown, ShownBead, ShownContent, TriageFinish, TriageFinished,
+    WindowOf, Withheld,
 };
 use postgres::GenericClient;
 use postgres::types::Json;
@@ -991,7 +992,10 @@ impl PostgresStore {
         &mut self,
         request: &JudgePermitRequest<'_>,
     ) -> Result<JudgePermit, StoreError> {
-        if !matches!(request.purpose, Purpose::Judge | Purpose::SecondRead) {
+        if !matches!(
+            request.purpose,
+            Purpose::Judge | Purpose::SecondRead | Purpose::Triage
+        ) {
             return Err(corrupt("a judge's permit was asked for another purpose"));
         }
         let mut tx = write_transaction(self.client()?)?;
@@ -1249,17 +1253,144 @@ impl PostgresStore {
         Ok(finished)
     }
 
+    pub(crate) fn write_finish_triage(
+        &mut self,
+        f: &TriageFinish<'_>,
+    ) -> Result<TriageFinished, StoreError> {
+        let mut tx = write_transaction(self.client()?)?;
+        // One number, for the row of what a valid reply sorted.
+        let seq = begin_workspace_write(&mut tx, f.workspace, f.sorted.map(|_| 1))?;
+        // A provider's own count of tokens is a number from outside.
+        let tokens = |count: u64| i64::try_from(count).unwrap_or(i64::MAX);
+        let recorded = tx
+            .execute(
+                "INSERT INTO core_memory.outbound_results
+                     (call_id, result, input_tokens, output_tokens, finished_at)
+                 SELECT o.call_id, $2, $3, $4, $5
+                   FROM core_memory.outbound_calls AS o
+                  WHERE o.call_id = $1 AND o.workspace_id = $6 AND o.purpose = 'triage'
+                 ON CONFLICT (call_id) DO NOTHING",
+                &[
+                    &f.call_id.0,
+                    &f.result.as_str(),
+                    &f.usage.map(|u| tokens(u.input_tokens)),
+                    &f.usage.map(|u| tokens(u.output_tokens)),
+                    &f.at.0,
+                    &f.workspace,
+                ],
+            )
+            .map_err(backend)?;
+        if recorded == 0 {
+            // The end of this call is recorded: an earlier try committed,
+            // and its answer was lost on the way back. What that try
+            // passed over stands. Or the call has no receipt of a triage
+            // in this workspace, and then nothing is passed over for it.
+            // Nothing was written here, and the number taken is given back.
+            let passed: Vec<Uuid> = tx
+                .query_opt(
+                    "SELECT passed_over FROM core_memory.triage_reads WHERE call_id = $1",
+                    &[&f.call_id.0],
+                )
+                .map_err(backend)?
+                .map(|row| row.get(0))
+                .unwrap_or_default();
+            tx.rollback().map_err(backend)?;
+            return Ok(TriageFinished {
+                passed_over: passed.into_iter().map(BeadId).collect(),
+            });
+        }
+        let Some(sorted) = f.sorted else {
+            tx.commit().map_err(backend)?;
+            return Ok(TriageFinished::default());
+        };
+        // Only beads the call's receipt names: a triage says nothing of a
+        // bead it was not shown.
+        let named: Vec<Uuid> = tx
+            .query_one(
+                "SELECT bead_ids FROM core_memory.outbound_calls WHERE call_id = $1",
+                &[&f.call_id.0],
+            )
+            .map_err(backend)?
+            .get::<_, Option<Vec<Uuid>>>(0)
+            .unwrap_or_default();
+        let answered: Vec<Uuid> = sorted
+            .sorted
+            .iter()
+            .map(|bead| bead.0)
+            .filter(|id| named.contains(id))
+            .collect();
+        let aside: Vec<Uuid> = sorted
+            .passed_over
+            .iter()
+            .map(|bead| bead.0)
+            .filter(|id| answered.contains(id))
+            .collect();
+        // Of the beads set aside, those whose work is done now: live, in a
+        // scope that is active, and still held under this call's lease. A
+        // bead erased while the triage read has no work. One whose scope
+        // stopped, or whose work was handed to another worker after this
+        // one's lease ran out, stays a judge's to read.
+        let passed: Vec<Uuid> = tx
+            .query(
+                "DELETE FROM core_memory.work AS w
+                  USING core_memory.beads AS b
+                   JOIN core_memory.scopes AS s ON s.scope = b.scope
+                  WHERE w.kind = 'judge' AND w.item_id = ANY ($2)
+                    AND w.state = 'leased' AND w.leased_until = $3
+                    AND b.bead_id = w.item_id AND b.workspace_id = $1
+                    AND b.state = 'live' AND s.state = 'active'
+                 RETURNING w.item_id",
+                &[&f.workspace, &aside, &f.lease.0],
+            )
+            .map_err(backend)?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        if !answered.is_empty() {
+            let seq = seq.ok_or_else(|| corrupt("a workspace gave no change number"))?;
+            tx.execute(
+                "INSERT INTO core_memory.triage_reads (
+                     call_id, workspace_id, seq, sorted_beads, passed_over, triage_rev,
+                     binding_id, binding_rev, model, sorted_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                &[
+                    &f.call_id.0,
+                    &f.workspace,
+                    &seq,
+                    &answered,
+                    &passed,
+                    &to_i32(sorted.triage_rev, "triage revision")?,
+                    &f.reader.binding_id,
+                    &f.reader.binding_rev.as_bytes().as_slice(),
+                    &f.reader.model,
+                    &f.at.0,
+                ],
+            )
+            .map_err(backend)?;
+        }
+        tx.commit().map_err(backend)?;
+        Ok(TriageFinished {
+            passed_over: passed.into_iter().map(BeadId).collect(),
+        })
+    }
+
     /// Queues for the judge the beads of a scope that no judge has read
     /// as new: those stored before a judge was configured. With `again`,
     /// also those that only other judges than this one have read. A tool
     /// call's bead is queued only once a model has written about the call.
+    ///
+    /// A bead a triage passed over was sorted, and is not queued. With
+    /// `again` it is, unless `sorter`, the triage configured now, is the
+    /// one that passed it over: another triage may sort it differently,
+    /// and a judge with none reads it.
     pub fn queue_judgments(
         &mut self,
         scope: &str,
         again: Option<&ReaderRef>,
+        sorter: Option<&ReaderRef>,
         at: Timestamp,
     ) -> Result<QueuedReads, StoreError> {
-        let queued = self.write_queue_judgments(scope, again, at);
+        let queued = self.write_queue_judgments(scope, again, sorter, at);
         self.settled(queued)
     }
 
@@ -1267,6 +1398,7 @@ impl PostgresStore {
         &mut self,
         scope: &str,
         again: Option<&ReaderRef>,
+        sorter: Option<&ReaderRef>,
         at: Timestamp,
     ) -> Result<QueuedReads, StoreError> {
         let mut tx = write_transaction(self.client()?)?;
@@ -1280,6 +1412,7 @@ impl PostgresStore {
             Some(_) => {}
         }
         let this_judge = again.map(|judge| judge.binding_rev.as_bytes().as_slice());
+        let this_sorter = sorter.map(|sorter| sorter.binding_rev.as_bytes().as_slice());
         let rows = tx
             .query(
                 "INSERT INTO core_memory.work
@@ -1295,10 +1428,14 @@ impl PostgresStore {
                         SELECT 1 FROM core_memory.judge_reads AS r
                          WHERE r.new_beads @> ARRAY[b.bead_id] AND r.read_no = 1
                            AND ($3::bytea IS NULL OR r.binding_rev = $3))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM core_memory.triage_reads AS t
+                         WHERE t.passed_over @> ARRAY[b.bead_id]
+                           AND ($3::bytea IS NULL OR t.binding_rev = $4::bytea))
                  ON CONFLICT (kind, item_id) DO NOTHING
                  RETURNING (SELECT x.kind FROM core_memory.beads AS x
                              WHERE x.bead_id = item_id)",
-                &[&scope, &at.0, &this_judge],
+                &[&scope, &at.0, &this_judge, &this_sorter],
             )
             .map_err(backend)?;
         tx.commit().map_err(backend)?;

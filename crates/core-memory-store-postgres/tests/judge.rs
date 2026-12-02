@@ -277,7 +277,7 @@ fn handled(round: JudgeRound) -> JudgeReport {
 }
 
 fn round(w: &mut World, transport: &dyn ModelTransport) -> JudgeRound {
-    w.engine.judge_once(&mut w.store, transport).unwrap()
+    w.engine.judge_once(&mut w.store, transport, None).unwrap()
 }
 
 /// Rows of a query as strings, for comparing what a table holds.
@@ -3220,7 +3220,7 @@ fn judging_waits_for_a_migration_holding_nothing_else() {
     {
         let (db, engine) = (&w.db, &w.engine);
         let report = behind_a_migration(db, "judge_once", || {
-            engine.judge_once(&mut store, &transport)
+            engine.judge_once(&mut store, &transport, None)
         });
         assert_eq!(handled(report.unwrap()).judged, 2);
     }
@@ -3257,7 +3257,7 @@ fn judging_waits_for_a_migration_holding_nothing_else() {
     assert_eq!(finished.unwrap().verdicts, 0);
     let now = w.clock.now();
     let queued = behind_a_migration(db, "queue_judgments", || {
-        store.queue_judgments("acme", None, now)
+        store.queue_judgments("acme", None, None, now)
     });
     assert_eq!(
         queued.unwrap(),
@@ -3626,26 +3626,39 @@ fn beads_stored_before_there_was_a_judge_are_queued_when_asked() {
         tool_calls: 0,
         embeddings: 0,
     };
-    assert_eq!(w.store.queue_judgments("acme", None, now).unwrap(), queued);
+    assert_eq!(
+        w.store.queue_judgments("acme", None, None, now).unwrap(),
+        queued
+    );
     let none = QueuedReads::Queued {
         chunks: 0,
         tool_calls: 0,
         embeddings: 0,
     };
-    assert_eq!(w.store.queue_judgments("acme", None, now).unwrap(), none);
+    assert_eq!(
+        w.store.queue_judgments("acme", None, None, now).unwrap(),
+        none
+    );
     assert_eq!(handled(round(&mut w, &transport)).judged, 2);
     // What a judge has read is not queued again,
-    assert_eq!(w.store.queue_judgments("acme", None, now).unwrap(), none);
+    assert_eq!(
+        w.store.queue_judgments("acme", None, None, now).unwrap(),
+        none
+    );
     // unless it is another judge that asks.
     let this = w.engine.judge().unwrap().reader_ref.clone();
     assert_eq!(
-        w.store.queue_judgments("acme", Some(&this), now).unwrap(),
+        w.store
+            .queue_judgments("acme", Some(&this), None, now)
+            .unwrap(),
         none
     );
     let mut other = this.clone();
     other.binding_rev = core_memory_contract::Sha256Digest::of(b"another judge");
     assert_eq!(
-        w.store.queue_judgments("acme", Some(&other), now).unwrap(),
+        w.store
+            .queue_judgments("acme", Some(&other), None, now)
+            .unwrap(),
         queued
     );
     // Nothing is queued for a scope that is not active.
@@ -3653,11 +3666,11 @@ fn beads_stored_before_there_was_a_judge_are_queued_when_asked() {
         .set_scope_state("acme", core_memory_core::store::ScopeState::Paused)
         .unwrap();
     assert_eq!(
-        w.store.queue_judgments("acme", None, now).unwrap(),
+        w.store.queue_judgments("acme", None, None, now).unwrap(),
         QueuedReads::ScopeNotActive(Some(core_memory_core::store::ScopeState::Paused))
     );
     assert_eq!(
-        w.store.queue_judgments("nowhere", None, now).unwrap(),
+        w.store.queue_judgments("nowhere", None, None, now).unwrap(),
         QueuedReads::ScopeNotActive(None)
     );
 }
@@ -3713,9 +3726,9 @@ fn the_engine_role_judges_and_cannot_rewrite_what_was_judged() {
             {"id": "N3", "unsure": ["N1"], "related": [{"to": "N2", "arrow": "same-memory"}]},
         ], "names": [{"a": "N3", "a_name": "More", "b": "N2", "b_name": "launch"}]}))
     });
-    let first = handled(w.engine.judge_once(&mut store, &transport).unwrap());
+    let first = handled(w.engine.judge_once(&mut store, &transport, None).unwrap());
     assert_eq!((first.held, first.groups, first.names), (1, 1, 1));
-    let second = handled(w.engine.judge_once(&mut store, &transport).unwrap());
+    let second = handled(w.engine.judge_once(&mut store, &transport, None).unwrap());
     assert_eq!((second.second_read, second.chains), (true, 1));
 
     let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
@@ -3942,7 +3955,9 @@ fn what_another_judge_says_again_is_stored_once() {
     let judge = w.engine.judge().unwrap().reader_ref.clone();
     let now = w.clock.now();
     assert_eq!(
-        w.store.queue_judgments("acme", Some(&judge), now).unwrap(),
+        w.store
+            .queue_judgments("acme", Some(&judge), None, now)
+            .unwrap(),
         QueuedReads::Queued {
             chunks: 4,
             tool_calls: 0,
@@ -4005,7 +4020,9 @@ fn what_another_judge_says_again_is_stored_once() {
     // queued for it again.
     assert_eq!(round(&mut w, &transport), JudgeRound::Idle);
     assert_eq!(
-        w.store.queue_judgments("acme", Some(&judge), now).unwrap(),
+        w.store
+            .queue_judgments("acme", Some(&judge), None, now)
+            .unwrap(),
         QueuedReads::Queued {
             chunks: 0,
             tool_calls: 0,
@@ -4365,7 +4382,7 @@ fn a_late_second_read_settles_no_arrow_it_did_not_read() {
                 {"to": "B1", "arrow": "repl-by"}]},
         ], "names": []}))
     });
-    let report = handled(w.engine.judge_once(&mut b_store, &other).unwrap());
+    let report = handled(w.engine.judge_once(&mut b_store, &other, None).unwrap());
     assert_eq!(report.held, 1, "{report:?}");
     let held = |w: &World| {
         rows(
@@ -4733,7 +4750,7 @@ fn beads_queued_after_later_ones_were_read_beside_them_are_not_read_with_them_ag
     // The two are then queued. They are read with each other, and not
     // again with the third: this judge has read both of those pairs.
     let now = w.clock.now();
-    w.store.queue_judgments("acme", None, now).unwrap();
+    w.store.queue_judgments("acme", None, None, now).unwrap();
     let report = handled(round(&mut w, &transport));
     assert_eq!(
         (report.new_beads, report.window_beads, report.verdicts),
@@ -4754,7 +4771,10 @@ fn beads_queued_after_later_ones_were_read_beside_them_are_not_read_with_them_ag
     let other_config = judge_config("second_read = false", "").replace("stand-in-1", "stand-in-2");
     w.engine = common::engine_with(&other_config, &w.clock);
     let this = w.engine.judge().unwrap().reader_ref.clone();
-    let queued = w.store.queue_judgments("acme", Some(&this), now).unwrap();
+    let queued = w
+        .store
+        .queue_judgments("acme", Some(&this), None, now)
+        .unwrap();
     assert_eq!(
         queued,
         QueuedReads::Queued {
@@ -5015,7 +5035,7 @@ fn version_7_changes_the_rules_of_held_arrows_and_nothing_else_a_host_sees() {
     let before = common::fingerprint(&mut client, &names);
     assert!(before.len() > 200, "{}", before.len());
 
-    db.migrate();
+    core_memory_store_postgres::testing::migrate_to(&mut client, 7);
 
     // No table, view or function is added, and every column, right, view
     // and function is as it was. What changes are four rules, each named:
@@ -5074,4 +5094,583 @@ fn version_7_changes_the_rules_of_held_arrows_and_nothing_else_a_host_sees() {
         "PRIMARY KEY (source_bead, arrow)"
     );
     assert!(rule(&mut client, "pending_chains_arrow_check").contains("'!contradicts'"));
+}
+
+// ---- a triage before the read ----
+
+const SORTER: &str = "sorter.test:8080";
+
+/// A world whose judge has a triage on a binding of its own. Scope `acme`
+/// has granted the judge's destination, and the triage's unless `granted`
+/// says otherwise.
+fn sorting(judge: &str, granted: bool) -> World {
+    let w = World::with_config(&judge_config(
+        &format!("second_read = false\ntriage_binding = \"quick\"\n{judge}"),
+        r#"
+[[binding]]
+id = "quick"
+provider = "stand-in"
+endpoint = "http://Sorter.Test:8080/v1"
+model = "stand-in-small"
+max_output_tokens = 300
+"#,
+    ));
+    allow(&w, "acme");
+    if granted {
+        grant(&w, "acme", SORTER);
+    }
+    w
+}
+
+fn grant(w: &World, scope: &str, destination: &str) {
+    w.db.connect()
+        .batch_execute(&format!(
+            "SELECT core_memory.grant_destination('{scope}', '{destination}')"
+        ))
+        .unwrap();
+}
+
+/// A triage that sets aside every new memory whose text holds one of
+/// `aside`, and keeps the others.
+fn setting_aside(
+    aside: &'static [&'static str],
+) -> impl Fn(&ModelRequest) -> Result<ModelResponse, TransportError> + Send + Sync {
+    move |request| {
+        let (_, new) = shown(request);
+        let sorted: Vec<Value> = new
+            .iter()
+            .map(|memory| {
+                let text = memory["text"].as_str().unwrap_or_default();
+                let say = if aside.iter().any(|part| text.contains(part)) {
+                    "aside"
+                } else {
+                    "keep"
+                };
+                json!({"id": memory["id"], "say": say})
+            })
+            .collect();
+        Ok(ModelResponse {
+            text: json!({"sorted": sorted}).to_string(),
+            usage: Usage {
+                input_tokens: 90,
+                output_tokens: 12,
+                ..Usage::default()
+            },
+        })
+    }
+}
+
+fn sorted_round(
+    w: &mut World,
+    judge: &dyn ModelTransport,
+    triage: &dyn ModelTransport,
+) -> JudgeReport {
+    handled(
+        w.engine
+            .judge_once(&mut w.store, judge, Some(triage))
+            .unwrap(),
+    )
+}
+
+/// The texts of memories a request showed.
+fn texts(memories: &[Value]) -> Vec<String> {
+    memories
+        .iter()
+        .map(|memory| memory["text"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// Every model call on record, in order: its purpose, where it sent text,
+/// its binding and how it ended.
+fn calls(w: &World) -> Vec<Vec<String>> {
+    rows(
+        w,
+        "SELECT o.purpose, o.destination, o.binding_id, r.result
+           FROM core_memory.outbound_calls AS o
+           LEFT JOIN core_memory.outbound_results AS r USING (call_id)
+          ORDER BY o.seq",
+    )
+}
+
+/// What every triage on record sorted and passed over, as the texts of
+/// the beads.
+fn sorted(w: &World) -> Vec<Vec<String>> {
+    rows(
+        w,
+        "SELECT (SELECT string_agg(t.text, ' | ' ORDER BY b.time_at, b.seq)
+                   FROM core_memory.beads AS b
+                   JOIN core_memory.chunk_text AS t ON t.chunk_id = b.chunk_id
+                  WHERE b.bead_id = ANY (r.sorted_beads)),
+                (SELECT string_agg(t.text, ' | ' ORDER BY b.time_at, b.seq)
+                   FROM core_memory.beads AS b
+                   JOIN core_memory.chunk_text AS t ON t.chunk_id = b.chunk_id
+                  WHERE b.bead_id = ANY (r.passed_over)),
+                r.triage_rev::text, r.binding_id, r.model
+           FROM core_memory.triage_reads AS r
+          ORDER BY r.seq",
+    )
+}
+
+#[test]
+fn a_triage_decides_which_new_beads_the_judge_reads() {
+    let mut w = sorting("", true);
+    bead(&mut w, &said("1", 0, "We ship the importer on Friday."));
+    let asked: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let aside = setting_aside(&["Thanks"]);
+    let sorter = FnTransport(|request: &ModelRequest| {
+        asked.lock().unwrap().push(request.clone());
+        aside(request)
+    });
+    let read: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let says = judge_saying(&[("Monday instead", "on Friday", "repl")]);
+    let judge = FnTransport(|request: &ModelRequest| {
+        read.lock().unwrap().push(request.clone());
+        says(request)
+    });
+    // One bead and nothing beside it: there is nothing to sort it against
+    // and nothing to read it with. No call is made.
+    let alone = sorted_round(&mut w, &judge, &sorter);
+    assert_eq!(
+        (
+            alone.triage_calls,
+            alone.triage_problem,
+            alone.calls,
+            alone.problem
+        ),
+        (0, Some("nothing_to_compare"), 0, Some("nothing_to_compare"))
+    );
+
+    let thanks = bead(&mut w, &said("2", 1, "Thanks, that sounds great!"));
+    bead(
+        &mut w,
+        &said("3", 2, "Actually, let's ship it Monday instead."),
+    );
+    let report = sorted_round(&mut w, &judge, &sorter);
+    assert_eq!(
+        (report.new_beads, report.sorted, report.passed_over),
+        (2, 2, 1)
+    );
+    // The triage's call is counted apart from the judge's.
+    assert_eq!(
+        (
+            report.triage_calls,
+            report.triage_input_tokens,
+            report.triage_output_tokens,
+            report.triage_problem
+        ),
+        (1, 90, 12, None)
+    );
+    assert_eq!(
+        (
+            report.calls,
+            report.input_tokens,
+            report.judged,
+            report.chains,
+            report.problem
+        ),
+        (1, 500, 1, 1, None)
+    );
+
+    // The triage was shown the new beads beside what came before them.
+    let (beside, new) = shown(&asked.lock().unwrap()[0]);
+    assert_eq!(texts(&beside), ["We ship the importer on Friday."]);
+    assert_eq!(
+        texts(&new),
+        [
+            "Thanks, that sounds great!",
+            "Actually, let's ship it Monday instead."
+        ]
+    );
+    // The judge read the one that was kept. The one passed over stands
+    // beside it, as any stored bead does.
+    let (beside, new) = shown(&read.lock().unwrap()[0]);
+    assert_eq!(texts(&new), ["Actually, let's ship it Monday instead."]);
+    assert_eq!(
+        texts(&beside),
+        [
+            "We ship the importer on Friday.",
+            "Thanks, that sounds great!"
+        ]
+    );
+
+    // What was sorted is on record by ID, with the triage that sorted it.
+    assert_eq!(
+        sorted(&w),
+        [[
+            "Thanks, that sounds great! | Actually, let's ship it Monday instead.",
+            "Thanks, that sounds great!",
+            "1",
+            "quick",
+            "stand-in-small"
+        ]]
+    );
+    // Each call has a receipt for its own binding and destination.
+    assert_eq!(
+        calls(&w),
+        [
+            ["triage", SORTER, "quick", "accepted"],
+            ["judge", DESTINATION, "careful", "accepted"]
+        ]
+    );
+    // The triage's receipt names every bead it was shown.
+    assert_eq!(
+        w.count(
+            "SELECT cardinality(bead_ids)::bigint FROM core_memory.outbound_calls
+              WHERE purpose = 'triage'"
+        ),
+        3
+    );
+    // Nothing is owed: the bead passed over has no read of its own.
+    assert_eq!(w.store.work_counts(Purpose::Judge).unwrap().ready, 0);
+    assert_eq!(w.count("SELECT count(*) FROM core_memory.work"), 0);
+    assert_eq!(
+        w.db.connect()
+            .query_one(
+                "SELECT count(*) FROM core_memory.judge_reads WHERE new_beads @> ARRAY[$1::uuid]",
+                &[&thanks.0],
+            )
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+
+    // It is stored and found as any other bead.
+    let found = recalled(&mut w, "thanks great", 0, None);
+    assert!(
+        recalled_as(&found)
+            .iter()
+            .any(|(text, ..)| text == "Thanks, that sounds great!")
+    );
+    // And a later bead is read beside it.
+    bead(&mut w, &said("4", 3, "Monday works for the whole team."));
+    let later = sorted_round(&mut w, &judge, &sorter);
+    assert_eq!((later.sorted, later.passed_over, later.judged), (1, 0, 1));
+    let (beside, _) = shown(&read.lock().unwrap()[1]);
+    assert!(texts(&beside).contains(&"Thanks, that sounds great!".to_string()));
+
+    // Queueing what no judge has read leaves it passed over: it was
+    // sorted. So it is when asked again under the same triage. Another
+    // triage, or a judge with none, is owed it.
+    let now = w.clock.now();
+    let this = w.engine.judge().unwrap().reader_ref.clone();
+    let sorter_ref = w.engine.judge().unwrap().triage.clone().unwrap().reader_ref;
+    let queued = |chunks| QueuedReads::Queued {
+        chunks,
+        tool_calls: 0,
+        embeddings: 0,
+    };
+    // The first bead met nothing when it was new, and is owed a read as
+    // it was before there was a triage.
+    assert_eq!(
+        w.store.queue_judgments("acme", None, None, now).unwrap(),
+        queued(1)
+    );
+    assert_eq!(
+        w.store
+            .queue_judgments("acme", Some(&this), Some(&sorter_ref), now)
+            .unwrap(),
+        queued(0)
+    );
+    assert_eq!(
+        w.store
+            .queue_judgments("acme", Some(&this), None, now)
+            .unwrap(),
+        queued(1)
+    );
+}
+
+#[test]
+fn a_triage_that_cannot_be_read_sets_nothing_aside() {
+    let mut w = sorting("", true);
+    // No transport for the triage's binding: every bead is read, and the
+    // round says why nothing was sorted.
+    bead(&mut w, &said("1", 0, "The export job takes nine hours."));
+    bead(&mut w, &said("2", 1, "Hello!"));
+    let report = handled(round(&mut w, &FnTransport(nothing)));
+    assert_eq!(
+        (report.triage_calls, report.triage_problem, report.sorted),
+        (0, Some("no_transport"), 0)
+    );
+    assert_eq!((report.judged, report.problem), (2, None));
+
+    // The triage's provider is down. The read is made all the same.
+    bead(&mut w, &said("3", 2, "Thanks!"));
+    let down = FnTransport(|_: &ModelRequest| {
+        Err(TransportError::Transient {
+            message: "overloaded".into(),
+            retry_after_ms: None,
+        })
+    });
+    let report = sorted_round(&mut w, &FnTransport(nothing), &down);
+    assert_eq!(
+        (
+            report.triage_calls,
+            report.triage_problem,
+            report.passed_over
+        ),
+        (1, Some("provider_unavailable"), 0)
+    );
+    assert_eq!((report.judged, report.problem), (1, None));
+
+    // A reply that leaves a bead out is not half believed, and is not
+    // asked for again: both beads are read.
+    bead(&mut w, &said("4", 3, "Great, thanks."));
+    bead(&mut w, &said("5", 4, "The job now takes two hours."));
+    let half = FnTransport(|request: &ModelRequest| {
+        let (_, new) = shown(request);
+        answer(json!({"sorted": [{"id": new[0]["id"], "say": "aside"}]}))
+    });
+    let report = sorted_round(&mut w, &FnTransport(nothing), &half);
+    assert_eq!(
+        (
+            report.triage_calls,
+            report.triage_problem,
+            report.passed_over
+        ),
+        (1, Some("reply_invalid"), 0)
+    );
+    assert_eq!((report.judged, report.problem), (2, None));
+
+    // Each triage call that was made has a receipt and an end, and none
+    // of them stored anything.
+    assert_eq!(
+        calls(&w)
+            .iter()
+            .filter(|call| call[0] == "triage")
+            .map(|call| call[3].clone())
+            .collect::<Vec<_>>(),
+        ["not_sent", "rejected"]
+    );
+    assert_eq!(w.count("SELECT count(*) FROM core_memory.triage_reads"), 0);
+    assert_eq!(w.count("SELECT count(*) FROM core_memory.work"), 0);
+}
+
+#[test]
+fn a_bead_is_sorted_once_and_a_bead_the_triage_may_not_see_is_read() {
+    let mut w = sorting("", true);
+    bead(&mut w, &said("1", 0, "The offsite is in May."));
+    bead(&mut w, &said("2", 1, "Book the venue by March."));
+    let sorter_calls = Mutex::new(0u32);
+    let keep = setting_aside(&[]);
+    let sorter = FnTransport(|request: &ModelRequest| {
+        *sorter_calls.lock().unwrap() += 1;
+        keep(request)
+    });
+    // The triage kept both, and then the judge's provider was down.
+    let down = FnTransport(|_: &ModelRequest| {
+        Err(TransportError::Transient {
+            message: "overloaded".into(),
+            retry_after_ms: None,
+        })
+    });
+    let report = sorted_round(&mut w, &down, &sorter);
+    assert_eq!(
+        (report.sorted, report.passed_over, report.problem),
+        (2, 0, Some("provider_unavailable"))
+    );
+    // Handed out again, the beads go straight to their read.
+    w.clock.advance_millis(1_000);
+    let report = sorted_round(&mut w, &FnTransport(nothing), &sorter);
+    assert_eq!(
+        (report.triage_calls, report.sorted, report.judged),
+        (0, 0, 2)
+    );
+    assert_eq!(*sorter_calls.lock().unwrap(), 1);
+
+    // A scope that has granted the judge and not the triage: its beads
+    // are not shown to the triage, and are read.
+    w.store.enroll_scope("beta", "w1").unwrap();
+    allow(&w, "beta");
+    bead(&mut w, &said_in("beta", "1", 2, "Thanks, all."));
+    bead(&mut w, &said("3", 3, "Hi there!"));
+    let asked: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let aside = setting_aside(&["Thanks", "Hi there"]);
+    let sorter = FnTransport(|request: &ModelRequest| {
+        asked.lock().unwrap().push(request.clone());
+        aside(request)
+    });
+    let read: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let judge = FnTransport(|request: &ModelRequest| {
+        read.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    let report = sorted_round(&mut w, &judge, &sorter);
+    assert_eq!(
+        (
+            report.new_beads,
+            report.sorted,
+            report.passed_over,
+            report.judged
+        ),
+        (2, 1, 1, 1)
+    );
+    let (_, new) = shown(&asked.lock().unwrap()[0]);
+    assert_eq!(texts(&new), ["Hi there!"]);
+    let (_, new) = shown(&read.lock().unwrap()[0]);
+    assert_eq!(texts(&new), ["Thanks, all."]);
+}
+
+#[test]
+fn beads_that_are_all_passed_over_get_no_read_and_what_was_sorted_is_kept() {
+    let mut w = sorting("", true);
+    bead(&mut w, &said("1", 0, "Deploys go out on Tuesdays."));
+    let unasked = FnTransport(
+        |_: &ModelRequest| -> Result<ModelResponse, TransportError> { panic!("no read is made") },
+    );
+    let sorter = FnTransport(setting_aside(&["Hi", "Thanks"]));
+    sorted_round(&mut w, &unasked, &sorter);
+    let hi = bead(&mut w, &said("2", 1, "Hi!"));
+    bead(&mut w, &said("3", 2, "Thanks!"));
+    let report = sorted_round(&mut w, &unasked, &sorter);
+    assert_eq!(
+        (report.new_beads, report.sorted, report.passed_over),
+        (2, 2, 2)
+    );
+    assert_eq!(
+        (report.calls, report.judged, report.problem),
+        (0, 0, Some("passed_over"))
+    );
+    assert_eq!(calls(&w), [["triage", SORTER, "quick", "accepted"]]);
+    assert_eq!(w.count("SELECT count(*) FROM core_memory.work"), 0);
+    assert_eq!(round(&mut w, &unasked), JudgeRound::Idle);
+
+    // What a triage sorted is a record of IDs. Nobody changes it, and it
+    // stays when a bead it names is erased.
+    let mut admin = w.db.connect();
+    for (sql, why) in [
+        (
+            "UPDATE core_memory.triage_reads SET passed_over = '{}'",
+            "cannot be changed",
+        ),
+        ("DELETE FROM core_memory.triage_reads", "cannot be deleted"),
+        ("TRUNCATE core_memory.triage_reads", "cannot be truncated"),
+    ] {
+        let message = match admin.batch_execute(sql) {
+            Ok(()) => "was allowed".to_string(),
+            Err(e) => e
+                .as_db_error()
+                .map_or(e.to_string(), |d| d.message().to_string()),
+        };
+        assert!(message.contains(why), "{sql}: {message}");
+    }
+    admin
+        .batch_execute("SELECT core_memory.erase_key('acme', 'slack/T01', '2', 'test', 'tester')")
+        .unwrap();
+    assert_eq!(
+        admin
+            .query_one(
+                "SELECT count(*) FROM core_memory.triage_reads WHERE passed_over @> ARRAY[$1::uuid]",
+                &[&hi.0],
+            )
+            .unwrap()
+            .get::<_, i64>(0),
+        1
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.beads WHERE state = 'erased'"),
+        1
+    );
+}
+
+#[test]
+fn a_triage_whose_destination_no_scope_allows_sorts_nothing() {
+    let mut w = sorting("", false);
+    bead(&mut w, &said("1", 0, "The offsite is in May."));
+    bead(&mut w, &said("2", 1, "Thanks!"));
+    let unasked = FnTransport(
+        |_: &ModelRequest| -> Result<ModelResponse, TransportError> {
+            panic!("nothing may be sent to the triage")
+        },
+    );
+    let report = sorted_round(&mut w, &FnTransport(nothing), &unasked);
+    assert_eq!(
+        (report.triage_calls, report.triage_problem, report.judged),
+        (0, Some("nothing_to_sort"), 2)
+    );
+    assert_eq!(calls(&w), [["judge", DESTINATION, "careful", "accepted"]]);
+}
+
+#[test]
+fn version_8_adds_what_a_triage_sorted_and_changes_nothing_else_a_host_sees() {
+    let db = core_memory_store_postgres::testing::TestDb::create_at(7);
+    let mut client = db.connect();
+    let names: Vec<String> = client
+        .query(
+            "SELECT c.relname::text FROM pg_catalog.pg_class AS c
+              WHERE c.relnamespace = 'core_memory'::regnamespace AND c.relkind IN ('r', 'v')
+             UNION
+             SELECT p.proname::text FROM pg_catalog.pg_proc AS p
+              WHERE p.pronamespace = 'core_memory'::regnamespace",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let before = common::fingerprint(&mut client, &names);
+    assert!(before.len() > 200, "{}", before.len());
+
+    db.migrate();
+
+    // Every table, view and function there was is as it was, but for one
+    // rule: a model call may be a triage's.
+    let after = common::fingerprint(&mut client, &names);
+    let named = |lines: Vec<&String>| -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| line.split(' ').take(3).collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    let rule = ["constraint outbound_calls outbound_calls_purpose_check"];
+    assert_eq!(
+        named(before.iter().filter(|line| !after.contains(line)).collect()),
+        rule
+    );
+    assert_eq!(
+        named(after.iter().filter(|line| !before.contains(line)).collect()),
+        rule
+    );
+    // And one table is new.
+    let added: Vec<String> = client
+        .query(
+            "SELECT c.relname::text FROM pg_catalog.pg_class AS c
+              WHERE c.relnamespace = 'core_memory'::regnamespace AND c.relkind IN ('r', 'v')
+                AND NOT c.relname = ANY ($1)",
+            &[&names],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(added, ["triage_reads"]);
+    // A receipt of a triage names beads and no scope, as a judge's does.
+    let mut receipt = |purpose: &str, scope: &str, beads: &str| -> String {
+        let made = client.batch_execute(&format!(
+            "BEGIN;
+             INSERT INTO core_memory.workspaces (workspace_id, id_key, created_at)
+             VALUES ('w9', decode(repeat('07', 32), 'hex'), clock_timestamp())
+             ON CONFLICT DO NOTHING;
+             INSERT INTO core_memory.outbound_calls (
+                 call_id, workspace_id, seq, purpose, scope, destination, binding_id,
+                 binding_rev, model, attempt, repairs, chunk_ids, bead_ids, bytes_sent,
+                 reserved_tokens, permitted_at
+             ) VALUES (
+                 gen_random_uuid(), 'w9', 1, '{purpose}', {scope}, 'sorter.test', 'quick',
+                 decode(repeat('01', 32), 'hex'), 'm', 1, NULL, '{{}}', {beads}, 10, 10,
+                 clock_timestamp());
+             ROLLBACK;"
+        ));
+        let said = match made {
+            Ok(()) => "allowed".to_string(),
+            Err(e) => e
+                .as_db_error()
+                .map_or(e.to_string(), |d| d.message().to_string()),
+        };
+        let _ = client.batch_execute("ROLLBACK");
+        said
+    };
+    let a_bead = "ARRAY[gen_random_uuid()]";
+    assert_eq!(receipt("triage", "NULL", a_bead), "allowed");
+    assert!(receipt("triage", "NULL", "NULL").contains("outbound_calls_beads_check"));
+    assert!(receipt("sorting", "NULL", a_bead).contains("outbound_calls_purpose_check"));
 }

@@ -88,13 +88,14 @@ All tables are in the `core_memory` schema.
 | `pins` | The hash of each profile and chunker revision ever used. | Not erased. |
 | `erasures` | The journal of erasures: IDs, reason, actor, time, `seq`. | Kept. Replayed after a backup restore. |
 | `scope_destinations` | Where a scope's text may be sent: destination and whether it is granted or revoked. | Not erased. |
-| `outbound_calls` | One receipt for each model call: destination, binding, the chunk IDs sent and, for a judge's call, every bead shown, byte and token counts, `seq`. No text. | Kept. |
+| `outbound_calls` | One receipt for each model call: destination, binding, the chunk IDs sent and, for a judge's or a triage's call, every bead shown, byte and token counts, `seq`. No text. | Kept. |
 | `outbound_results` | How each call ended, and the tokens it used. | Kept. |
 | `chunk_reads` | What a model read in a chunk: a type of the vocabulary or why none, the reader that read it, `seq`. | Deleted. |
 | `chunk_read_spans` | Where a read found an entity, an action or an outcome: byte ranges of the chunk's text. | Deleted. |
 | `tool_outcomes` | What a model wrote about one tool call: a short action, a short outcome and a status, with the reader and the compressor that produced them, `seq`. | Deleted. |
 | `chunk_vectors` | The vector an embedding model gave a chunk's text, with the embedder's revision, how much of the text it was made from, `seq` (see [Finding the meaning](#finding-the-meaning)). | Deleted, in the statement that deletes the text. |
 | `judge_reads` | One row for each read by a judge that was stored: the beads it was shown, by ID, the rubric and binding revisions, `seq`. | Kept. |
+| `triage_reads` | One row for each triage whose reply was stored: the beads it sorted and, of them, the ones passed over, by ID, the triage and binding revisions, `seq` (see [A triage before the read](#a-triage-before-the-read)). | Kept. |
 | `verdicts` | One row for every pair a judge was shown: the two beads and the scope of each, what it said, the direction, and what code computed about the pair at that moment (`columns`), `seq`. No text. | Deleted, for a pair with an erased bead. |
 | `arrows` | The arrows a judge may give: each one's type, forward and inverse names, whether it ends currency or disputes, and where its names come from (see [The arrows](#the-arrows)). | Not erased. |
 | `edges` | A relationship from one bead to another: its arrow and the arrow's type, the two IDs, `seq`. | Kept. They hold IDs. |
@@ -131,8 +132,8 @@ planner's statistics.
 Rows are immutable. Triggers refuse updates and deletes on `events`,
 `chunks`, `chunk_text`, `beads`, `pins`, `erasures`, `outbound_calls`,
 `outbound_results`, `chunk_reads`, `chunk_read_spans`, `tool_outcomes`,
-`judge_reads`, `verdicts`, `arrows`, `edges` and `name_links`, and refuse
-`TRUNCATE` on every table above. The one exception is an erase, and the
+`judge_reads`, `triage_reads`, `verdicts`, `arrows`, `edges` and
+`name_links`, and refuse `TRUNCATE` on every table above. The one exception is an erase, and the
 triggers allow exactly what an erase does: an event or a bead goes from
 live to erased and keeps its engine-side columns; text, reads, spans and
 tool outcomes are deleted only for an event that was just erased; and a
@@ -257,8 +258,8 @@ Events and beads are ordered in time by `(time_at, seq)`.
 
 Each workspace has a change counter. Every row the engine writes for the
 workspace in `events`, `beads`, `erasures`, `outbound_calls`,
-`chunk_reads`, `tool_outcomes`, `judge_reads`, `verdicts`, `edges` and
-`name_links` carries `seq`, the next number from that counter. Taking a
+`chunk_reads`, `tool_outcomes`, `judge_reads`, `triage_reads`, `verdicts`,
+`edges` and `name_links` carries `seq`, the next number from that counter. Taking a
 number locks the counter until the transaction ends, so:
 
 - within a workspace, rows commit in `seq` order;
@@ -530,6 +531,13 @@ each one it applies and refuses a database whose history differs.
 and 2.6.0 released migrations 6 and 7. 2.6.1 and 2.6.2 added none. A database
 created by a build from before 2.0.0 must be recreated, not migrated.
 
+Migration 8 comes with the release after 2.6.2. It adds `triage_reads` and
+lets a receipt be a triage's (see
+[A triage before the read](#a-triage-before-the-read)). It re-checks one
+constraint on `outbound_calls`, which reads that table once. No other
+table, view, column or function is added or changed, and an engine with no
+`triage_binding` writes nothing new.
+
 Migration 7 lets a contradiction wait for its check. It changes the
 primary key and two checks of `pending_chains`, which now holds a row for
 each kind of arrow a statement waits with, and the check that ties a
@@ -769,7 +777,8 @@ out.
 
 Each kind of work (chunks, tool calls, beads to judge) is done in a lane of
 its own: a thread with its own store connection and transport, so a slow
-call of one kind holds no other back. Chunks get `reader.workers` lanes (1
+call of one kind holds no other back. A judge with a triage has a second
+transport in its lane, for the triage's binding. Chunks get `reader.workers` lanes (1
 by default, at most 16), each reading a batch at a time, so a backlog is
 read that many times as fast, as far as the provider's rate limits allow.
 Lanes share nothing but the store. Two lanes never get one item, and a
@@ -795,6 +804,7 @@ read's identity.
 | The plan behind a binding has used what it may for now | Tried again after ten minutes, and no lane of that kind starts another call meanwhile. The receipt says `not_sent` if the provider turned the call away, and `in_doubt` if it stopped a reply it had begun. A call turned away costs the work no attempt, unless another call was made for it that round: the allowance comes back by itself, so the work waits for it instead of being set aside. | `plan_limit_reached` |
 | A tool call's stored text does not hold what its event says | Set aside at once. Nothing is sent. | `text_unreadable` |
 | The work was handed out `max_attempts` times and never settled | Set aside, when it would have been handed out again. | `attempts_spent` |
+| A triage set a new bead aside | Deleted, with no read. `triage_reads` names the bead. | `passed_over` |
 
 Work that was put off before any call was made does not count as an
 attempt, and neither does a call a plan turned away at the door because its
@@ -824,7 +834,8 @@ said: a provider's error message can quote the request. What a model wrote
 about a tool call is in `tool_outcomes` and nowhere else. Of what a judge
 wrote, nothing is kept as text at all: a verdict is one of a fixed set of
 words, an arrow is a key of a fixed directory, and a name is a range of a
-chunk.
+chunk. A triage answers with one of two words, and what is kept of that
+is which beads it passed over.
 
 ### Paying with a ChatGPT plan
 
@@ -1322,6 +1333,72 @@ reply that the repair put right included: `not_json`, `shape`,
 `unknown_memory` (a handle the entry may not answer for or about),
 `relationship` (an arrow not allowed), `answered_twice`, `missing_entry`,
 `not_current`, `chain`, `group` and `name`.
+
+### A triage before the read
+
+Much of what a conversation holds changes nothing that was said before
+it: a greeting, thanks, a reaction. A judge that reads every bead as new
+spends many of its calls finding that out, on the model that costs most.
+`judge.triage_binding` names a second binding, a cheaper model, which is
+asked one question of the new beads before the judge reads them: does
+this say anything a judge should read for? It answers `keep` or `aside`
+for each, and is told to keep whatever it is unsure of. Without the
+setting there is no triage and every bead is read.
+
+**What it is shown.** The beads of the round that were handed out for the
+first time, and beside them the few nearest in time
+(`max_triage_context_beads`, 3 by default) and those their sources name,
+so that "yes" is read with the question it answers. The call goes through
+the permit a read goes through. Each bead is decided on its own, by its
+scope's state and its consent to the triage's destination, which is the
+triage binding's own. The receipt has the purpose `triage` and names every
+bead shown, and the call counts against the triage binding's budget. A
+bead the triage may not be shown is not sorted, and goes to the judge.
+
+**What becomes of a bead.** A bead that is kept is read in the same round,
+under the same lease: the lease is longer by the triage binding's timeout.
+A bead that is set aside is passed over. Its work is done, and the row of
+`triage_reads` for the call names it. Nothing else about it differs from
+any bead:
+
+- it is stored, searched and recalled as before;
+- it no longer waits to be judged, so it stands in the window of later
+  reads, and a judge that reads a later bead may give an arrow to it;
+- no verdict of a read of its own exists. That is not a `none`: nothing
+  was read.
+
+A tool call is never passed over, whatever the reply says: it is shown as
+two lines a model wrote, which is too little to set it aside on.
+
+**What a triage cannot do.** It writes no relationship and no verdict.
+And it cannot lose a bead its read by failing. If the lane has no
+transport for it, the permit is refused, the call fails, or the reply
+does not answer for every new bead exactly once, nothing is set aside
+and every bead is read. The round's log line says why
+(`triage_problem`: `no_transport`, `nothing_to_sort`,
+`nothing_to_compare`, `over_budget`, `reply_invalid`, or the code of a
+failed call). The reply is not repaired: the judge reading a few beads it
+need not have costs less than asking again. A bead that is handed out a
+second time, after a read that failed, is not sorted again.
+
+**What is lost.** A relationship that only the passed-over bead's own read
+would have found: an arrow from that bead to something said before it. An
+arrow from a later bead to it is still found, and recall finds its text by
+words or by meaning as it finds any other.
+
+**Asking again.** `core-memory read queue <scope>` leaves a bead that was
+passed over as it is. With `--reread` it queues one unless the triage
+configured now is the one that passed it over. So to have a judge read
+everything a triage set aside, take the setting out and queue with
+`--reread`. The beads passed over and never since read are:
+
+```sql
+SELECT p.bead_id
+  FROM core_memory.triage_reads AS t, unnest(t.passed_over) AS p (bead_id)
+ WHERE t.workspace_id = 'pilot'
+   AND NOT EXISTS (SELECT 1 FROM core_memory.judge_reads AS r
+                    WHERE r.new_beads @> ARRAY[p.bead_id]);
+```
 
 ### What a read stores
 

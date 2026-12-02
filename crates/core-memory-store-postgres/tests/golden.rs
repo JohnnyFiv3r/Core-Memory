@@ -387,7 +387,8 @@ fn exported_records_match_the_golden_file() {
     w.clock.advance_millis(4_000);
     let judging = FnTransport(judge);
     let mut reads = Vec::new();
-    while let JudgeRound::Handled(read) = w.engine.judge_once(&mut w.store, &judging).unwrap() {
+    while let JudgeRound::Handled(read) = w.engine.judge_once(&mut w.store, &judging, None).unwrap()
+    {
         assert_eq!(read.problem, None, "{read:?}");
         reads.push((
             read.second_read,

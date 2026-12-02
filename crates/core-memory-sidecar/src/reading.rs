@@ -52,7 +52,9 @@ const BINDING_FAULTS: [&str; 4] = [
 enum Work {
     Chunks(Box<dyn ModelTransport>),
     ToolCalls(Box<dyn ModelTransport>),
-    Judge(Box<dyn ModelTransport>),
+    /// The judge's transport, and its triage's if it has one: a triage is
+    /// another binding, with a key and a time limit of its own.
+    Judge(Box<dyn ModelTransport>, Option<Box<dyn ModelTransport>>),
     Embed(Box<dyn EmbedTransport>),
 }
 
@@ -100,6 +102,8 @@ pub struct Totals {
     /// New beads whose judgment was stored.
     pub judged: u64,
     pub verdicts: u64,
+    /// New beads a triage set aside, which were not read as new.
+    pub passed_over: u64,
     /// Chunks whose vector was stored.
     pub embedded: u64,
     pub calls: u64,
@@ -128,10 +132,15 @@ impl Totals {
             Round::Judged(report) => {
                 self.judged += u64::from(report.judged);
                 self.verdicts += u64::from(report.verdicts);
+                self.passed_over += u64::from(report.passed_over);
                 (
-                    report.calls,
-                    report.input_tokens,
-                    report.output_tokens,
+                    report.calls + report.triage_calls,
+                    report
+                        .input_tokens
+                        .saturating_add(report.triage_input_tokens),
+                    report
+                        .output_tokens
+                        .saturating_add(report.triage_output_tokens),
                     report.cache_read_tokens,
                     report.cache_write_tokens,
                 )
@@ -199,6 +208,12 @@ pub fn describe(round: &Round) -> serde_json::Value {
             "cache_write_tokens": report.cache_write_tokens,
             "problem": report.problem,
             "reply_faults": report.reply_faults.iter().map(|fault| fault.as_str()).collect::<Vec<_>>(),
+            "sorted": report.sorted,
+            "passed_over": report.passed_over,
+            "triage_calls": report.triage_calls,
+            "triage_input_tokens": report.triage_input_tokens,
+            "triage_output_tokens": report.triage_output_tokens,
+            "triage_problem": report.triage_problem,
         }}),
         Round::Embedded(report) => json!({"embedded": {
             "scope": report.scope,
@@ -223,6 +238,12 @@ pub fn describe_judge(judge: &CompiledJudge) -> serde_json::Value {
         "max_new_beads": judge.settings.max_new_beads,
         "max_window_beads": judge.settings.max_window_beads,
         "max_window_bytes": judge.settings.max_window_bytes,
+        // What sorts new beads before the read, and where it sends them.
+        "triage": judge.triage.as_ref().map(|triage| json!({
+            "binding": triage.binding.id,
+            "model": triage.binding.model,
+            "destination": triage.destination,
+        })),
     })
 }
 
@@ -254,7 +275,19 @@ impl Reader {
             add(&Work::ToolCalls, &reader.binding, 1)?;
         }
         if let Some(judge) = engine.judge() {
-            add(&Work::Judge, &judge.binding, 1)?;
+            let triage = match &judge.triage {
+                Some(triage) => Some(open_transport(loaded, &triage.binding, roots.as_ref())?),
+                None => None,
+            };
+            lanes.push(Lane {
+                work: Work::Judge(
+                    open_transport(loaded, &judge.binding, roots.as_ref())?,
+                    triage,
+                ),
+                engine: Arc::clone(&engine),
+                store: open_store(loaded)?,
+                rejected: Arc::new(Mutex::new(None)),
+            });
         }
         if let Some(embedder) = engine.embedder() {
             lanes.push(Lane {
@@ -398,11 +431,12 @@ impl Lane {
                 self.engine
                     .read_tool_once(&mut self.store, transport.as_ref())?,
             ),
-            Work::Judge(transport) => {
-                match self
-                    .engine
-                    .judge_once(&mut self.store, transport.as_ref())?
-                {
+            Work::Judge(transport, triage) => {
+                match self.engine.judge_once(
+                    &mut self.store,
+                    transport.as_ref(),
+                    triage.as_deref(),
+                )? {
                     JudgeRound::Idle => None,
                     JudgeRound::Handled(report) => Some(Round::Judged(report)),
                 }
