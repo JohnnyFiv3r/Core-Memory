@@ -11,12 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use core_memory_contract::{
     Arrow, BeadId, BeadRecord, CallId, ChunkFacets, Direction, EdgeRecord, EdgeType, EventDetails,
-    EventKey, IdKey, JudgeRef, MadeBead, NameLinkRecord, PairColumns, ReaderRef, TimeBasis,
-    Timestamp, ToolStatus, Verdict, VerdictNote, VerdictRecord,
+    EventKey, IdKey, JudgeRef, MadeBead, NameLinkRecord, PairColumns, ReaderRef, RecallMatch,
+    TimeBasis, Timestamp, ToolStatus, Verdict, VerdictNote, VerdictRecord,
 };
 use core_memory_core::StoreError;
 use core_memory_core::store::{
-    ChainWrite, Change, DisputeWrite, HeldArrows, JudgeBatch, JudgeClaim, JudgePermit,
+    ChainWrite, Change, DisputeWrite, HeldArrows, JudgeBatch, JudgeClaim, JudgeFind, JudgePermit,
     JudgePermitRequest, JudgeWork, JudgmentFinish, JudgmentFinished, JudgmentWrite, LeasedBead,
     Purpose, ScopeState, Sending, Shown, ShownBead, ShownContent, WindowOf, Withheld,
 };
@@ -27,9 +27,10 @@ use uuid::Uuid;
 
 use crate::error::{backend, corrupt};
 use crate::migrate::SCHEMA_VERSION;
+use crate::recall::{Before, Worded, worded};
 use crate::store::{
-    PostgresStore, QueuedReads, begin_write, digest, hold_schema, set_aside_spent, to_i32, to_i64,
-    to_u32, to_u64, update_work, write_transaction,
+    PostgresStore, QueuedReads, begin_write, digest, hold_schema, read_transaction,
+    set_aside_spent, to_i32, to_i64, to_u32, to_u64, update_work, write_transaction,
 };
 
 /// Work that may be handed out now: ready, or leased to a worker whose
@@ -269,8 +270,8 @@ fn unread_with(new: &str, rev: &str) -> String {
 
 /// The beads of a held arrow's first read that lie between the arrow's
 /// source and the beads it would end, in the order of their times. Chosen
-/// by time alone, among the beads that read showed: its window and the
-/// beads that were new with the source.
+/// by time alone, among the beads that read showed: its window, what a
+/// search found for it and the beads that were new with the source.
 fn between<C: GenericClient>(
     tx: &mut C,
     workspace: &str,
@@ -283,7 +284,8 @@ fn between<C: GenericClient>(
                FROM core_memory.pending_chains AS p
                JOIN core_memory.judge_reads AS r ON r.call_id = p.call_id
                JOIN core_memory.beads AS b
-                 ON b.bead_id = ANY (r.window_beads || r.new_beads || p.head_beads)
+                 ON b.bead_id = ANY (
+                     r.window_beads || r.found_beads || r.new_beads || p.head_beads)
               WHERE p.workspace_id = $1 AND p.source_bead = ANY ($2)
                 AND b.workspace_id = $1
               ORDER BY b.time_at, b.seq",
@@ -655,6 +657,210 @@ fn near<C: GenericClient>(
         0
     };
     Ok((wanted, reach))
+}
+
+/// Which of the beads a search `offered`, best first, a read is shown
+/// beside its window: up to `most` of them, in no more than `room` bytes.
+///
+/// A found bead meets what a bead of the window meets, decided here and
+/// now whatever the search saw: it may be shown, is not waiting to be
+/// judged itself, and has not been read by this judge with every new bead.
+/// And it is from before the new beads, no further back than `since`: a
+/// search is for what a new bead takes up, and that came first.
+fn found_beads<C: GenericClient>(
+    tx: &mut C,
+    request: &JudgePermitRequest<'_>,
+    new: &[ShownBead],
+    offered: Vec<Uuid>,
+    since: Option<OffsetDateTime>,
+    most: u32,
+    room: u64,
+) -> Result<Vec<ShownBead>, StoreError> {
+    let Some(first) = new.first() else {
+        return Ok(Vec::new());
+    };
+    if offered.is_empty() || most == 0 {
+        return Ok(Vec::new());
+    }
+    let new_ids: Vec<Uuid> = new.iter().map(|bead| bead.bead_id.0).collect();
+    let rev = request.reader.binding_rev.as_bytes().as_slice();
+    let unread: BTreeSet<Uuid> = tx
+        .query(
+            &format!(
+                "SELECT b.bead_id FROM unnest($1::uuid[]) AS b (bead_id) WHERE {}",
+                unread_with("$2", "$3")
+            ),
+            &[&offered, &new_ids, &rev],
+        )
+        .map_err(backend)?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let mut loaded = load_beads(tx, request.workspace, request.destination, &offered)?;
+    let (mut found, mut bytes) = (Vec::new(), 0u64);
+    for id in offered {
+        if found.len() >= most as usize {
+            break;
+        }
+        let Some(Loaded {
+            withheld: None,
+            pending: false,
+            shown: Some(bead),
+        }) = loaded.remove(&id)
+        else {
+            continue;
+        };
+        let earlier = (bead.time_at, bead.seq) < (first.time_at, first.seq);
+        let in_reach = since.is_none_or(|since| bead.time_at.0 >= since);
+        // One too long for the room that is left is passed over, and a
+        // shorter one after it may still fit.
+        let fits = bytes.saturating_add(bead.content.bytes()) <= room;
+        if earlier && in_reach && fits && unread.contains(&id) {
+            bytes += bead.content.bytes();
+            found.push(bead);
+        }
+    }
+    Ok(found)
+}
+
+/// How much of a new bead's text is looked for, in characters. A search
+/// costs by the words it looks for, and what a statement takes up shows
+/// in how it opens.
+const FIND_TEXT_CHARS: i32 = 2_000;
+
+impl PostgresStore {
+    pub(crate) fn read_find_for_judgment(
+        &mut self,
+        find: &JudgeFind<'_>,
+    ) -> Result<Vec<BeadId>, StoreError> {
+        if find.new.is_empty() || find.per_bead == 0 || find.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limits = self.search_limits();
+        let mut tx = read_transaction(self.client()?)?;
+        // Only what a judge may be shown is searched: the scopes of the
+        // workspace that are active and have granted its destination.
+        let scopes: Vec<String> = tx
+            .query(
+                "SELECT s.scope
+                   FROM core_memory.scopes AS s
+                  WHERE s.workspace_id = $1 AND s.state = 'active'
+                    AND EXISTS (
+                        SELECT 1 FROM core_memory.scope_destinations AS d
+                         WHERE d.scope = s.scope AND d.destination = $2
+                           AND d.state = 'granted')",
+                &[&find.workspace, &find.destination],
+            )
+            .map_err(backend)?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        if scopes.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The new beads in the order of their times, each with what a
+        // judge is shown of it: a chunk's text, or what a model wrote of a
+        // tool call.
+        let new: Vec<Uuid> = find.new.iter().map(|bead| bead.0).collect();
+        let rows = tx
+            .query(
+                "SELECT b.time_at, b.seq,
+                        CASE b.kind
+                            WHEN 'chunk' THEN (
+                                SELECT pg_catalog.\"left\"(t.text, $4)
+                                  FROM core_memory.chunk_text AS t
+                                 WHERE t.chunk_id = b.bead_id)
+                            ELSE (
+                                SELECT o.action || ' ' || o.outcome
+                                  FROM core_memory.tool_outcomes AS o
+                                 WHERE o.event_id = b.event_id
+                                 ORDER BY o.seq DESC
+                                 LIMIT 1)
+                        END
+                   FROM core_memory.beads AS b
+                  WHERE b.workspace_id = $1 AND b.bead_id = ANY ($2)
+                    AND b.state = 'live' AND b.kind IN ('chunk', 'tool')
+                    AND b.scope = ANY ($3)
+                  ORDER BY b.time_at, b.seq",
+                &[&find.workspace, &new, &scopes, &FIND_TEXT_CHARS],
+            )
+            .map_err(backend)?;
+        let Some(first) = rows.first() else {
+            return Ok(Vec::new());
+        };
+        let (from, from_seq): (OffsetDateTime, i64) = (first.get(0), first.get(1));
+        // Where the search starts: before the `beyond` beads nearest the
+        // new ones, which a window shows. With no more than those before
+        // them there is nothing further back, and nothing is searched.
+        let (at, seq) = match find.beyond.checked_sub(1) {
+            None => (from, from_seq),
+            Some(skipped) => {
+                let last_near = tx
+                    .query_opt(
+                        "SELECT b.time_at, b.seq
+                           FROM core_memory.beads AS b
+                          WHERE b.workspace_id = $1 AND (b.time_at, b.seq) < ($2, $3)
+                            AND b.state = 'live' AND b.kind IN ('chunk', 'tool')
+                          ORDER BY b.time_at DESC, b.seq DESC
+                         OFFSET $4
+                          LIMIT 1",
+                        &[&find.workspace, &from, &from_seq, &at_most(skipped)],
+                    )
+                    .map_err(backend)?;
+                match last_near {
+                    Some(row) => (row.get(0), row.get(1)),
+                    None => return Ok(Vec::new()),
+                }
+            }
+        };
+        let before = Before {
+            at,
+            seq,
+            since: find
+                .within_ms
+                .map(|within_ms| moved(from, within_ms, false)),
+        };
+        let scopes = Some(scopes);
+        let mut offers: Vec<Vec<Uuid>> = Vec::new();
+        for row in &rows {
+            let Some(text) = row.get::<_, Option<String>>(2) else {
+                continue;
+            };
+            // A bead holds a word or it does not: the more of a new bead's
+            // words, and the rarer, the better the match.
+            let asked = worded(
+                &mut tx,
+                &text,
+                RecallMatch::Any,
+                &scopes,
+                &None,
+                Some(before),
+                at_most(find.per_bead),
+                limits,
+            )?;
+            match asked {
+                Worded::Found(found, _) => offers.push(found.into_iter().map(|f| f.0).collect()),
+                Worded::NoTerms => {}
+                // A search that ran past its time would for the next bead
+                // too: the store has grown past what one search may cost.
+                // What was found so far is offered.
+                Worded::TooSlow => break,
+            }
+        }
+        // The best for each new bead first, then the next best for each.
+        let mut found: Vec<BeadId> = Vec::new();
+        for place in 0..find.per_bead as usize {
+            for offer in &offers {
+                let Some(id) = offer.get(place).map(|id| BeadId(*id)) else {
+                    continue;
+                };
+                if found.len() < find.limit as usize && !found.contains(&id) {
+                    found.push(id);
+                }
+            }
+        }
+        Ok(found)
+    }
 }
 
 /// How many judge reads of a workspace are looked through, latest first,
@@ -1121,8 +1327,8 @@ impl PostgresStore {
             wanted
         };
         let (wanted, limits, must) = match request.window {
-            WindowOf::These(these) => {
-                let wanted = named(these);
+            WindowOf::These { beads, .. } => {
+                let wanted = named(beads);
                 let all = wanted.len();
                 (wanted, None, all)
             }
@@ -1201,13 +1407,50 @@ impl PostgresStore {
         if !missing.is_empty() {
             return Ok(JudgePermit::NothingToJudge(missing));
         }
+        // What a search found, after the beads chosen by time and never in
+        // the place of one: the window is what it would be without them.
+        let found = match request.window {
+            WindowOf::Near {
+                within_ms,
+                max_bytes,
+                found,
+                max_found,
+                ..
+            } => {
+                let taken: Vec<Uuid> = window.iter().map(|bead| bead.bead_id.0).collect();
+                let offered: Vec<Uuid> = named(found)
+                    .into_iter()
+                    .filter(|id| !taken.contains(id))
+                    .collect();
+                let since = within_ms.map(|within_ms| moved(new[0].time_at.0, within_ms, false));
+                let room = max_bytes.saturating_sub(bytes);
+                found_beads(&mut tx, request, &new, offered, since, max_found, room)?
+            }
+            // A repair shows what the first call showed, the same beads
+            // found: they are the last named.
+            WindowOf::These { found, .. } => {
+                let kept = window.len().saturating_sub(found);
+                window.split_off(kept)
+            }
+            WindowOf::Held { .. } => Vec::new(),
+        };
         // One new bead and nothing beside it is no pair. Nothing is sent
         // and no receipt is written.
-        if limits.is_some() && window.is_empty() && new.len() == 1 {
+        if limits.is_some() && window.is_empty() && found.is_empty() && new.len() == 1 {
             return Ok(JudgePermit::NothingToCompare(withheld));
         }
+        // Each part in the order of its times: the window, and after it
+        // what was found.
         window.sort_by_key(|bead| (bead.time_at, bead.seq));
-        let shown = Shown { window, new };
+        let mut found = found;
+        found.sort_by_key(|bead| (bead.time_at, bead.seq));
+        let found_count = found.len();
+        window.extend(found);
+        let shown = Shown {
+            window,
+            found: found_count,
+            new,
+        };
 
         let Some(Sending {
             bytes,
@@ -1857,11 +2100,12 @@ fn store_judgment(
         .filter(|id| owed.contains(id))
         .collect();
     let window: Vec<Uuid> = j.window_beads.iter().map(|bead| bead.0).collect();
+    let found: Vec<Uuid> = j.found_beads.iter().map(|bead| bead.0).collect();
     tx.execute(
         "INSERT INTO core_memory.judge_reads (
-             call_id, workspace_id, seq, read_no, new_beads, window_beads, rubric_rev,
-             binding_id, binding_rev, model, judged_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+             call_id, workspace_id, seq, read_no, new_beads, window_beads, found_beads,
+             rubric_rev, binding_id, binding_rev, model, judged_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         &[
             &f.call_id.0,
             &f.workspace,
@@ -1869,6 +2113,7 @@ fn store_judgment(
             &i32::from(j.read_no),
             &judged,
             &window,
+            &found,
             &to_i32(j.rubric_rev, "rubric revision")?,
             &f.reader.binding_id,
             &f.reader.binding_rev.as_bytes().as_slice(),

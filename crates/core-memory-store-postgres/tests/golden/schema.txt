@@ -232,6 +232,7 @@ table judge_reads
   binding_rev bytea not null
   model text not null
   judged_at timestamp with time zone not null
+  found_beads uuid[] not null
   may: engine select insert
   row security: on; policies: engine (all to core_memory_engine)
   trigger judge_reads_fixed BEFORE DELETE OR UPDATE FOR EACH ROW EXECUTE FUNCTION core_memory.refuse_change()

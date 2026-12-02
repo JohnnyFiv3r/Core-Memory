@@ -20,8 +20,8 @@ use core_memory_core::model::{
     Usage,
 };
 use core_memory_core::store::{
-    Change, JudgeClaim, JudgePermit, JudgePermitRequest, JudgeWork, Purpose, Sending, Store,
-    WindowOf, Withheld,
+    Change, JudgeClaim, JudgeFind, JudgePermit, JudgePermitRequest, JudgeWork, Purpose, Sending,
+    Store, WindowOf, Withheld,
 };
 use core_memory_core::{
     Clock, JudgeReport, JudgeRound, MeaningLeg, RecallQuery, ScopeGrants, Search,
@@ -151,6 +151,31 @@ fn shown(request: &ModelRequest) -> (Vec<Value>, Vec<Value>) {
     (memories_of(&user, "B"), memories_of(&user, "N"))
 }
 
+/// What a search found for a request's new memories, from further back
+/// than the others: a list of its own, after them.
+fn earlier(request: &ModelRequest) -> Vec<Value> {
+    let user: Value = serde_json::from_str(
+        request
+            .user
+            .split("\n\nYour previous reply")
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    match user.get("earlier") {
+        Some(found) => found.as_array().unwrap().clone(),
+        None => Vec::new(),
+    }
+}
+
+/// The texts of memories as shown.
+fn texts(memories: &[Value]) -> Vec<String> {
+    memories
+        .iter()
+        .map(|memory| memory["text"].as_str().unwrap().to_string())
+        .collect()
+}
+
 /// The handle of the memory whose text holds `part`.
 fn handle(memories: &[Value], part: &str) -> Option<String> {
     memories
@@ -249,7 +274,8 @@ fn judge_saying(
             });
         }
         let (listed, new) = shown(request);
-        let all: Vec<Value> = listed.iter().chain(&new).cloned().collect();
+        let found = earlier(request);
+        let all: Vec<Value> = listed.iter().chain(&found).chain(&new).cloned().collect();
         let entries: Vec<Value> = new
             .iter()
             .map(|memory| {
@@ -2873,6 +2899,517 @@ fn a_window_keeps_its_start_until_it_has_grown_by_a_third_and_then_starts_again(
     assert_eq!(windows(16), [(13, 3), (14, 3)]);
 }
 
+/// Statements that share no word with each other or with the tests'
+/// statements about the exporter and about lunch.
+const OTHER_MATTERS: [&str; 8] = [
+    "The printer on floor two is broken.",
+    "Omar is away until Monday.",
+    "The garage door sticks in the cold.",
+    "Budget review moved to March.",
+    "Coffee beans arrive on Tuesday.",
+    "The lift is out of order again.",
+    "Parking permits renew in June.",
+    "Visitors wait at reception.",
+];
+
+#[test]
+fn a_read_is_shown_what_a_search_finds_further_back_beside_the_nearest() {
+    // One new bead to a read, the six nearest shown, and up to two that
+    // hold its words from further back.
+    let mut w = judging(
+        "max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0\nmax_found_beads = 2",
+    );
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let judge = judge_saying(&[("one file an hour", "one file a day", "repl")]);
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        judge(request)
+    });
+    let say = |w: &mut World, minutes: u32, text: &str| {
+        let bead = bead(w, &said(&format!("m{minutes}"), minutes, text));
+        (bead, handled(round(w, &transport)))
+    };
+    let (daily, _) = say(&mut w, 0, "The exporter writes one file a day.");
+    let (signed, _) = say(
+        &mut w,
+        1,
+        "Priya asked for the exporter's file to be signed.",
+    );
+    let (noon, _) = say(&mut w, 2, "Lunch is at noon.");
+    for (n, text) in OTHER_MATTERS.iter().take(7).enumerate() {
+        say(&mut w, 3 + n as u32, text);
+    }
+    // So far no read was shown anything from further back: a statement
+    // either had the others in its window or shared no word with them.
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| earlier(r).is_empty())
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.judge_reads WHERE found_beads <> '{}'"),
+        0
+    );
+
+    // A statement that takes up the first, ten statements on.
+    let (hourly, report) = say(&mut w, 10, "The exporter now writes one file an hour.");
+    let last = requests.lock().unwrap().last().unwrap().clone();
+    let (listed, new) = shown(&last);
+    let found = earlier(&last);
+    // The window is what it would be without the search: the nearest
+    // statements, none of them about the exporter.
+    assert!((6..=8).contains(&listed.len()), "{}", listed.len());
+    assert!(texts(&listed).iter().all(|text| !text.contains("exporter")));
+    // The two that hold its words are shown after, in the order of their
+    // times, under handles that follow the window's.
+    assert_eq!(
+        texts(&found),
+        [
+            "The exporter writes one file a day.",
+            "Priya asked for the exporter's file to be signed.",
+        ]
+    );
+    let handles: Vec<String> = found
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        handles,
+        [
+            format!("B{}", listed.len() + 1),
+            format!("B{}", listed.len() + 2)
+        ]
+    );
+    assert_eq!(new.len(), 1);
+    // The read counts them among what it showed, has a verdict for each,
+    // and what the judge said of one is written as of any other bead.
+    assert_eq!(
+        (
+            report.window_beads as usize,
+            report.verdicts as usize,
+            report.chains
+        ),
+        (listed.len() + 2, listed.len() + 2, 1)
+    );
+    assert_eq!(
+        chain(&w),
+        [row(&[
+            "repl",
+            "The exporter now writes one file an hour.",
+            "The exporter writes one file a day."
+        ])]
+    );
+    // The read's row says which beads were chosen by time and which a
+    // search found, and its receipt names them all.
+    let uuids = |w: &World, sql: &str| -> Vec<BeadId> {
+        let row = w.db.connect().query_one(sql, &[]).unwrap();
+        row.get::<_, Vec<uuid::Uuid>>(0)
+            .into_iter()
+            .map(BeadId)
+            .collect()
+    };
+    const LAST: &str = "FROM core_memory.judge_reads ORDER BY seq DESC LIMIT 1";
+    assert_eq!(
+        uuids(&w, &format!("SELECT found_beads {LAST}")),
+        [daily, signed]
+    );
+    let window = uuids(&w, &format!("SELECT window_beads {LAST}"));
+    assert_eq!(window.len(), listed.len());
+    assert!(!window.contains(&daily) && !window.contains(&signed));
+    let sent = uuids(
+        &w,
+        "SELECT bead_ids FROM core_memory.outbound_calls ORDER BY permitted_at DESC, seq DESC LIMIT 1",
+    );
+    assert!(
+        [daily, signed, hourly]
+            .iter()
+            .all(|bead| sent.contains(bead))
+    );
+    assert_eq!(sent.len(), listed.len() + 3);
+
+    // The next statement is about something else, and the search finds
+    // other beads for it. The window opens as it did, byte for byte, up
+    // to where the read before said it could be kept.
+    say(&mut w, 11, "Lunch moves to one o'clock.");
+    let requests = requests.lock().unwrap();
+    let (before, next) = (&requests[requests.len() - 2], &requests[requests.len() - 1]);
+    let found = earlier(next);
+    assert_eq!(
+        texts(&found),
+        ["The exporter writes one file a day.", "Lunch is at noon."]
+    );
+    // A found bead is shown as one of the window is: the first is no
+    // longer current.
+    assert_eq!(found[0]["current"], json!(false));
+    assert_eq!(found[1].get("current"), None);
+    let kept = *before.stable_cuts.last().unwrap();
+    assert!(next.user.starts_with(&before.user[..kept]));
+    assert_eq!(
+        uuids(&w, &format!("SELECT found_beads {LAST}")),
+        [daily, noon]
+    );
+}
+
+#[test]
+fn with_no_found_beads_allowed_a_read_is_what_it_was() {
+    let mut w = judging(
+        "max_new_beads = 1\nmax_window_beads = 2\nmax_conflict_beads = 0\nmax_found_beads = 0",
+    );
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    for n in 0..6 {
+        bead(
+            &mut w,
+            &said(&format!("m{n}"), n, "The exporter writes one file a day."),
+        );
+        handled(round(&mut w, &transport));
+    }
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(requests.iter().all(|r| earlier(r).is_empty()));
+    assert!(requests.iter().all(|r| !r.user.contains("\"earlier\"")));
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.judge_reads WHERE found_beads <> '{}'"),
+        0
+    );
+}
+
+#[test]
+fn a_repair_is_shown_the_found_beads_of_the_call_it_repairs() {
+    let mut w = judging(
+        "max_new_beads = 1\nmax_window_beads = 2\nmax_conflict_beads = 0\nmax_found_beads = 2",
+    );
+    let quiet = FnTransport(nothing);
+    bead(
+        &mut w,
+        &said("m0", 0, "The exporter writes one file a day."),
+    );
+    handled(round(&mut w, &quiet));
+    for (n, text) in OTHER_MATTERS.iter().take(4).enumerate() {
+        bead(&mut w, &said(&format!("o{n}"), 1 + n as u32, text));
+        handled(round(&mut w, &quiet));
+    }
+    bead(
+        &mut w,
+        &said("m9", 9, "The exporter now writes one file an hour."),
+    );
+    // The first reply names a memory that was not shown; the second is
+    // the repair's.
+    let transport = ScriptedTransport::new(vec![
+        answer(json!({"new": [
+            {"id": "N1", "related": [{"to": "B9", "arrow": "see"}], "unsure": []}
+        ], "names": []})),
+        answer(json!({"new": [
+            {"id": "N1", "related": [{"to": "B3", "arrow": "repl"}], "unsure": []}
+        ], "names": []})),
+    ]);
+    let report = handled(round(&mut w, &transport));
+    assert_eq!((report.calls, report.judged, report.problem), (2, 1, None));
+    let requests = transport.requests();
+    // The repair opens with the first call's text, found bead and all.
+    assert_eq!(
+        texts(&earlier(&requests[0])),
+        ["The exporter writes one file a day."]
+    );
+    assert_eq!(earlier(&requests[0])[0]["id"], json!("B3"));
+    assert!(requests[1].user.starts_with(&requests[0].user));
+    assert_eq!(
+        chain(&w),
+        [row(&[
+            "repl",
+            "The exporter now writes one file an hour.",
+            "The exporter writes one file a day."
+        ])]
+    );
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT cardinality(window_beads)::text, cardinality(found_beads)::text
+               FROM core_memory.judge_reads ORDER BY seq DESC LIMIT 1"
+        ),
+        [row(&["2", "1"])]
+    );
+}
+
+#[test]
+fn a_check_is_shown_the_found_beads_that_lay_between() {
+    // A statement ends one from far back, which only a search showed it.
+    // The check of that arrow is shown what the first read showed between
+    // the two: the other bead the search found, and its window.
+    let mut w = judging(
+        "second_read = true\nmax_new_beads = 1\nmax_window_beads = 2\nmax_conflict_beads = 0\nmax_found_beads = 2",
+    );
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let judge = judge_saying(&[("one file an hour", "one file a day", "repl")]);
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        judge(request)
+    });
+    let say = |w: &mut World, minutes: u32, text: &str| {
+        bead(w, &said(&format!("m{minutes}"), minutes, text));
+        handled(round(w, &transport))
+    };
+    say(&mut w, 1, "The exporter writes one file a day.");
+    say(
+        &mut w,
+        2,
+        "Priya asked for the exporter's file to be signed.",
+    );
+    for (n, text) in OTHER_MATTERS.iter().take(4).enumerate() {
+        say(&mut w, 3 + n as u32, text);
+    }
+    let first = say(&mut w, 9, "The exporter now writes one file an hour.");
+    assert_eq!((first.held, first.chains), (1, 0));
+    let read = requests.lock().unwrap().last().unwrap().clone();
+    assert_eq!(earlier(&read).len(), 2);
+    let (window, _) = shown(&read);
+
+    let second = handled(round(&mut w, &transport));
+    assert_eq!((second.second_read, second.chains), (true, 1));
+    let check = requests.lock().unwrap().last().unwrap().clone();
+    assert!(is_check(&check));
+    let (beside, _) = shown(&check);
+    // The statement it would end, the other found bead, which came after
+    // it, and the window.
+    let mut expected = vec![
+        "The exporter writes one file a day.".to_string(),
+        "Priya asked for the exporter's file to be signed.".to_string(),
+    ];
+    expected.extend(texts(&window));
+    assert_eq!(texts(&beside), expected);
+    assert!(earlier(&check).is_empty());
+}
+
+/// A request for a permit whose window is the two nearest beads, with
+/// `found` offered beside them.
+fn permit_with_found<'a>(
+    mut request: JudgePermitRequest<'a>,
+    found: &'a [BeadId],
+    max_found: u32,
+    max_bytes: u64,
+) -> JudgePermitRequest<'a> {
+    request.window = WindowOf::Near {
+        within_ms: Some(3_600_000),
+        max_beads: 2,
+        spare_beads: 0,
+        max_bytes,
+        conflict_beads: 0,
+        found,
+        max_found,
+    };
+    request
+}
+
+#[test]
+fn a_bead_a_search_offers_is_shown_only_where_a_bead_of_the_window_would_be() {
+    // Stored before there was a judge, so that none waits to be judged.
+    let mut w = World::new();
+    w.store.enroll_scope("gamma", "w1").unwrap();
+    let too_old = bead(
+        &mut w,
+        &said_at("old", "2026-10-26T09:00:00Z", "Too long ago."),
+    );
+    let far = bead(&mut w, &said("1", 0, "Far back."));
+    let far_too = bead(&mut w, &said("2", 1, "Far back too."));
+    let paused = bead(&mut w, &said_in("gamma", "1", 2, "Paused."));
+    let long = bead(
+        &mut w,
+        &said("3", 3, "A far longer statement than the others here."),
+    );
+    let near = bead(&mut w, &said("4", 50, "Near."));
+    let nearer = bead(&mut w, &said("5", 51, "Nearer."));
+    let new = bead(&mut w, &said("6", 52, "New."));
+    let later = bead(&mut w, &said("7", 58, "Later."));
+    w.engine = common::engine_with(&judge_config("second_read = false", ""), &w.clock);
+    allow(&w, "acme");
+    allow(&w, "gamma");
+    w.store
+        .set_scope_state("gamma", core_memory_core::store::ScopeState::Paused)
+        .unwrap();
+    // Stored now that there is a judge: it waits for its own read.
+    let waiting = bead(&mut w, &said("8", 4, "Waits to be judged."));
+    let reader = w.engine.judge().unwrap().reader_ref.clone();
+    let asked = [new];
+    let permitted = |w: &mut World, found: &[BeadId], max_found: u32, max_bytes: u64| {
+        let request = permit_request(w.clock.now(), &reader, &asked, &some_cost);
+        let request = permit_with_found(request, found, max_found, max_bytes);
+        let JudgePermit::Granted { shown, .. } = w.store.permit_judgment(&request).unwrap() else {
+            panic!("not permitted");
+        };
+        let ids = |beads: &[core_memory_core::store::ShownBead]| -> Vec<BeadId> {
+            beads.iter().map(|bead| bead.bead_id).collect()
+        };
+        let (by_time, found) = shown.by_time_and_found();
+        (ids(by_time), ids(found))
+    };
+
+    // Offered every kind. The window is the two nearest whatever is
+    // offered. Of the offered, those shown are from before the new bead,
+    // within reach, of a scope that allows it, not waiting, and not in
+    // the window already: in the order of their times.
+    let offered = [
+        nearer, later, paused, waiting, too_old, new, far_too, far, far_too,
+    ];
+    assert_eq!(
+        permitted(&mut w, &offered, 8, 10_000),
+        (vec![near, nearer], vec![far, far_too])
+    );
+    // No more than are allowed, the best first.
+    assert_eq!(
+        permitted(&mut w, &offered, 1, 10_000),
+        (vec![near, nearer], vec![far_too])
+    );
+    assert_eq!(
+        permitted(&mut w, &offered, 0, 10_000),
+        (vec![near, nearer], vec![])
+    );
+    // And no more than fit beside the window: one too long is passed
+    // over, and a shorter one after it is shown. The window's twelve
+    // bytes and nine more.
+    let offered = [long, far_too, far];
+    assert_eq!(
+        permitted(&mut w, &offered, 8, 21),
+        (vec![near, nearer], vec![far])
+    );
+    // Nothing found takes the place of a bead of the window.
+    assert_eq!(
+        permitted(&mut w, &offered, 8, 12),
+        (vec![near, nearer], vec![])
+    );
+}
+
+#[test]
+fn a_search_for_a_read_looks_further_back_than_its_window_and_only_where_a_judge_may() {
+    let mut w = World::new();
+    w.store.enroll_scope("beta", "w1").unwrap();
+    w.store.enroll_scope("gamma", "w1").unwrap();
+    w.store.create_workspace("w2").unwrap();
+    w.store.enroll_scope("elsewhere", "w2").unwrap();
+    for scope in ["acme", "gamma", "elsewhere"] {
+        allow(&w, scope);
+    }
+    let daily = bead(&mut w, &said("1", 0, "The exporter writes one file a day."));
+    // Scopes a judge may not be shown, and another workspace's.
+    bead(
+        &mut w,
+        &said_in("beta", "1", 1, "The exporter writes one file a week."),
+    );
+    bead(
+        &mut w,
+        &said_in("gamma", "1", 2, "The exporter writes one file a month."),
+    );
+    bead(
+        &mut w,
+        &said_in("elsewhere", "1", 3, "The exporter writes one file a year."),
+    );
+    w.store
+        .set_scope_state("gamma", core_memory_core::store::ScopeState::Paused)
+        .unwrap();
+    let signed = bead(
+        &mut w,
+        &said("2", 4, "Priya asked for the exporter's file to be signed."),
+    );
+    let noon = bead(&mut w, &said("3", 5, "Lunch is at noon."));
+    bead(&mut w, &said("4", 6, OTHER_MATTERS[0]));
+    // The two nearest the new ones: a window shows them.
+    bead(&mut w, &said("5", 7, "The exporter file is ready."));
+    bead(&mut w, &said("6", 8, OTHER_MATTERS[1]));
+    let hourly = bead(
+        &mut w,
+        &said("7", 9, "The exporter now writes one file an hour."),
+    );
+    let lunch = bead(&mut w, &said("8", 10, "Lunch moves to one o'clock."));
+    let silent = bead(&mut w, &said("9", 11, "Hmm, zzyzx."));
+
+    let find = |w: &mut World, new: &[BeadId], beyond, within_ms, per_bead, limit| {
+        w.store
+            .find_for_judgment(&JudgeFind {
+                workspace: "w1",
+                new,
+                destination: DESTINATION,
+                beyond,
+                within_ms,
+                per_bead,
+                limit,
+            })
+            .unwrap()
+    };
+    // The best for each new bead, the new beads in the order of their
+    // times however they were named, then the next best for each. Only
+    // from before the two nearest, and only where the judge may read.
+    let new = [silent, lunch, hourly];
+    assert_eq!(find(&mut w, &new, 2, None, 2, 12), [daily, noon, signed]);
+    assert_eq!(find(&mut w, &new, 2, None, 1, 12), [daily, noon]);
+    assert_eq!(find(&mut w, &new, 2, None, 2, 2), [daily, noon]);
+    assert_eq!(find(&mut w, &new, 2, None, 2, 0), []);
+    // No further back than a window with a limit in time reaches: five
+    // minutes before the first of the new ones.
+    assert_eq!(find(&mut w, &new, 2, Some(300_000), 2, 12), [signed, noon]);
+    // With nothing beyond the nearest beads there is nothing to find.
+    // Eight beads of the workspace came before the first new one.
+    assert_eq!(find(&mut w, &new, 8, None, 2, 12), []);
+    assert_eq!(find(&mut w, &new, 7, None, 2, 12), [daily]);
+    // A new bead with no word any other holds finds nothing, and one of
+    // another workspace is not searched for.
+    assert_eq!(find(&mut w, &[silent], 0, None, 2, 12), []);
+    let mut other = w.store.find_for_judgment(&JudgeFind {
+        workspace: "w2",
+        new: &[hourly],
+        destination: DESTINATION,
+        beyond: 0,
+        within_ms: None,
+        per_bead: 2,
+        limit: 12,
+    });
+    assert_eq!(other.as_mut().unwrap().len(), 0);
+}
+
+#[test]
+fn version_8_adds_what_a_search_found_to_a_judges_read_and_nothing_else_a_host_sees() {
+    let db = core_memory_store_postgres::testing::TestDb::create_at(7);
+    let mut client = db.connect();
+    let names: Vec<String> = client
+        .query(
+            "SELECT c.relname::text FROM pg_catalog.pg_class AS c
+              WHERE c.relnamespace = 'core_memory'::regnamespace AND c.relkind IN ('r', 'v')
+             UNION
+             SELECT p.proname::text FROM pg_catalog.pg_proc AS p
+              WHERE p.pronamespace = 'core_memory'::regnamespace",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let before = common::fingerprint(&mut client, &names);
+    db.migrate();
+    let after = common::fingerprint(&mut client, &names);
+    let named = |lines: Vec<&String>| -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| line.split(' ').take(3).collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    // Nothing that was there has changed, and one column is new, with
+    // the rule that it is never null.
+    assert_eq!(
+        named(before.iter().filter(|line| !after.contains(line)).collect()),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        named(after.iter().filter(|line| !before.contains(line)).collect()),
+        [
+            "column judge_reads.found_beads uuid[]",
+            "constraint judge_reads judge_reads_found_beads_not_null",
+        ]
+    );
+}
+
 /// `event` with its source naming the event `of` as what it is a revision
 /// of, replies to or belongs under.
 fn naming(mut event: SourceEvent, how: &str, of: &str) -> SourceEvent {
@@ -3294,6 +3831,8 @@ fn permit_request<'a>(
             spare_beads: 0,
             max_bytes: 10_000,
             conflict_beads: 0,
+            found: &[],
+            max_found: 0,
         },
         destination: DESTINATION,
         reader,
@@ -3461,14 +4000,20 @@ fn a_permit_decides_bead_by_bead_and_says_what_it_withheld() {
     let asked = [ours];
     let these = [also_ours, unconsenting, paused, erased, foreign];
     let mut request = permit_request(w.clock.now(), &reader, &asked, &some_cost);
-    request.window = WindowOf::These(&these);
+    request.window = WindowOf::These {
+        beads: &these,
+        found: 0,
+    };
     assert_eq!(
         w.store.permit_judgment(&request).unwrap(),
         JudgePermit::NothingToJudge(withheld_ones.to_vec())
     );
     let these = [also_ours];
     let mut request = permit_request(w.clock.now(), &reader, &asked, &some_cost);
-    request.window = WindowOf::These(&these);
+    request.window = WindowOf::These {
+        beads: &these,
+        found: 0,
+    };
     let JudgePermit::Granted { shown, .. } = w.store.permit_judgment(&request).unwrap() else {
         panic!("not permitted");
     };
@@ -4450,7 +4995,10 @@ fn a_late_second_read_settles_no_arrow_it_did_not_read() {
     let a_new = [s];
     let mut request = permit_request(w.clock.now(), &reader, &a_new, &some_cost);
     request.purpose = Purpose::SecondRead;
-    request.window = WindowOf::These(heads);
+    request.window = WindowOf::These {
+        beads: heads,
+        found: 0,
+    };
     let JudgePermit::Granted {
         call_id: a_call,
         shown: a_shown,
@@ -5121,7 +5669,7 @@ fn version_7_changes_the_rules_of_held_arrows_and_nothing_else_a_host_sees() {
     let before = common::fingerprint(&mut client, &names);
     assert!(before.len() > 200, "{}", before.len());
 
-    db.migrate();
+    core_memory_store_postgres::testing::migrate_to(&mut client, 7);
 
     // No table, view or function is added, and every column, right, view
     // and function is as it was. What changes are four rules, each named:

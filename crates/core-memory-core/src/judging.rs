@@ -26,9 +26,9 @@ use crate::model::{BindingConfig, ModelRequest, ModelTransport, Usage};
 use crate::read::repair;
 use crate::reader::{DEFER_MS, Failure, LEASE_MARGIN_MS, asked_again, counted, failure};
 use crate::store::{
-    CallResult, HeldArrows, JudgeBatch, JudgeClaim, JudgePermit, JudgePermitRequest, JudgeSettle,
-    JudgeWork, JudgmentFinish, JudgmentFinished, JudgmentWrite, LeasedBead, Purpose, Sending,
-    Shown, Store, WindowOf, Withheld, WorkItem, WorkNext, WorkUpdate, tokens_in,
+    CallResult, HeldArrows, JudgeBatch, JudgeClaim, JudgeFind, JudgePermit, JudgePermitRequest,
+    JudgeSettle, JudgeWork, JudgmentFinish, JudgmentFinished, JudgmentWrite, LeasedBead, Purpose,
+    Sending, Shown, Store, WindowOf, Withheld, WorkItem, WorkNext, WorkUpdate, tokens_in,
 };
 
 /// How far apart in time the new beads of one read may lie when the window
@@ -42,6 +42,12 @@ const READ_TOGETHER_WITHIN_MS: u64 = 302_400_000;
 /// would be paid for all of it each time. Kept in place, it is paid for
 /// once, and starts again only when it has grown by this much.
 const SPARE_PART: u32 = 3;
+
+/// How many beads a search looks for, further back than the window, for
+/// each new bead. The statement a new one changes or reports on is nearly
+/// always among the best two that share its words, where it shares any,
+/// and each one more is a bead that only looks alike, read on every read.
+const FOUND_PER_NEW: u32 = 2;
 
 /// A judge ready to run: its settings and its binding, validated.
 #[derive(Debug, Clone)]
@@ -88,6 +94,12 @@ impl CompiledJudge {
             400,
         )?;
         within("max_window_bytes", settings.max_window_bytes, 1, 16 << 20)?;
+        within(
+            "max_found_beads",
+            u64::from(settings.max_found_beads),
+            0,
+            64,
+        )?;
         within(
             "max_conflict_beads",
             u64::from(settings.max_conflict_beads),
@@ -407,6 +419,23 @@ impl Engine {
             None => validate(reply, shown, names).map(Said::Read),
         };
         let held_beads = reading.held.map(HeldArrows::beads).unwrap_or_default();
+        // What a search finds for the new beads, further back than the
+        // window reaches. It is looked for before the permit, which holds
+        // the workspace while it decides: a search may take a while, and
+        // nothing waits on it. A search that ran out of time found nothing,
+        // and the read goes ahead without it.
+        let found = match reading.held {
+            None if settings.max_found_beads > 0 => store.find_for_judgment(&JudgeFind {
+                workspace: &reading.batch.workspace,
+                new: &new,
+                destination: &judge.destination,
+                beyond: settings.max_window_beads,
+                within_ms: settings.window_ms,
+                per_bead: FOUND_PER_NEW,
+                limit: settings.max_found_beads,
+            })?,
+            _ => Vec::new(),
+        };
         let window = match reading.held {
             Some(_) => WindowOf::Held {
                 about: &held_beads,
@@ -418,6 +447,8 @@ impl Engine {
                 spare_beads: settings.max_window_beads / SPARE_PART,
                 max_bytes: settings.max_window_bytes,
                 conflict_beads: settings.max_conflict_beads,
+                found: &found,
+                max_found: settings.max_found_beads,
             },
         };
 
@@ -525,7 +556,10 @@ impl Engine {
             purpose: reading.purpose,
             new: &shown_new,
             // The same beads again, and no others.
-            window: WindowOf::These(&shown_window),
+            window: WindowOf::These {
+                beads: &shown_window,
+                found: shown.found,
+            },
             destination: &judge.destination,
             reader: &judge.reader_ref,
             attempt: 2,

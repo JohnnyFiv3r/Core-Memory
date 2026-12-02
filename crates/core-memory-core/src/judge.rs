@@ -104,7 +104,11 @@ use crate::store::{
 /// is shown what was said meanwhile. Its instructions say what those
 /// later memories are for: one that still treats an earlier memory as
 /// open shows that the new memory did not end it.
-pub const RUBRIC_REV: u32 = 13;
+/// Revision 14: a read may be shown memories from further back than its
+/// window, which a search found for the new ones. They come as a list of
+/// their own, "earlier", and the instructions say what they are: shown
+/// for the words they share, which is no reason to relate them.
+pub const RUBRIC_REV: u32 = 14;
 /// Revision of the reply validator. Part of every binding revision.
 /// Revision 3 reads arrows, whatever their case.
 /// Revision 4: a name is found loosely as a reader's quote is (reader
@@ -172,6 +176,8 @@ fn arrow_named(code: &str) -> Option<(Arrow, bool)> {
 const SYSTEM_PROMPT: &str = r#"You read memories kept for one person or one team, and say how they relate. A memory system stores every message, document, record and tool call exactly as it was written, in pieces called memories. Someone who later finds one memory follows your relationships from it to the memories it takes up, came of, carries out, answers or replaces, and relies on them. Nothing else tells them: the store keeps the order of a conversation, and not what in it led to what. So a relationship that says more than its two memories establish does more harm than a missing one.
 
 You are given "memories", in the order of their times, and "new", the ids of the ones that have just arrived. A memory whose id begins with N is new. One whose id begins with B was stored and read before. You say what each new memory is related to, among all the memories shown. Say nothing of how two B memories relate to each other: that was read when they arrived.
+
+You may also be given "earlier": stored memories from longer ago than the others, shown because a search found a new memory's words in them. Shared words are why they are shown and no reason to relate them: most have nothing to do with a new memory. Where one is what a new memory takes up, changes, settles, carries out or reports on, relate the two as you would any others.
 
 What a memory shows:
 - "at": when it was written or took place. "at_precision" is "approximate" when the source gave only a date or a coarser time, and "arrival" when the time is only when the memory was stored. Memories do not always arrive in the order things happened, so a new memory may stand before stored ones.
@@ -341,6 +347,11 @@ pub struct JudgeConfig {
     /// Most bytes of content shown beside the new ones in one read.
     #[serde(default = "default_max_window_bytes")]
     pub max_window_bytes: u64,
+    /// Most beads shown from further back than the window, which a search
+    /// for the new beads' words found: up to two for each new bead, and no
+    /// more than this in all. Zero shows none and makes no search.
+    #[serde(default = "default_max_found_beads")]
+    pub max_found_beads: u32,
     /// Most beads of open conflicts shown first, whatever their time.
     #[serde(default = "default_max_conflict_beads")]
     pub max_conflict_beads: u32,
@@ -392,6 +403,9 @@ fn default_max_window_beads() -> u32 {
 }
 fn default_max_window_bytes() -> u64 {
     64_000
+}
+fn default_max_found_beads() -> u32 {
+    12
 }
 fn default_max_conflict_beads() -> u32 {
     6
@@ -450,6 +464,8 @@ struct Listing<'a> {
     beads: Vec<&'a ShownBead>,
     /// How many of them are window beads.
     window: usize,
+    /// How many of the window beads, its last, a search found.
+    found: usize,
 }
 
 impl<'a> Listing<'a> {
@@ -457,7 +473,14 @@ impl<'a> Listing<'a> {
         Self {
             beads: shown.listed().collect(),
             window: shown.window.len(),
+            found: shown.found.min(shown.window.len()),
         }
+    }
+
+    /// Whether a search found the bead: it is shown for its words and not
+    /// for its time.
+    fn is_found(&self, index: usize) -> bool {
+        (self.window - self.found..self.window).contains(&index)
     }
 
     fn is_new(&self, index: usize) -> bool {
@@ -513,30 +536,62 @@ impl<'a> Listing<'a> {
 struct Handles<K> {
     prefix: char,
     numbers: BTreeMap<K, usize>,
+    /// The keys that only beads a search found have, numbered after the
+    /// others.
+    found: BTreeMap<K, usize>,
 }
 
 impl<K: Ord + Clone> Handles<K> {
     /// Numbers the keys in the order they first appear. A key seen fewer
     /// than `at_least` times gets no handle.
-    fn assign(prefix: char, keys: impl Iterator<Item = K> + Clone, at_least: usize) -> Self {
-        let mut seen: BTreeMap<K, usize> = BTreeMap::new();
-        for key in keys.clone() {
-            *seen.entry(key).or_default() += 1;
-        }
-        let mut numbers = BTreeMap::new();
-        for key in keys {
-            if seen.get(&key).copied().unwrap_or(0) >= at_least && !numbers.contains_key(&key) {
-                let next = numbers.len() + 1;
-                numbers.insert(key, next);
+    ///
+    /// The keys of the beads a search found are numbered apart, after the
+    /// others, and never give a handle to a bead that is not one of them:
+    /// what was found changes from one read to the next, and a bead of the
+    /// window has to be written as it was the read before.
+    fn assign<'b>(
+        prefix: char,
+        listing: &Listing<'b>,
+        key: impl Fn(&'b ShownBead) -> Option<K>,
+        at_least: usize,
+    ) -> Self {
+        let keys = |found: bool| {
+            let beads = listing.beads.iter().enumerate();
+            beads
+                .filter(move |(index, _)| listing.is_found(*index) == found)
+                .filter_map(|(_, bead)| key(bead))
+        };
+        let numbered = |keys: &mut dyn Iterator<Item = K>, taken: &BTreeMap<K, usize>| {
+            let keys: Vec<K> = keys.filter(|key| !taken.contains_key(key)).collect();
+            let mut seen: BTreeMap<&K, usize> = BTreeMap::new();
+            for key in &keys {
+                *seen.entry(key).or_default() += 1;
             }
+            let mut numbers: BTreeMap<K, usize> = BTreeMap::new();
+            for key in &keys {
+                if seen[key] >= at_least && !numbers.contains_key(key) {
+                    numbers.insert(key.clone(), taken.len() + numbers.len() + 1);
+                }
+            }
+            numbers
+        };
+        let numbers = numbered(&mut keys(false), &BTreeMap::new());
+        let found = numbered(&mut keys(true), &numbers);
+        Self {
+            prefix,
+            numbers,
+            found,
         }
-        Self { prefix, numbers }
     }
 
-    fn get(&self, key: &K) -> Option<String> {
-        self.numbers
+    /// The handle of a key, as the bead at `index` of the listing may be
+    /// told it.
+    fn get(&self, listing: &Listing<'_>, index: usize, key: &K) -> Option<String> {
+        let number = self
+            .numbers
             .get(key)
-            .map(|number| format!("{}{number}", self.prefix))
+            .or_else(|| self.found.get(key).filter(|_| listing.is_found(index)))?;
+        Some(format!("{}{number}", self.prefix))
     }
 }
 
@@ -592,21 +647,21 @@ fn names_event(reference: &ObjectRef, from: &EventKey, target: &EventKey) -> boo
 fn user_message(shown: &Shown) -> (String, Vec<usize>) {
     let listing = Listing::of(shown);
     let beads = &listing.beads;
-    let scopes = Handles::assign('S', beads.iter().map(|b| b.scope.as_str()), 1);
-    let actor = |bead: &'_ ShownBead| -> Option<(String, String)> {
+    let scopes = Handles::assign('S', &listing, |b| Some(b.scope.as_str()), 1);
+    let actor = |bead: &ShownBead| -> Option<(String, String)> {
         let actor = bead.details.actor.as_ref()?;
         Some((bead.scope.clone(), actor.id.clone()))
     };
-    let actors = Handles::assign('A', beads.iter().filter_map(|b| actor(b)), 1);
-    let messages = Handles::assign('M', beads.iter().map(|b| &b.key), 2);
+    let actors = Handles::assign('A', &listing, actor, 1);
+    let messages = Handles::assign('M', &listing, |b| Some(&b.key), 2);
     let shared = |value: fn(&ShownBead) -> Option<&String>| {
-        move |bead: &&ShownBead| value(bead).map(|v| (bead.scope.clone(), v.clone()))
+        move |bead: &ShownBead| value(bead).map(|v| (bead.scope.clone(), v.clone()))
     };
     let thread: fn(&ShownBead) -> Option<&String> = |b| b.details.structure.thread.as_ref();
     let session: fn(&ShownBead) -> Option<&String> = |b| b.details.structure.session.as_ref();
-    let threads = Handles::assign('T', beads.iter().filter_map(shared(thread)), 2);
-    let sessions = Handles::assign('W', beads.iter().filter_map(shared(session)), 2);
-    let groups = Handles::assign('G', beads.iter().filter_map(|b| b.group), 1);
+    let threads = Handles::assign('T', &listing, shared(thread), 2);
+    let sessions = Handles::assign('W', &listing, shared(session), 2);
+    let groups = Handles::assign('G', &listing, |b| b.group, 1);
 
     let mut memories = Vec::with_capacity(beads.len());
     for (index, bead) in beads.iter().enumerate() {
@@ -618,17 +673,17 @@ fn user_message(shown: &Shown) -> (String, Vec<usize>) {
             TimeBasis::SourceBucket => fields.put("at_precision", json!("approximate")),
             TimeBasis::Captured => fields.put("at_precision", json!("arrival")),
         }
-        if let Some(scope) = scopes.get(&bead.scope.as_str()) {
+        if let Some(scope) = scopes.get(&listing, index, &bead.scope.as_str()) {
             fields.put("from", json!(scope));
         }
         fields.put("source", json!(bead.details.source_type));
-        if let Some(by) = actor(bead).and_then(|key| actors.get(&key)) {
+        if let Some(by) = actor(bead).and_then(|key| actors.get(&listing, index, &key)) {
             fields.put("by", json!(by));
         }
         if let Some(role) = bead.details.actor.as_ref().and_then(|a| a.role.as_ref()) {
             fields.put("role", json!(role));
         }
-        if let Some(message) = messages.get(&&bead.key) {
+        if let Some(message) = messages.get(&listing, index, &&bead.key) {
             fields.put("message", json!(message));
         }
         if let Some((part, of)) = bead.part {
@@ -638,7 +693,8 @@ fn user_message(shown: &Shown) -> (String, Vec<usize>) {
             ("thread", thread(bead), &threads),
             ("session", session(bead), &sessions),
         ] {
-            let handle = value.and_then(|v| handles.get(&(bead.scope.clone(), v.clone())));
+            let handle =
+                value.and_then(|v| handles.get(&listing, index, &(bead.scope.clone(), v.clone())));
             if let Some(handle) = handle {
                 fields.put(name, json!(handle));
             }
@@ -650,9 +706,14 @@ fn user_message(shown: &Shown) -> (String, Vec<usize>) {
             ("revision_of", &structure.revision_of),
         ] {
             let Some(reference) = reference else { continue };
+            // A bead of the window names no bead a search found, to be
+            // written as it was the read before.
+            let stored = !listing.is_new(index) && !listing.is_found(index);
             let named: Vec<String> = (0..beads.len())
                 .filter(|other| {
-                    *other != index && names_event(reference, &bead.key, &beads[*other].key)
+                    *other != index
+                        && !(stored && listing.is_found(*other))
+                        && names_event(reference, &bead.key, &beads[*other].key)
                 })
                 .map(|other| listing.handle(other))
                 .collect();
@@ -669,7 +730,7 @@ fn user_message(shown: &Shown) -> (String, Vec<usize>) {
         if let Some(arrow) = bead.chain {
             fields.put("chain", json!(arrow.as_str()));
         }
-        if let Some(group) = bead.group.and_then(|g| groups.get(&g)) {
+        if let Some(group) = bead.group.and_then(|g| groups.get(&listing, index, &g)) {
             fields.put("group", json!(group));
         }
         match &bead.content {
@@ -688,6 +749,12 @@ fn user_message(shown: &Shown) -> (String, Vec<usize>) {
         }
         memories.push(((bead.time_at, bead.seq, index), fields.end()));
     }
+    // What a search found is a list of its own, after the others: it is
+    // from further back, and it changes from one read to the next, where
+    // the window before it comes again as it was.
+    let (earlier, mut memories): (Vec<_>, Vec<_>) = memories
+        .into_iter()
+        .partition(|((_, _, index), _)| listing.is_found(*index));
     // The window and the new beads each come in the order of their times.
     // Sorted together, a bead keeps its place among those of its own time.
     memories.sort_by_key(|(order, _)| *order);
@@ -708,8 +775,19 @@ fn user_message(shown: &Shown) -> (String, Vec<usize>) {
         stored_only &= !listing.is_new(*index);
         text.push_str(memory);
     }
+    text.push_str("\n],\n");
+    if !earlier.is_empty() {
+        text.push_str("\"earlier\":[\n");
+        for (place, (_, memory)) in earlier.iter().enumerate() {
+            if place > 0 {
+                text.push_str(",\n");
+            }
+            text.push_str(memory);
+        }
+        text.push_str("\n],\n");
+    }
     // Writing to a String cannot fail.
-    let _ = write!(text, "\n],\n\"new\":{}}}", json!(new));
+    let _ = write!(text, "\"new\":{}}}", json!(new));
     (text, cuts)
 }
 
@@ -1967,6 +2045,7 @@ pub struct Recording<'a> {
 /// groups and the name links.
 pub fn judgment(shown: &Shown, judged: &Judged, recording: Recording<'_>) -> JudgmentWrite {
     let listing = Listing::of(shown);
+    let (by_time, found) = shown.by_time_and_found();
     let id = |index: usize| listing.beads[index].bead_id;
     let mut edges = Vec::new();
     let mut disputes = Vec::new();
@@ -2062,7 +2141,8 @@ pub fn judgment(shown: &Shown, judged: &Judged, recording: Recording<'_>) -> Jud
         read_no: 1,
         rubric_rev: RUBRIC_REV,
         new_beads: shown.new.iter().map(|bead| bead.bead_id).collect(),
-        window_beads: shown.window.iter().map(|bead| bead.bead_id).collect(),
+        window_beads: by_time.iter().map(|bead| bead.bead_id).collect(),
+        found_beads: found.iter().map(|bead| bead.bead_id).collect(),
         // A held contradiction says so on its verdict. What became of an
         // arrow that ends currency, the store decides and notes.
         verdicts: verdicts(&listing, &judged.pairs, |pair| {
@@ -2211,6 +2291,8 @@ pub fn second_judgment(shown: &Shown, checked: &Checked, held: &HeldArrows) -> J
         rubric_rev: RUBRIC_REV,
         new_beads,
         window_beads,
+        // A check is shown no bead for its words.
+        found_beads: Vec::new(),
         verdicts,
         edges,
         chains,
@@ -2340,7 +2422,11 @@ mod tests {
     }
 
     fn read_of(window: Vec<ShownBead>, new: Vec<ShownBead>) -> Shown {
-        Shown { window, new }
+        Shown {
+            window,
+            found: 0,
+            new,
+        }
     }
 
     /// Two listed beads and two new ones, with nothing special about them.
@@ -2751,6 +2837,7 @@ mod tests {
         // A read of one bead and nothing else has no pair to answer for.
         let alone = Shown {
             window: vec![],
+            found: 0,
             new: vec![bead(1, 0, "On its own.")],
         };
         let none = judged_alone(&alone);
@@ -3666,6 +3753,7 @@ mod tests {
         // of the source to point into.
         let with_tool = Shown {
             window: vec![tool(1, 0)],
+            found: 0,
             new: vec![bead(2, 1, "Priya ran the tests.")],
         };
         let mut said = reply(&with_tool, vec![]);
@@ -3674,6 +3762,7 @@ mod tests {
         // More links than are kept.
         let many = Shown {
             window: vec![bead(1, 0, &("a".repeat(40) + " b"))],
+            found: 0,
             new: vec![bead(2, 1, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN")],
         };
         let links: Vec<Value> = (0..40)
@@ -3696,6 +3785,7 @@ mod tests {
     fn a_name_is_its_words_and_two_names_must_differ_in_them() {
         let shown = Shown {
             window: vec![bead(1, 0, "Ask Priya  Raman about it.")],
+            found: 0,
             new: vec![bead(2, 1, "Priya Raman says yes. PR agrees.")],
         };
         let named = |names: Value, policy| {
@@ -3778,6 +3868,7 @@ mod tests {
         let new: Vec<ShownBead> = (41..=72).map(|n| bead(n, i64::from(n), "y")).collect();
         let mut shown = Shown {
             window: window.clone(),
+            found: 0,
             new,
         };
         let entries: Vec<Value> = (1..=32)
@@ -4615,7 +4706,7 @@ mod tests {
         // revision it belongs to.
         assert_eq!(
             rev.to_string(),
-            "1c45a5868311877a8b3b40d57ef75fe2183df7f33531b86158858ca1d39bb91a"
+            "2b77a427b8533d5efa414d744e7bb3b8e9c9af1444738481504e1660eb18b036"
         );
         // A judge and a reader on one binding are different readers.
         assert_ne!(rev, crate::read::binding_rev(&binding).unwrap());
@@ -4723,5 +4814,172 @@ mod tests {
                 .stable_cuts
                 .is_empty()
         );
+    }
+
+    /// A read of `window` and `new` with `found` shown beside them.
+    fn read_with(window: Vec<ShownBead>, found: Vec<ShownBead>, new: Vec<ShownBead>) -> Shown {
+        let count = found.len();
+        let mut window = window;
+        window.extend(found);
+        Shown {
+            window,
+            found: count,
+            new,
+        }
+    }
+
+    /// The lists of a read's text: the memories, what a search found if
+    /// anything was, and the names of the new ones.
+    fn lists(user: &str) -> (&str, Option<&str>, &str) {
+        let (rest, new) = user.rsplit_once("\"new\":").unwrap();
+        match rest.split_once("\"earlier\":[\n") {
+            Some((memories, earlier)) => (memories, Some(earlier), new),
+            None => (rest, None, new),
+        }
+    }
+
+    #[test]
+    fn what_a_search_found_is_a_list_of_its_own_and_the_others_are_written_as_without_it() {
+        let window = || run(10, 10);
+        let without = render(&read_of(window(), run(20, 1)), 2000);
+        assert_eq!(lists(&without.user).1, None);
+
+        let found = vec![
+            bead(3, 3, "The exporter is to write one file a day."),
+            bead(5, 5, "Priya asked for the file to be signed."),
+        ];
+        let with = render(&read_with(window(), found, run(20, 1)), 2000);
+        let (memories, earlier, new) = lists(&with.user);
+        // The memories and the new bead are written as without them, and
+        // the text is cut where it was: a provider that kept the window
+        // finds it again whatever the search found this time.
+        assert_eq!(memories, lists(&without.user).0);
+        assert_eq!(with.stable_cuts, without.stable_cuts);
+        assert_eq!(new, "[\"N1\"]}");
+        // What was found comes after, in the order of its times, under
+        // the handles after the window's.
+        let earlier = earlier.unwrap();
+        let ids: Vec<&str> = earlier
+            .lines()
+            .filter_map(|line| line.strip_prefix("{\"id\":\""))
+            .map(|line| line.split('"').next().unwrap())
+            .collect();
+        assert_eq!(ids, ["B11", "B12"]);
+        assert!(earlier.contains("one file a day"));
+        assert!(!memories.contains("one file a day"));
+        assert!(SYSTEM_PROMPT.contains("\"earlier\""));
+        serde_json::from_str::<Value>(&with.user).unwrap();
+    }
+
+    #[test]
+    fn a_found_bead_changes_no_line_of_the_window() {
+        // The first bead of the window is the last of a thread, the only
+        // one of it in the window, and replies to a message from before.
+        let mut last_of_thread = bead(10, 10, "Agreed, as said above.");
+        last_of_thread.details.structure.thread = Some("C042/100".into());
+        last_of_thread.details.structure.reply_to = Some(ObjectRef {
+            source_ns: None,
+            external_id: "C042/3".into(),
+            revision: None,
+        });
+        let mut window = vec![last_of_thread];
+        window.extend(run(11, 9).into_iter().map(|mut bead| {
+            bead.details.structure.thread = Some("C042/200".into());
+            bead
+        }));
+        let mut new = bead(20, 20, "As asked in the first thread.");
+        new.details.structure.reply_to = Some(ObjectRef {
+            source_ns: None,
+            external_id: "C042/3".into(),
+            revision: None,
+        });
+        let without = render(&read_of(window.clone(), vec![new.clone()]), 2000);
+
+        // The search finds two beads of the first thread, one of them the
+        // message replied to.
+        let found: Vec<ShownBead> = [3, 4]
+            .into_iter()
+            .map(|n| {
+                let mut bead = bead(n, i64::from(n), &format!("Statement {n}."));
+                bead.details.structure.thread = Some("C042/100".into());
+                bead
+            })
+            .collect();
+        let with = render(&read_with(window, found, vec![new]), 2000);
+        let (memories, earlier, _) = lists(&with.user);
+        let (before, _, _) = lists(&without.user);
+        // Every line of the window is as it was: its first bead is told
+        // of no thread it shares and names no bead it replies to.
+        let stored = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| line.starts_with("{\"id\":\"B"))
+                .map(|line| line.trim_end_matches(',').to_string())
+                .collect()
+        };
+        assert_eq!(stored(memories), stored(before));
+        assert_eq!(with.stable_cuts, without.stable_cuts);
+        // The found beads are told what they share with each other, under
+        // a handle after the window's, and the new bead names the one it
+        // replies to.
+        let earlier = earlier.unwrap();
+        assert_eq!(earlier.matches("\"thread\":\"T2\"").count(), 2);
+        assert!(memories.contains("\"thread\":\"T1\""));
+        assert!(!memories.contains("\"thread\":\"T2\""));
+        let new_line = memories
+            .lines()
+            .find(|line| line.starts_with("{\"id\":\"N1\""))
+            .unwrap();
+        assert!(new_line.contains("\"reply_to\":[\"B11\"]"), "{new_line}");
+    }
+
+    #[test]
+    fn a_judgment_says_which_beads_a_search_found_and_relates_a_new_bead_to_them() {
+        let shown = read_with(
+            vec![bead(10, 100, "Lunch is at noon.")],
+            vec![bead(2, 2, "The exporter writes one file a day.")],
+            vec![bead(20, 200, "The exporter now writes one file an hour.")],
+        );
+        let said = reply(
+            &shown,
+            vec![json!({"id": "N1", "unsure": [], "related": [
+                {"to": "B2", "arrow": "repl"}]})],
+        );
+        let judged = judged(&said, &shown).unwrap();
+        let key = IdKey::from_bytes([7; 32]);
+        let write = judgment(
+            &shown,
+            &judged,
+            Recording {
+                id_key: &key,
+                hold: true,
+            },
+        );
+        // The window a later read opens from is the one chosen by time.
+        assert_eq!(write.window_beads, [id(10)]);
+        assert_eq!(write.found_beads, [id(2)]);
+        assert_eq!(write.new_beads, [id(20)]);
+        // Every pair has a verdict, the found bead's as the window's.
+        let rows: Vec<_> = write
+            .verdicts
+            .iter()
+            .map(|v| (v.earlier, v.later, v.verdict, v.arrow))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (id(10), id(20), Verdict::None, None),
+                (id(2), id(20), Verdict::Leadsto, Some(Arrow::Replaces)),
+            ]
+        );
+        assert_eq!(write.chains.len(), 1);
+        assert_eq!(write.chains[0].source, id(20));
+        assert_eq!(write.chains[0].heads, [id(2)]);
+        // A handle past the last shown bead is still none.
+        let beyond = reply(
+            &shown,
+            vec![json!({"id": "N1", "unsure": [], "related": [
+                {"to": "B3", "arrow": "see"}]})],
+        );
+        assert!(problems(&beyond, &shown).contains("B1..B2"));
     }
 }

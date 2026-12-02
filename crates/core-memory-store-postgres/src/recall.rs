@@ -176,7 +176,7 @@ enum Near {
 }
 
 /// What a search by the words came to.
-enum Worded {
+pub(crate) enum Worded {
     /// The live beads whose text matched, best first, with their ranks, as
     /// many as were asked for, and how many matched in all.
     Found(Vec<(Uuid, f32)>, u64),
@@ -344,23 +344,47 @@ fn compared(
     })
 }
 
+/// A stretch of time a search by words is confined to: the beads that come
+/// before the place `(at, seq)` in the order of their times, and no further
+/// back than `since` where one is given.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Before {
+    pub(crate) at: OffsetDateTime,
+    pub(crate) seq: i64,
+    pub(crate) since: Option<OffsetDateTime>,
+}
+
+/// A bead `b` lies in the stretch whose bounds are the last three
+/// parameters of a search by words, or no stretch was given.
+const IN_STRETCH: &str = "($5::timestamptz IS NULL
+                          OR ((b.time_at, b.seq) < ($5::timestamptz, $6::bigint)
+                              AND ($7::timestamptz IS NULL OR b.time_at >= $7)))";
+
 /// Looks for the query's words in the text of the scopes searched, or of
-/// `chunks` alone where the search is confined to some.
+/// `chunks` alone where the search is confined to some, or among the beads
+/// of a stretch of time where `before` gives one.
+///
+/// A word counts by how rare it is among all the chunks searched, whatever
+/// the stretch: the stretch decides which matches are returned and counted.
 ///
 /// A search confined to chunks is the search of a store that holds no
 /// others: which chunks match, how much each word counts, how many
 /// matched and where the cut falls are all worked out from those chunks.
 /// So nothing outside them changes the answer, and the answer says
 /// nothing of what is outside them.
-fn worded(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn worded(
     tx: &mut Transaction<'_>,
     text: &str,
     matching: RecallMatch,
     scopes: &Option<Vec<String>>,
     chunks: &Option<Vec<Uuid>>,
+    before: Option<Before>,
     depth: i64,
     limits: SearchLimits,
 ) -> Result<Worded, StoreError> {
+    let (at, seq) = (before.map(|b| b.at), before.map(|b| b.seq));
+    let since = before.and_then(|b| b.since);
     let found = match matching {
         RecallMatch::All => {
             // A query of common words alone asks for nothing, and
@@ -393,12 +417,13 @@ fn worded(
                   WHERE {SEARCHED} @@ {QUERY}
                     AND ($2::text[] IS NULL OR t.scope = ANY ($2))
                     AND ($4::uuid[] IS NULL OR t.chunk_id = ANY ($4))
+                    AND {IN_STRETCH}
                   GROUP BY b.bead_id, b.time_at, b.seq
                   ORDER BY 2 DESC, b.time_at DESC, b.seq DESC
                   LIMIT $3"
             );
             within(tx, limits, |tx| {
-                tx.query(&sql, &[&text, scopes, &depth, chunks])
+                tx.query(&sql, &[&text, scopes, &depth, chunks, &at, &seq, &since])
             })?
         }
         RecallMatch::Any => {
@@ -478,12 +503,13 @@ fn worded(
                    JOIN core_memory.beads AS b
                      ON b.bead_id = ANY (ARRAY[r.chunk_id, c.event_id])
                     AND b.kind IN ('chunk', 'tool') AND b.state = 'live'
+                    AND {IN_STRETCH}
                   GROUP BY b.bead_id, b.time_at, b.seq
                   ORDER BY 2 DESC, b.time_at DESC, b.seq DESC
                   LIMIT $3"
             );
             within(tx, limits, |tx| {
-                tx.query(&sql, &[&stems, scopes, &depth, chunks])
+                tx.query(&sql, &[&stems, scopes, &depth, chunks, &at, &seq, &since])
             })?
         }
     };
@@ -553,6 +579,7 @@ impl PostgresStore {
             query.matching,
             &scopes,
             &None,
+            None,
             fused_depth(),
             limits,
         )?;
@@ -633,6 +660,7 @@ impl PostgresStore {
                 query.matching,
                 &scopes,
                 &chunks,
+                None,
                 depth,
                 limits,
             )? {

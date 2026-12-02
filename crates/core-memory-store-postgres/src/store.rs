@@ -11,10 +11,11 @@ use core_memory_contract::{
 };
 use core_memory_core::store::{
     AdmissionCommit, AdmissionWrite, BeadsOf, CallFinish, CallFinished, Change, CheckpointAdvance,
-    CheckpointState, EmbedBatch, EmbedFinish, ExportedEvent, JudgeBatch, JudgeClaim, JudgePermit,
-    JudgePermitRequest, JudgeSettle, JudgmentFinish, JudgmentFinished, LeasedChunk, LeasedToolCall,
-    MeaningReady, Permit, PermitRequest, PermittedChunk, PinKind, PinResult, Purpose, ReadBatch,
-    ScopeInfo, ScopeState, Sending, Store, StoredEvent, WorkCounts, WorkItem, WorkNext, WorkUpdate,
+    CheckpointState, EmbedBatch, EmbedFinish, ExportedEvent, JudgeBatch, JudgeClaim, JudgeFind,
+    JudgePermit, JudgePermitRequest, JudgeSettle, JudgmentFinish, JudgmentFinished, LeasedChunk,
+    LeasedToolCall, MeaningReady, Permit, PermitRequest, PermittedChunk, PinKind, PinResult,
+    Purpose, ReadBatch, ScopeInfo, ScopeState, Sending, Store, StoredEvent, WorkCounts, WorkItem,
+    WorkNext, WorkUpdate,
 };
 use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, StoreError};
 use postgres::types::{Json, ToSql};
@@ -1240,6 +1241,11 @@ impl Store for PostgresStore {
     fn claim_judgment(&mut self, claim: &JudgeClaim) -> Result<Option<JudgeBatch>, StoreError> {
         let claimed = self.write_claim_judgment(claim);
         self.settled(claimed)
+    }
+
+    fn find_for_judgment(&mut self, find: &JudgeFind<'_>) -> Result<Vec<BeadId>, StoreError> {
+        let found = self.read_find_for_judgment(find);
+        self.settled(found)
     }
 
     fn permit_judgment(

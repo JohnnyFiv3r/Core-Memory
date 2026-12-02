@@ -9,11 +9,11 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use core_memory_contract::{
-    Checkpoint, ChunkId, EventId, RecallAnswer, SearchAnswer, Sha256Digest, Timestamp,
+    BeadId, Checkpoint, ChunkId, EventId, RecallAnswer, SearchAnswer, Sha256Digest, Timestamp,
 };
 use core_memory_core::store::{
     AdmissionCommit, AdmissionWrite, CallFinish, CallFinished, Change, CheckpointAdvance,
-    CheckpointState, EmbedBatch, EmbedFinish, JudgeBatch, JudgeClaim, JudgePermit,
+    CheckpointState, EmbedBatch, EmbedFinish, JudgeBatch, JudgeClaim, JudgeFind, JudgePermit,
     JudgePermitRequest, JudgeSettle, JudgmentFinish, JudgmentFinished, LeasedToolCall,
     MeaningReady, Permit, PermitRequest, PinKind, PinResult, Purpose, ReadBatch, ScopeInfo, Store,
     StoredEvent, WorkCounts, WorkUpdate,
@@ -212,6 +212,10 @@ impl Store for PoolStore<'_> {
 
     fn claim_judgment(&mut self, claim: &JudgeClaim) -> Result<Option<JudgeBatch>, StoreError> {
         self.checkout()?.claim_judgment(claim)
+    }
+
+    fn find_for_judgment(&mut self, find: &JudgeFind<'_>) -> Result<Vec<BeadId>, StoreError> {
+        self.checkout()?.find_for_judgment(find)
     }
 
     fn permit_judgment(
