@@ -272,6 +272,8 @@ With a judge configured, the answer carries what the judge said:
 - `arrows` lists the judge's arrows between the beads returned.
 - A match that a later statement replaced is answered by that statement.
 - `disputed` marks a statement that another current statement contradicts.
+- `proposed` marks a statement a later one may have replaced, withdrawn or
+  contradicted, until the judge's later check confirms it or drops it.
 
 ---
 

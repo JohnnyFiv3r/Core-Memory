@@ -720,6 +720,10 @@ pub struct JudgeClaim {
     /// it is judged without that. `None` when no reader is configured, and
     /// there is nothing to wait for.
     pub wait_for_reads_ms: Option<u64>,
+    /// How long a held arrow waits, from when it was held, before its
+    /// check may be made. A check that is found to be owed and has no work
+    /// of its own is queued for that time.
+    pub check_after_ms: u64,
 }
 
 /// Which beads a judge is shown beside the new ones.
@@ -753,16 +757,23 @@ pub enum WindowOf<'a> {
     /// the arrows' source in time. A change of mind is often said in
     /// words that only the message between the two explains, and a read of
     /// the two alone cannot give the arrow again. What the first read
-    /// showed from before the earliest of them, or after the latest, is
-    /// left out: it is a check of those arrows, not a read of the window.
-    /// They come in the order of their times, so that nothing in the order
+    /// showed from before the earliest of them is left out: it is a check
+    /// of those arrows, not a read of the window.
+    ///
+    /// With them come up to `later` beads of the workspace that follow the
+    /// source in time, nearest first. A check is made some time after its
+    /// arrows were held, and what was said meanwhile may show what became
+    /// of the matter: a statement that a later one still treats as open
+    /// was not ended.
+    ///
+    /// All come in the order of their times, so that nothing in the order
     /// says which of them an arrow is held for.
     ///
     /// The beads the arrows are about are shown, every one, or nothing is,
     /// as with [`WindowOf::These`]: the read is about them. Each of the
     /// others is decided on its own, and one that may no longer be shown is
     /// left out.
-    Held(&'a [BeadId]),
+    Held { about: &'a [BeadId], later: u32 },
 }
 
 /// Asks to show beads of one workspace to a judge.
@@ -965,6 +976,8 @@ pub struct JudgmentFinish<'a> {
     /// What to do with the work of beads that were not judged.
     pub work: &'a [WorkUpdate],
     pub at: Timestamp,
+    /// When the check of an arrow this call holds may first be made.
+    pub check_not_before: Timestamp,
 }
 
 /// What [`Store::finish_judgment`] stored.

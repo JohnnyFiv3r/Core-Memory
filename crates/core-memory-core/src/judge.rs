@@ -82,7 +82,29 @@ use crate::store::{
 /// out the decision it changed, and related a report of progress to the
 /// question it answered and left out the goal. The instructions now ask
 /// for both, and say that a report of slow progress ends nothing.
-pub const RUBRIC_REV: u32 = 10;
+/// Revision 11: a memory is ended only by one it can no longer be true
+/// beside. Both reads had asked what a reader should now go by, and the
+/// newest news on a matter is always that: on a conversation no one had
+/// read, a judge took a report of progress for the end of the conditions
+/// it bore on, and its check agreed. Both reads now ask whether the earlier memory
+/// can still be true as it stands, say that news of progress in either
+/// direction ends nothing, and leave standing what careful readers could
+/// disagree about.
+/// Revision 12: an ending needs the later memory to speak of the very
+/// thing the earlier one states. Revision 11 was not enough, on the judge
+/// that showed the fault or on ours: someone who had said they were still
+/// looking for premises was later asked what they liked about running
+/// the business, and answered. Both reads took the earlier statements as
+/// replaced, since the two cannot both be true. But nobody had said how
+/// the looking came out, and the conclusion was the judge's own. Where an
+/// ending is reached only by reasoning from what a memory says to
+/// something it does not mention, nothing is ended: the two are related
+/// for what was said, or put in dispute if they cannot both hold.
+/// Revision 13: a check is made some time after its arrows were held, and
+/// is shown what was said meanwhile. Its instructions say what those
+/// later memories are for: one that still treats an earlier memory as
+/// open shows that the new memory did not end it.
+pub const RUBRIC_REV: u32 = 13;
 /// Revision of the reply validator. Part of every binding revision.
 /// Revision 3 reads arrows, whatever their case.
 /// Revision 4: a name is found loosely as a reader's quote is (reader
@@ -178,11 +200,12 @@ For each development that a new memory is part of, find the other memory and che
 - Who says it. What one person says of another's plans, views or actions is the speaker's statement, not the other person's.
 - Whether it happened. A plan, an offer, a wish, a promise or a "maybe" is not the thing done, and agreeing to do something is not doing it. An arrow that says something was done, or came about, needs a memory that says so.
 - Whether it is one particular thing: the same person, project, purchase, event or decision, and not only the same subject.
-- Whether it still stands. A plan or a goal that is going slowly, or has not been started, is still the plan: a report of that says more of it and ends nothing. Only giving it up or changing it does.
+- Whether it still stands. A report of how a plan, a goal or a problem is going, well or badly, says more of it and ends nothing: a plan that is going well is still the plan, and a trouble that is easing is not a trouble gone. An earlier memory is ended only by one it can no longer be true beside: the plan changed or given up, the problem itself reported over.
+- Whether the later one speaks of it. An arrow that ends a memory needs the later memory to speak of the very thing the earlier one states, by name or by pointing back at it in few words ("it", "that", "in that case"), and to say what has become of it. If you get from the later memory to the end of the earlier one only by reasoning ("she is writing from Lisbon, so the visa must have come through"), the conclusion is yours and not the memory's: nobody has said how the earlier matter came out. Then nothing is ended. Relate the two for what the later one does say, and if they cannot both be true, give "!contradicts".
 Then give the two every arrow that says what they establish, and none that says more. Named from the later memory's side, an arrow is usually:
 - The later one takes the earlier up as its reason: "cause-by". As what had to be so first: "enabled-by". As where its fact came from: "source". It only refers back to it: "see".
 - It carries the earlier plan or request out: "implem". Says more of the plan, or reports how it is going: "pt-of" or "attr-of". Changes it: "repl". Drops it: "withdraws". Answers a question that waited: "answers".
-- It proposes a way out of the earlier problem: "issolution". Reports what an action or a fix led to: "result-of". Reports the problem over: "repl".
+- It proposes a way out of the earlier problem: "issolution". Reports what an action or a fix led to, or a step forward: "result-of". Reports the problem itself over: "repl".
 - It changes the earlier fact: "repl". Says more of the same thing: "attr-of" or "isnotefor". Carries on its author's account: "same-memory". Cannot both hold with it: "!contradicts".
 
 The arrows
@@ -194,7 +217,7 @@ LEADS TO: what one describes follows from what the other describes, and came aft
 - "result": the new memory results in the other. "result-of": it was a result of the other. What came of an action, a fix, a tool call or a test, as a memory reports it.
 - "enables": the new memory enables the other. "enabled-by": it is enabled by the other. One had to be in place for the other to happen.
 - "implem": the new memory implements the other. "implorg": it was implemented by the other. A step that carries out a decision, a plan or a request, reported as taken. Saying that it will be done, agreeing to do it or saying how carries nothing out: more about a plan is a part or an attribute of it.
-- "repl": the new memory replaces the other. "repl-by": it is replaced by the other. A later statement on the very matter the other states, which a reader should now go by instead: a changed date, a new owner, a corrected figure, a reversed decision, a move to a new address, a fault reported gone. The one replaced is no longer current.
+- "repl": the new memory replaces the other. "repl-by": it is replaced by the other. A later statement on the very matter the other states, beside which the other can no longer be true as it stands: a changed date, a new owner, a corrected figure, a reversed decision, a move to a new address, a fault reported gone. The one replaced is no longer current, and a reader is no longer shown it as what holds. Good news, a step taken or a milestone reached replaces nothing: the earlier memory can still be true beside it, however likely it makes the end, and it takes the arrow for what it reports.
 - "withdraws": the new memory withdraws the other. "withdrawn-by": it is withdrawn by the other. A later statement that takes back what the other states and puts nothing in its place: a goal given up, an offer taken back. The one withdrawn is no longer current.
 That one mentions the other, or replies to it, is not LEADS TO. A question and its answer are not LEADS TO: the answer tells what already was, and the question did not bring it about.
 
@@ -256,7 +279,7 @@ Answer with JSON only. Give one entry for every new memory. Under "related", lis
 /// asked one thing of each of them, and must answer for each: a read that
 /// is asked what a memory is related to may leave a relationship out, and
 /// leaving one out is not saying it is not there.
-const CHECK_PROMPT: &str = r#"You check whether memories still stand. A memory system stores every message, document, record and tool call exactly as it was written, in pieces called memories. When a later memory changes or takes back what an earlier one states, the earlier one is marked as no longer current, and a reader is given the later one in its place. When two cannot both hold and nothing settles which does, they are marked as in dispute. Neither mark is ever undone. So each is made only when the memories themselves establish it, and a mark that says more than they establish does more harm than a missing one.
+const CHECK_PROMPT: &str = r#"You check whether memories still stand. A memory system stores every message, document, record and tool call exactly as it was written, in pieces called memories. When a later memory changes or takes back what an earlier one states, the earlier one is marked as no longer current, and a reader is given the later one in its place. When two cannot both hold and nothing settles which does, they are marked as in dispute. Neither mark is ever undone. So each is made only when the memories themselves establish it, and a mark that says more than they establish does more harm than a missing one. A memory left standing is still read beside the new one, and a reader sees for themselves how far things have moved on.
 
 You are given "memories", in the order of their times, and "new", which names one of them. For every other memory shown, say whether what it states still stands now that the new memory has been said.
 
@@ -270,20 +293,24 @@ What a memory shows:
 
 How to read
 
-Read all the memories through in order, as one account of what was said and done, and keep track of who is speaking. A change is often said in few words, which only the memories before it explain: read those to see what was changed, and to what. Then take each memory other than the new one in turn, and ask what someone who has both it and the new memory should now go by.
+Read all the memories through in order, as one account of what was said and done, and keep track of who is speaking. A change is often said in few words, which only the memories before it explain: read those to see what was changed, and to what. Then take each memory other than the new one in turn, and ask whether what it states can still be true, as it stands, now that the new memory has been said.
+
+Some of the memories may have been written after the new one. They are there to show what was said next. If one of them still treats an earlier memory as holding, or as a matter still open, the new memory did not end that earlier one: it stands. A memory written after the new one stands unless the new one speaks of it.
 
 The answers:
-- "stands": what the memory states is still what a reader should go by. The new memory may answer it, agree with it, add to it, follow from it, or have nothing to do with it. Most memories stand.
-- "replaced": the new memory states, on the very matter the other states, what a reader should now go by instead: a changed date, a new owner, a corrected figure, a reversed decision, a changed plan, a move to a new address, a fault reported gone.
-- "withdrawn": the new memory takes back what the other states and puts nothing in its place: a goal given up, an offer taken back.
-- "disputed": the two cannot both hold, and the new memory does not settle which does: two accounts that differ, or one that says the other is wrong while either could still be right.
+- "stands": it can. The new memory may answer it, agree with it, add to it, follow from it, report how it is going, or have nothing to do with it. Most memories stand.
+- "replaced": it cannot, because the new memory states something else on that very matter, and that is what holds now: a changed date, a new owner, a corrected figure, a reversed decision, a changed plan, a move to a new address, a fault reported gone.
+- "withdrawn": it cannot, because the new memory takes it back and puts nothing in its place: a goal given up, an offer taken back.
+- "disputed": the two cannot both be true, and the new memory does not settle which is: two accounts that differ, or one that says the other is wrong while either could still be right.
 - "unsure": you cannot tell which of these it is.
 
 Before you give any answer but "stands", check:
 - Who says it. A plan, a decision or a wish is changed or taken back by the person whose it is, or by someone who decides it for them. What another person says against it changes nothing. A fact is corrected by anyone who reports that it has changed or was wrong. Where either could still be right, the two are "disputed".
 - Whether it is one particular thing: the same plan, decision, fact, date or fault, and not only the same subject. More said of a thing, or the same said of another thing, changes nothing.
-- Whether both can hold. A statement that adds to another, qualifies it, or weighs the same facts differently does not contradict it. "disputed" is for two statements of which one must be wrong.
+- Whether both can be true. Set the two side by side. If someone could say the earlier one and then the new one without taking anything back, the earlier one stands. Good news, a step taken, a first success or a milestone reached makes it likely that an earlier trouble, worry or state is over, and likely is not enough: the trouble may be there still, and a plan that is going well is still the plan. A statement that adds to another, qualifies it, or weighs the same facts differently changes nothing either.
 - Whether it has been said. A change that is only proposed, asked for or wished for has not been made, and what it would change still stands.
+- Whether the new memory speaks of it. To end an earlier memory, the new one has to speak of the very thing the earlier one states, by name or by pointing back at it in few words ("it", "that", "in that case"), and say what has become of it. If you get from the new memory to the end of the earlier one only by reasoning ("she is writing from Lisbon, so the visa must have come through"), the conclusion is yours and not the memory's, and nothing is ended: nobody has said how the earlier matter came out. If the two then cannot both be true, they are "disputed". Otherwise the earlier one stands.
+Where careful readers could disagree whether the earlier memory is over, it is not over: it stands.
 
 A memory with "current": false stands or not as any other does: answer for what it states.
 
@@ -334,6 +361,19 @@ pub struct JudgeConfig {
     /// again.
     #[serde(default = "default_second_read")]
     pub second_read: bool,
+    /// How long a held arrow waits for its check. A check is not made the
+    /// moment an arrow is held: what is said in the hours after may show
+    /// what became of the matter, and the check is shown it. A maintenance
+    /// pass may ask for the checks sooner (`core-memory read checks`).
+    /// Zero makes each check as soon as its arrow is held.
+    #[serde(default = "default_check_after_ms")]
+    pub check_after_ms: u64,
+    /// Most beads that follow the new one in time that a check is shown,
+    /// beside those the arrows are about and those between them. A check
+    /// is rare, and what follows a statement is where its answer most
+    /// often is, so this is generous.
+    #[serde(default = "default_max_check_later_beads")]
+    pub max_check_later_beads: u32,
     /// Times a bead is handed to the judge before it is set aside as
     /// failed, for an operator to look at.
     #[serde(default = "default_max_attempts")]
@@ -367,6 +407,12 @@ fn default_max_wait_for_reads_ms() -> u64 {
 }
 fn default_second_read() -> bool {
     true
+}
+fn default_check_after_ms() -> u64 {
+    86_400_000
+}
+fn default_max_check_later_beads() -> u32 {
+    24
 }
 fn default_max_attempts() -> u32 {
     5
@@ -4538,7 +4584,7 @@ mod tests {
         // revision it belongs to.
         assert_eq!(
             rev.to_string(),
-            "e0bb26157da3822427a8512b013894add2c1240b6bfe4777c472a725fefd5aa7"
+            "1c45a5868311877a8b3b40d57ef75fe2183df7f33531b86158858ca1d39bb91a"
         );
         // A judge and a reader on one binding are different readers.
         assert_ne!(rev, crate::read::binding_rev(&binding).unwrap());

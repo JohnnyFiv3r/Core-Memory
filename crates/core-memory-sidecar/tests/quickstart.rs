@@ -2017,8 +2017,10 @@ fn new_beads_are_judged_and_what_the_judge_said_is_exported() {
 
     // A message that changes the plan, and one more about the new plan.
     // The judge says the first takes the decision's place. That changes
-    // what is current, so it is held, read a second time on its own, and
-    // written when the second read agrees.
+    // what is current, so it is held. Its check is not made at once: it
+    // waits for a maintenance pass, or for `judge.check_after_ms`, and is
+    // then shown what was said meanwhile. It is written when the check
+    // agrees.
     std::fs::write(
         q.dir.path().join("more.jsonl"),
         concat!(
@@ -2049,18 +2051,41 @@ fn new_beads_are_judged_and_what_the_judge_said_is_exported() {
         "{rounds:?}"
     );
     assert_eq!(sum(&first, "chains"), 0);
+    assert!(second.is_empty(), "{rounds:?}");
+    // The arrow waits, and nothing more is due.
+    let sent = model.requests().len();
+    assert!(q.ok(&["read", "run"]).is_empty());
+    assert_eq!(model.requests().len(), sent);
+    let status = q.ok(&["read", "status"]);
+    let waiting = status
+        .iter()
+        .find(|line| line["work"] == "second_read")
+        .unwrap_or_else(|| panic!("{status:?}"));
+    assert_eq!(waiting["ready"], 1, "{status:?}");
+    // A maintenance pass decides it is time.
+    let due = q.ok(&["read", "checks"]);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0]["checks_due"], 1, "{due:?}");
+    let rounds = q.ok(&["read", "run"]);
+    let second = judged(&rounds);
+    assert!(
+        second.iter().all(|round| round["problem"].is_null()),
+        "{rounds:?}"
+    );
     assert_eq!(
         (
             second.len(),
             sum(&second, "verdicts"),
             sum(&second, "chains")
         ),
-        (1, 4, 1),
+        (1, 5, 1),
         "{rounds:?}"
     );
-    // The second read was shown the two statements and the memories its
-    // first read showed between them, which may be what explains the
-    // change.
+    // Asking again brings nothing forward.
+    assert_eq!(q.ok(&["read", "checks"])[0]["checks_due"], 0);
+    // The check was shown the two statements, the memories its first read
+    // showed between them, which may be what explains the change, and
+    // the message that followed.
     let requests = model.requests();
     let last: Value = serde_json::from_str(
         requests.last().unwrap()["messages"][1]["content"]
@@ -2073,11 +2098,11 @@ fn new_beads_are_judged_and_what_the_judge_said_is_exported() {
             last["memories"].as_array().unwrap().len() - last["new"].as_array().unwrap().len(),
             last["new"].as_array().unwrap().len()
         ),
-        (4, 1)
+        (5, 1)
     );
 
     let records = q.ok(&["export"]);
-    assert_eq!(of_kind(&records, "verdict").len(), 19);
+    assert_eq!(of_kind(&records, "verdict").len(), 20);
     let made = of_kind(&records, "bead");
     let chunks = of_kind(&records, "chunk");
     let text_of = |bead: &Value| {
@@ -2128,7 +2153,7 @@ fn new_beads_are_judged_and_what_the_judge_said_is_exported() {
         &after.to_string(),
     ]);
     assert!(later.iter().all(|r| r["seq"].as_u64().unwrap() > after));
-    assert_eq!(of_kind(&later, "verdict").len(), 13);
+    assert_eq!(of_kind(&later, "verdict").len(), 14);
 
     // Erasing the decision removes every verdict and name link about it.
     // The edge by which it was replaced stays, so it is not current again.
@@ -2140,7 +2165,7 @@ fn new_beads_are_judged_and_what_the_judge_said_is_exported() {
     q.ok(&["erase", "--reason", "user_request", "event", &event_id]);
     let after = q.ok(&["export"]);
     let left = of_kind(&after, "verdict");
-    assert_eq!(left.len(), 13, "{left:?}");
+    assert_eq!(left.len(), 14, "{} verdicts are left", left.len());
     assert!(left.iter().all(|verdict| {
         verdict["earlier_bead"] != decision["chunk_id"]
             && verdict["later_bead"] != decision["chunk_id"]

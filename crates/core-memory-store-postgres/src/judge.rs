@@ -310,6 +310,51 @@ fn between<C: GenericClient>(
         .collect())
 }
 
+/// The beads of the workspace that follow a check's source in time,
+/// nearest first, up to `most` of them: what was said after the statement
+/// whose arrows are checked. Only beads that may be shown, as by time.
+fn after<C: GenericClient>(
+    tx: &mut C,
+    request: &JudgePermitRequest<'_>,
+    sources: &[Uuid],
+    most: u32,
+) -> Result<Vec<Uuid>, StoreError> {
+    if most == 0 {
+        return Ok(Vec::new());
+    }
+    // The bounds come from the sources themselves, so the read is led by
+    // the index on a workspace's beads in the order of their times.
+    let rows = tx
+        .query(
+            "SELECT b.bead_id
+               FROM core_memory.beads AS b
+               JOIN core_memory.scopes AS s ON s.scope = b.scope
+              WHERE b.workspace_id = $1 AND b.state = 'live' AND b.kind IN ('chunk', 'tool')
+                AND (b.time_at, b.seq) > (
+                    SELECT n.time_at, n.seq FROM core_memory.beads AS n
+                     WHERE n.bead_id = ANY ($2)
+                     ORDER BY n.time_at DESC, n.seq DESC
+                     LIMIT 1)
+                AND s.state = 'active'
+                AND EXISTS (
+                    SELECT 1 FROM core_memory.scope_destinations AS d
+                     WHERE d.scope = b.scope AND d.destination = $3 AND d.state = 'granted')
+                AND (b.kind = 'chunk' OR EXISTS (
+                    SELECT 1 FROM core_memory.tool_outcomes AS o
+                     WHERE o.event_id = b.event_id))
+              ORDER BY b.time_at, b.seq
+              LIMIT $4",
+            &[
+                &request.workspace,
+                &sources,
+                &request.destination,
+                &i64::from(most),
+            ],
+        )
+        .map_err(backend)?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
 /// How many beads of the events a new bead's source names are shown with
 /// it, at most.
 const NAMED_PER_BEAD: usize = 4;
@@ -649,18 +694,26 @@ impl PostgresStore {
         // held arrows that were about it, and the check of their statement
         // with them. Where that statement still waits with an arrow about
         // other beads, the check is owed again.
+        // It waits as long as any check does, counted from when its arrow
+        // was held.
         tx.execute(
             "INSERT INTO core_memory.work
                  (kind, item_id, event_id, workspace_id, scope, state, not_before, enqueued_at)
-             SELECT DISTINCT 'second_read', b.bead_id, b.event_id, b.workspace_id, b.scope,
-                    'ready', $1::timestamptz, $1::timestamptz
+             SELECT 'second_read', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready',
+                    greatest($1::timestamptz,
+                             min(p.proposed_at) + $2::bigint * interval '1 millisecond'),
+                    $1::timestamptz
                FROM core_memory.pending_chains AS p
                JOIN core_memory.beads AS b ON b.bead_id = p.source_bead
               WHERE NOT EXISTS (
                     SELECT 1 FROM core_memory.work AS w
                      WHERE w.kind = 'second_read' AND w.item_id = p.source_bead)
+              GROUP BY b.bead_id, b.event_id, b.workspace_id, b.scope
              ON CONFLICT (kind, item_id) DO NOTHING",
-            &[&claim.now.0],
+            &[
+                &claim.now.0,
+                &to_i64(claim.check_after_ms, "check_after_ms")?,
+            ],
         )
         .map_err(backend)?;
         tx.commit().map_err(backend)?;
@@ -994,12 +1047,18 @@ impl PostgresStore {
                 let all = wanted.len();
                 (wanted, None, all)
             }
-            WindowOf::Held(heads) => {
-                let mut wanted = named(heads);
+            WindowOf::Held { about, later } => {
+                let mut wanted = named(about);
                 let heads = wanted.len();
                 // What the first read showed between the arrow's beads.
                 // That read was within the limits of a read.
                 for bead in between(&mut tx, request.workspace, &asked)? {
+                    if !asked.contains(&bead) && !wanted.contains(&bead) {
+                        wanted.push(bead);
+                    }
+                }
+                // And what was said after the source, up to now.
+                for bead in after(&mut tx, request, &asked, later)? {
                     if !asked.contains(&bead) && !wanted.contains(&bead) {
                         wanted.push(bead);
                     }
@@ -1848,16 +1907,16 @@ fn store_judgment(
                 ],
             )
             .map_err(backend)?;
-            // The second read is owed from now.
+            // The check is owed, and waits for what may be said meanwhile.
             tx.execute(
                 "INSERT INTO core_memory.work
                      (kind, item_id, event_id, workspace_id, scope, state, not_before,
                       enqueued_at)
                  SELECT 'second_read', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready',
-                        $2, $2
+                        $3, $2
                    FROM core_memory.beads AS b WHERE b.bead_id = $1
                  ON CONFLICT (kind, item_id) DO NOTHING",
-                &[&source, &f.at.0],
+                &[&source, &f.at.0, &f.check_not_before.0],
             )
             .map_err(backend)?;
             held.insert(source);
@@ -1935,10 +1994,10 @@ fn store_judgment(
         tx.execute(
             "INSERT INTO core_memory.work
                  (kind, item_id, event_id, workspace_id, scope, state, not_before, enqueued_at)
-             SELECT 'second_read', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready', $2, $2
+             SELECT 'second_read', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready', $3, $2
                FROM core_memory.beads AS b WHERE b.bead_id = $1
              ON CONFLICT (kind, item_id) DO NOTHING",
-            &[&source, &f.at.0],
+            &[&source, &f.at.0, &f.check_not_before.0],
         )
         .map_err(backend)?;
         finished.held += 1;
