@@ -16,9 +16,17 @@
 # number and have nothing to do with each other. An arrow between them is a
 # wrong arrow.
 #
+# A history can undo one of its own statements: a later one replaces it,
+# corrects it or refutes it. `undone` names those. A search brings an
+# undone statement back like any other, so this is what a judged store has
+# to know and a search cannot. `stands` names a statement that a hasty
+# reader would take as undone and that is not: a rule with an exception
+# made to it is still the rule.
+#
 # The histories and controls were written with the log, before any judge
-# read it. test_recover.py checks that every statement they name exists and
-# lies as far apart as `reach` says.
+# read it; `undone` and `stands` were added after the first run, from the
+# text alone. test_recover.py checks that every statement they name exists
+# and lies as far apart as `reach` says.
 
 [[sitting]]
 day = 0
@@ -215,6 +223,7 @@ said = [
 id = "checkout"
 reach = "far"
 statements = ["j003", "j071", "j137"]
+undone = ["j003"]
 why = "A decision, the requirement that breaks it three sittings later, and the decision that replaces it."
 
 [[history]]
@@ -233,18 +242,21 @@ why = "An open question and its answer, two weeks on."
 id = "refund-rule"
 reach = "far"
 statements = ["j013", "j097"]
+stands = ["j013"]
 why = "A standing rule and the exception later made to it."
 
 [[history]]
 id = "double-bookings"
 reach = "far"
 statements = ["j027", "j049", "j120"]
+undone = ["j027"]
 why = "A guess, the test set up for it, and the result that refutes it. The first step is mid, the second far."
 
 [[history]]
 id = "refit-cost"
 reach = "far"
 statements = ["j039", "j135"]
+undone = ["j039"]
 why = "A quoted figure and the invoice that revised it."
 
 [[history]]
@@ -263,6 +275,7 @@ why = "A part ordered and its arrival."
 id = "dolphin-line"
 reach = "far"
 statements = ["j011", "j145"]
+stands = ["j011"]
 why = "A choice about the brochure and the owner's later word that it was right."
 
 # ---------------------------------------------------------------------------
@@ -273,24 +286,28 @@ why = "A choice about the brochure and the owner's later word that it was right.
 id = "database-move"
 reach = "mid"
 statements = ["j034", "j053", "j068"]
+undone = ["j053"]
 why = "A plan, what blocked it, and its completion once the block was removed."
 
 [[history]]
 id = "vouchers"
 reach = "mid"
 statements = ["j058", "j078", "j093"]
+undone = ["j058"]
 why = "A deadline, its move, and the launch."
 
 [[history]]
 id = "sunday-emails"
 reach = "mid"
 statements = ["j074", "j103"]
+stands = ["j074"]
 why = "A preference and an exception to it."
 
 [[history]]
 id = "calendar-fault"
 reach = "mid"
 statements = ["j095", "j105", "j112"]
+undone = ["j095"]
 why = "A fault reported, its cause, and the fix."
 
 [[history]]
@@ -309,6 +326,7 @@ why = "A question and its answer."
 id = "saturday-seats"
 reach = "near"
 statements = ["j036", "j037"]
+undone = ["j036"]
 why = "A statement and its correction."
 
 [[history]]

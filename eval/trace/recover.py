@@ -40,6 +40,12 @@ back when every earlier statement of it comes back from its last.
 
 --journal takes the working log's histories and controls, in the same way.
 
+A history may also name which of its statements it undoes ("undone": a
+later one replaces, corrects, withdraws or refutes it) and which a reader
+could take as undone and should not ("stands"). A search brings an undone
+statement back like any other. A judged store can say it no longer stands,
+and the report counts where it does.
+
 --hits replaces the search with a real one. It maps a statement's
 `external_id` to the IDs a search for that statement's text returned, best
 first: {"D5:4": ["D3:1", "D4:9"]}. Without it the search is a standard word
@@ -56,6 +62,10 @@ import tomllib
 
 # An answer that says two statements are not related.
 UNRELATED = {"none", "unsure"}
+# The arrows that end the statement they point at, and the one that opens a
+# dispute between two (docs/architecture.md, "The arrows").
+ENDS = {"repl", "withdraws"}
+DISPUTES = {"!contradicts"}
 STOP = set(
     "a an the and or but if of to in on at for with from by is are was were be been am i you he she it "
     "we they me my your his her our their this that these those do does did have has had not no so as "
@@ -96,6 +106,8 @@ class Store:
         groups = {r["bead_id"] for r in records if r["record_kind"] == "bead" and r.get("bead_kind") == "group"}
         self.next = collections.defaultdict(set)
         self.arrows = 0
+        # What the store says of a statement's standing: "ended" or "in dispute".
+        self.marked = {}
         for r in records:
             if r["record_kind"] != "edge":
                 continue
@@ -103,6 +115,12 @@ class Store:
             if None in ends or ends[0] == ends[1]:
                 continue
             self.arrows += 1
+            if r.get("arrow") in ENDS and isinstance(ends[1], str):
+                self.marked[ends[1]] = "ended"
+            elif r.get("arrow") in DISPUTES:
+                for x in ends:
+                    if isinstance(x, str):
+                        self.marked.setdefault(x, "in dispute")
             self.next[ends[0]].add(ends[1])
             self.next[ends[1]].add(ends[0])
         self.df = collections.Counter(w for d in self.docs.values() for w in set(d))
@@ -157,7 +175,8 @@ def cases_pairs(path):
 def journal_pairs(path):
     with open(path, "rb") as f:
         journal = tomllib.load(f)
-    entries = [{"id": h["id"], "statements": h["statements"], "reach": h.get("reach")}
+    entries = [{"id": h["id"], "statements": h["statements"], "reach": h.get("reach"),
+                "undone": h.get("undone", []), "stands": h.get("stands", [])}
                for h in journal.get("history", [])]
     entries += [{"id": c["id"], "earlier": c["a"], "later": c["b"], "kind": "control"}
                 for c in journal.get("control", [])]
@@ -174,7 +193,8 @@ def spread(entries):
             pairs.append(entry)
             continue
         named = entry["statements"]
-        whole.append({"id": entry["id"], "statements": list(named), "reach": entry.get("reach")})
+        whole.append({"id": entry["id"], "statements": list(named), "reach": entry.get("reach"),
+                      "undone": list(entry.get("undone", [])), "stands": list(entry.get("stands", []))})
         for i, (earlier, later) in enumerate(zip(named, named[1:]), 1):
             pairs.append({"id": entry["id"] if len(named) == 2 else f"{entry['id']}#{i}",
                           "earlier": earlier, "later": later})
@@ -292,6 +312,33 @@ def report(store, pairs, whole, hits, budgets, bands, scope):
                 mine = [(h, c) for h, c in rows if h["reach"] == reach]
                 w.append(f"| {reach} | {len(mine)} | " + " | ".join(cell(mine, top, name) for name in ways) + " |")
             w.append("")
+
+    # What a history undid, and whether the store says so. A search has no
+    # way to say it, so there is nothing to compare: the count is the
+    # judge's alone.
+    undone = [(x, h["id"]) for h in whole for x in h["undone"] if x in store.pos]
+    stands = [(x, h["id"]) for h in whole for x in h["stands"] if x in store.pos]
+    if undone or stands:
+        def named(rows):
+            return ", ".join(f"{x} ({store.marked[x]})" if x in store.marked else x for x, _ in rows)
+
+        said = [row for row in undone if row[0] in store.marked]
+        unsaid = [row for row in undone if row[0] not in store.marked]
+        wrong = [row for row in stands if row[0] in store.marked]
+        listed = {x for x, _ in undone + stands}
+        other = [(x, None) for x in store.ids if x in store.marked and x not in listed]
+        w.append("### What no longer stands\n")
+        w.append(
+            "A statement its own history undid: replaced, corrected, withdrawn or refuted. A search brings it "
+            "back like any other. The store says so where an arrow ended it or a dispute is open on it.\n"
+        )
+        w.append(f"- Undone, and the store says so: {len(said)} of {len(undone)}"
+                 + (f": {named(said)}" if said else "") + ".")
+        if unsaid:
+            w.append(f"- Undone, and the store does not say: {named(unsaid)}.")
+        w.append(f"- Still stands, and the store says otherwise: {len(wrong)} of {len(stands)}"
+                 + (f": {named(wrong)}" if wrong else "") + ".")
+        w.append(f"- Marked by the store and named in neither list: {named(other) if other else 'none'}.\n")
 
     # One step is an arrow between two statements a case says are not
     # related. Two steps may be right: both related to a third.

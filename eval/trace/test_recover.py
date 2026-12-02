@@ -29,8 +29,9 @@ TEXT = {
 
 
 def export(arrows=(), groups=(), scope="demo"):
-    """Statements s1..s12 in time order, `arrows` between them, and for each
-    of `groups` a group bead with an arrow to every member."""
+    """Statements s1..s12 in time order, `arrows` between them (from, to,
+    and the arrow's name when it is not `repl`), and for each of `groups` a
+    group bead with an arrow to every member."""
     records = []
     for n in range(1, 13):
         name = f"s{n}"
@@ -42,8 +43,9 @@ def export(arrows=(), groups=(), scope="demo"):
             {"record_kind": "chunk", "chunk_id": f"c-{name}", "event_id": f"e-{name}", "ordinal": 0,
              "text": TEXT.get(name, f"Filler number {n} about gardening.")}
         )
-    for a, b in arrows:
-        records.append({"record_kind": "edge", "arrow": "repl", "from_bead": f"c-{a}", "to_bead": f"c-{b}"})
+    for a, b, *name in arrows:
+        records.append({"record_kind": "edge", "arrow": name[0] if name else "repl",
+                        "from_bead": f"c-{a}", "to_bead": f"c-{b}"})
     for i, members in enumerate(groups):
         records.append({"record_kind": "bead", "bead_kind": "group", "bead_id": f"g-{i}"})
         for m in members:
@@ -227,6 +229,29 @@ not = ["ends"]
     def test_pairs_alone_give_no_table_of_whole_histories(self):
         self.assertNotIn("Whole histories", run(export(arrows=[("s12", "s1")]), pairs=PLAN).stdout)
 
+    def test_it_counts_what_the_store_says_no_longer_stands(self):
+        plan = [{"id": "plan", "statements": ["s1", "s6", "s12"], "undone": ["s1"], "stands": ["s6"]}]
+        # s12 replaces s1, and no more is said of s6.
+        out = run(export(arrows=[("s12", "s1"), ("s12", "s6", "leads to")]), pairs=plan).stdout
+        self.assertIn("- Undone, and the store says so: 1 of 1: s1 (ended).", out)
+        self.assertNotIn("the store does not say", out)
+        self.assertIn("- Still stands, and the store says otherwise: 0 of 1.", out)
+        self.assertIn("- Marked by the store and named in neither list: none.", out)
+
+    def test_an_ending_marks_what_it_points_at_and_a_dispute_marks_both(self):
+        plan = [{"id": "plan", "statements": ["s1", "s6", "s12"], "undone": ["s1"], "stands": ["s6"]}]
+        # The arrow runs the wrong way for s1, and a dispute is opened
+        # between s6 and s11.
+        out = run(export(arrows=[("s1", "s12"), ("s11", "s6", "!contradicts")]), pairs=plan).stdout
+        self.assertIn("- Undone, and the store says so: 0 of 1.", out)
+        self.assertIn("- Undone, and the store does not say: s1.", out)
+        self.assertIn("- Still stands, and the store says otherwise: 1 of 1: s6 (in dispute).", out)
+        self.assertIn("- Marked by the store and named in neither list: s11 (in dispute), s12 (ended).", out)
+
+    def test_a_history_that_undoes_nothing_gives_no_count_of_it(self):
+        plan = [{"id": "plan", "statements": ["s1", "s6", "s12"]}]
+        self.assertNotIn("no longer stands", run(export(arrows=[("s12", "s1")]), pairs=plan).stdout)
+
 
 class Journal(unittest.TestCase):
     """The working log: that it says what its header says it does."""
@@ -262,6 +287,17 @@ class Journal(unittest.TestCase):
                 # step in between: shown together sometimes proves little.
                 self.assertGreater(max(steps), 64, h["id"])
                 self.assertFalse([step for step in steps if 48 < step <= 64], h["id"])
+
+    def test_what_a_history_undoes_is_an_earlier_statement_of_its_own(self):
+        undone = stands = 0
+        for h in self.journal["history"]:
+            *earlier, _last = h["statements"]
+            for x in h.get("undone", []) + h.get("stands", []):
+                self.assertIn(x, earlier, h["id"])
+            self.assertFalse(set(h.get("undone", [])) & set(h.get("stands", [])), h["id"])
+            undone += len(h.get("undone", []))
+            stands += len(h.get("stands", []))
+        self.assertEqual((undone, stands), (7, 3))
 
     def test_controls_name_two_statements_of_different_histories(self):
         of = {x: h["id"] for h in self.journal["history"] for x in h["statements"]}
@@ -300,6 +336,9 @@ class Journal(unittest.TestCase):
         self.assertIn(f"**Controls an arrow joins:** 0 of {len(self.journal['control'])}.", done.stdout)
         reach = {row[0]: row[1] for row in table(done.stdout, "By how far a history reaches")}
         self.assertEqual(reach, {"far": "9", "mid": "5", "near": "3"})
+        # And it knows of nothing that no longer stands.
+        self.assertIn("- Undone, and the store says so: 0 of 7.", done.stdout)
+        self.assertIn("- Still stands, and the store says otherwise: 0 of 3.", done.stdout)
 
 
 if __name__ == "__main__":
