@@ -678,3 +678,44 @@ window of seven days.
   before the revision was written. What our own threads add is that the
   rule holds in other subjects and that true endings survive it.
 
+**2026-12-02, checks made later (rubric revision 13)** ($0.81). An arrow
+that would end a memory, or put two in dispute, is still held when a read
+gives it. Its check is no longer made at once. It waits, a day by
+default, and is shown what was said after the statement as well as what
+lay before it. `run.sh` acts as its own maintenance pass: once every first
+read is made it asks for the checks (`core-memory read checks`) and the
+next round makes them. Opus 5.5 at effort medium, one run of all 36
+threads, each check shown up to twelve memories that followed. The
+default was raised to twenty-four after this run.
+
+| | Revision 12, checks at once | Revision 13, checks later |
+|---|---|---|
+| Scored pairs right | 86 of 86 | 86 of 86 |
+| Arrows held for a check | 25 | 24 |
+| Written after their check | 23 | 22 |
+| Other memories the checks answered for | 78 | 335 |
+| Of those, ended or put in dispute by the check | none | 2, neither written |
+| Judge's replies turned down | none of 76 | none of 70 |
+| Judge's cost | $0.70 | $0.79 |
+
+- **Every ending of the earlier run was written again.** The run made its
+  116 judge rounds first and its 24 checks after them, as a maintenance
+  pass would.
+- **Two disputes were held and not recorded, because they had been
+  settled by the time they were checked.** In J16 one person says the
+  dinner is at Luigi's and another has heard it is at the Thai place; the
+  next message is a call to the restaurant, which settles it. Under
+  revision 12 the dispute was written, and an edge is never deleted, so a
+  dispute that lasted one message stayed on record as open. Now the check
+  sees the call, lets the first statement stand, and the second is
+  replaced. In J35 the brisket was put in dispute with the diet, and the
+  check, shown that he later says he gave the diet up, recorded no
+  dispute: the diet is withdrawn by the message that says so. This is
+  what waiting is for.
+- **A check answers for more memories, and nothing comes of that.** It
+  called two memories no longer standing that no read had held (the
+  training plan in J01, a viewing in J36). Neither was written: only an
+  arrow a read held is settled by a check.
+- **It costs a little more per check**, since a check is shown more:
+  $0.79 for the judge against $0.70.
+

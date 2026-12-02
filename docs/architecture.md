@@ -1354,7 +1354,7 @@ verdict is kept and noted: `not_current`, or `chain_taken`.
 
 An arrow that ends currency changes what a reader takes as current, so it
 is not written by the read that gives it. It is held, its verdict is noted
-`awaits_second_read`, and a check is made. A contradiction is held the same
+`awaits_second_read`, and a check is owed. A contradiction is held the same
 way. It ends nothing, but it is shown first to every later read while both
 statements are current, an answer reports it, and an edge is never deleted:
 one that should not have been written stays for good.
@@ -1368,6 +1368,33 @@ has to answer for each: `stands`, `replaced`, `withdrawn`, `disputed` or
 `unsure`. It is not told what the first read said, nor which of the
 memories an arrow is held for. Its instructions are its own, and about a
 third as long as a read's.
+
+**When a check is made.** Not at once. The read that holds an arrow has
+seen the statement and what came before it. Whether the statement ended
+anything is often settled by what is said next: the change is confirmed,
+explained, or quietly contradicted by someone who goes on as if nothing
+had changed. So a check waits, a day by default (`check_after_ms`), and is
+shown, beside the beads the arrows are about and those between, up to
+twenty-four beads that follow the statement in time
+(`max_check_later_beads`), nearest first. A check is rare, so it can be
+shown a good deal. Each of those is decided on its own, as a bead between is.
+The check answers for them as for any bead it is shown, and nothing comes
+of that answer: only a held arrow is settled by a check.
+
+Until its check, a held arrow ends nothing. The earlier bead is current,
+and the verdict noted `awaits_second_read` is what tells a reader that a
+change has been proposed. A maintenance pass that has decided it is time,
+a host's own or an operator's, does not wait for the clock:
+`core-memory read checks` makes every waiting check due, in one workspace
+or in all, and the judge then makes them. A check that has been tried and
+is waiting to be tried again is left to its own time. The engine needs no
+host for any of this: with nothing else asking, each check is made when
+its wait is over. `check_after_ms = 0` makes each check as soon as its
+arrow is held, which is what the engine did before.
+
+Deciding later is slower and safer. An ending is never undone, and the
+one read that sees a statement arrive is the worst placed to know what
+became of the matter.
 
 **What ends a memory.** A memory is ended only by a statement it can no
 longer be true beside: a different value for the same fact, the very

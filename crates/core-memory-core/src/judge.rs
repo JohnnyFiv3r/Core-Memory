@@ -100,7 +100,11 @@ use crate::store::{
 /// ending is reached only by reasoning from what a memory says to
 /// something it does not mention, nothing is ended: the two are related
 /// for what was said, or put in dispute if they cannot both hold.
-pub const RUBRIC_REV: u32 = 12;
+/// Revision 13: a check is made some time after its arrows were held, and
+/// is shown what was said meanwhile. Its instructions say what those
+/// later memories are for: one that still treats an earlier memory as
+/// open shows that the new memory did not end it.
+pub const RUBRIC_REV: u32 = 13;
 /// Revision of the reply validator. Part of every binding revision.
 /// Revision 3 reads arrows, whatever their case.
 /// Revision 4: a name is found loosely as a reader's quote is (reader
@@ -291,6 +295,8 @@ How to read
 
 Read all the memories through in order, as one account of what was said and done, and keep track of who is speaking. A change is often said in few words, which only the memories before it explain: read those to see what was changed, and to what. Then take each memory other than the new one in turn, and ask whether what it states can still be true, as it stands, now that the new memory has been said.
 
+Some of the memories may have been written after the new one. They are there to show what was said next. If one of them still treats an earlier memory as holding, or as a matter still open, the new memory did not end that earlier one: it stands. A memory written after the new one stands unless the new one speaks of it.
+
 The answers:
 - "stands": it can. The new memory may answer it, agree with it, add to it, follow from it, report how it is going, or have nothing to do with it. Most memories stand.
 - "replaced": it cannot, because the new memory states something else on that very matter, and that is what holds now: a changed date, a new owner, a corrected figure, a reversed decision, a changed plan, a move to a new address, a fault reported gone.
@@ -355,6 +361,19 @@ pub struct JudgeConfig {
     /// again.
     #[serde(default = "default_second_read")]
     pub second_read: bool,
+    /// How long a held arrow waits for its check. A check is not made the
+    /// moment an arrow is held: what is said in the hours after may show
+    /// what became of the matter, and the check is shown it. A maintenance
+    /// pass may ask for the checks sooner (`core-memory read checks`).
+    /// Zero makes each check as soon as its arrow is held.
+    #[serde(default = "default_check_after_ms")]
+    pub check_after_ms: u64,
+    /// Most beads that follow the new one in time that a check is shown,
+    /// beside those the arrows are about and those between them. A check
+    /// is rare, and what follows a statement is where its answer most
+    /// often is, so this is generous.
+    #[serde(default = "default_max_check_later_beads")]
+    pub max_check_later_beads: u32,
     /// Times a bead is handed to the judge before it is set aside as
     /// failed, for an operator to look at.
     #[serde(default = "default_max_attempts")]
@@ -388,6 +407,12 @@ fn default_max_wait_for_reads_ms() -> u64 {
 }
 fn default_second_read() -> bool {
     true
+}
+fn default_check_after_ms() -> u64 {
+    86_400_000
+}
+fn default_max_check_later_beads() -> u32 {
+    24
 }
 fn default_max_attempts() -> u32 {
     5
@@ -4559,7 +4584,7 @@ mod tests {
         // revision it belongs to.
         assert_eq!(
             rev.to_string(),
-            "e51403939effa4f5e36cc9024e55c85e37bf0001bb79eee4ba913fd9537697bf"
+            "1c45a5868311877a8b3b40d57ef75fe2183df7f33531b86158858ca1d39bb91a"
         );
         // A judge and a reader on one binding are different readers.
         assert_ne!(rev, crate::read::binding_rev(&binding).unwrap());

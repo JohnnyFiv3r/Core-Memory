@@ -479,6 +479,8 @@ binding = "small"
 # max_conflict_beads = 6     # most memories of open disputes, taken first
 # max_new_beads = 8          # new memories in one read
 # second_read = true         # check a replacement or a contradiction before it is written
+# check_after_ms = 86400000  # how long that check waits, so it can be shown what was said meanwhile
+# max_check_later_beads = 24 # most memories that followed the statement that a check is shown
 ```
 
 The list stops at `max_window_beads` or `max_window_bytes`, whichever is
@@ -579,7 +581,24 @@ statement it can no longer be true beside, and one that says what became
 of it: good news about a trouble, a milestone on the way to a goal, or a
 later remark that takes the matter as settled makes an end likely and
 ends nothing.
-Either way both verdicts are
+
+
+A check is not made at once. A statement that seems to change something
+is often explained, or undone, by what is said next, so the check waits a
+day (`check_after_ms`) and is shown up to twenty-four memories that
+followed the statement (`max_check_later_beads`). Until then nothing is ended: the
+earlier memory stays current, and its verdict carries the note
+`awaits_second_read`, which is how a reader can tell a change is
+proposed. A maintenance pass that has decided it is time does not wait:
+
+```bash
+core-memory read checks                    # make every waiting check due now
+core-memory read checks --workspace pilot  # or one workspace's
+core-memory read run                       # and make them
+```
+
+`check_after_ms = 0` makes each check as soon as its arrow is held, as
+the engine did before. Either way both verdicts are
 kept, and the check's verdict of a
 memory that stands is `none`: that says the later statement neither ends
 it nor disputes it, not that the two are unrelated. Arrows that share a

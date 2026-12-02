@@ -31,6 +31,11 @@ core-memory read run      # reads all five
 # to five minutes ([judge] max_wait_for_reads_ms). If `read status` still
 # shows judge work ready, run this again after that.
 core-memory read run
+# A correction is held when it is read, and its check waits a day so that
+# it can be shown what was said next ([judge] check_after_ms). This asks
+# for the checks now, and the second command makes them.
+core-memory read checks
+core-memory read run
 core-memory recall billing page
 core-memory recall launch --include-ended
 core-memory recall sales demo

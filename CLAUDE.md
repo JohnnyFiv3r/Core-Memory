@@ -181,11 +181,17 @@ are, and the judge decides how they relate.
   after a check, made without the first read, gives it again. So is a
   contradiction: it is shown to every later read while it is open, and an
   edge is never deleted. A check shows the bead the arrows run from, the
-  beads they are about, and what the first read showed between them in
-  time. Each bead is settled on its own, by what both reads support: none
+  beads they are about, what the first read showed between them in time,
+  and a bounded number of beads that followed. Each bead is settled on its
+  own, by what both reads support: none
   is ended that two reads did not end, and none is put in dispute that two
   reads did not find at odds. The setting `second_read` turns this off;
   nothing else does.
+- A check is not made when its arrow is held. It waits, a setting says
+  how long, so that it can be shown what was said meanwhile, and a
+  maintenance pass may ask for it sooner. Until then nothing is ended, and
+  the held verdict is what says a change is proposed. The engine makes its
+  checks without a host.
 - A bead is ended only by a statement it can no longer be true beside,
   and one that speaks of the very thing it states and says what became of
   it. An ending is never reasoned out from what a later statement takes
