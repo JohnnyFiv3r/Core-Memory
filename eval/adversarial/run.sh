@@ -67,6 +67,13 @@ settings=()
 # the memories of the threads before it, which no arrow should join.
 window=${JUDGE_WINDOW_MS:-604800000}
 [ "$reader_only" != "1" ] && [ "$window" != "none" ] && settings+=(--judge-window-ms "$window")
+# TRIAGE_MODEL puts a triage before the judge: that model sorts the new
+# memories, and the judge reads those it keeps. TRIAGE_EFFORT sets its
+# reasoning_effort. The run then also writes triage.md: what was passed
+# over, and what became of the messages the cases mark for it.
+triage=${TRIAGE_MODEL:-}
+[ -n "$triage" ] && settings+=(--triage-model "$triage")
+[ -n "${TRIAGE_EFFORT:-}" ] && settings+=(--triage-effort "$TRIAGE_EFFORT")
 python3 -I "$smoke/configure.py" "$config" ${settings[@]+"${settings[@]}"}
 if [ -n "${MODELS_CA_FILE:-}" ]; then
   printf '\n[models]\nca_file = "%s"\n' "$MODELS_CA_FILE" >>"$config"
@@ -88,7 +95,7 @@ for i in $(seq 1 "$repeats"); do
   scope="adversarial-$i"
   python3 -I "$here/cases_to_events.py" "$here/cases.toml" "$scope" "$out/events-$i.jsonl"
   cm scope add "$scope" --workspace "$scope"
-  # One allowance covers both bindings: they send to the same destination.
+  # One allowance covers every binding: they send to the same destination.
   cm scope allow "$scope" --binding reader
   cm ingest --input "$out/events-$i.jsonl" >>"$out/ingest.jsonl"
 done
@@ -177,12 +184,24 @@ fi
 # A refusal (stderr) goes into score.md too, and set -e must not skip report.md.
 status=0
 python3 -I "$here/score.py" ${only[@]+"${only[@]}"} "$here/cases.toml" "$out/export.jsonl" >"$out/score.md" 2>&1 || status=$?
+# What a triage passed over is not in an export: it is read from the
+# database. A fault here is written into triage.md and does not fail the run.
+if [ -n "$triage" ]; then
+  if python3 -I "$here/triage.py" dump "$out/triage.jsonl" 2>"$out/triage.md"; then
+    python3 -I "$here/triage.py" report "$here/cases.toml" "$out/export.jsonl" "$out/triage.jsonl" \
+      >"$out/triage.md" 2>&1 || true
+  fi
+fi
 # A default run is checked and kept before any of its files is printed.
 if [ -n "$stage" ]; then
   rm -rf -- "$confdir"
   results_publish
 fi
 cat "$out/score.md"
+if [ -n "$triage" ]; then
+  echo
+  cat "$out/triage.md"
+fi
 echo
 cat "$out/report.md"
 exit "$status"

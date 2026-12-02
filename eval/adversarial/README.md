@@ -44,7 +44,7 @@ sometimes the case is what needs changing.
 | not English | Spanish and German |
 | shape | a log line, a bare link |
 
-**36 threads for the judge**, 163 messages and 86 scored pairs. The first
+**37 threads for the judge**, 181 messages and 93 scored pairs. The first
 18 are two or three messages each, 45 messages and 31 pairs: a goal
 withdrawn, a correction, a fact confirmed after doubt, two statements that
 cannot both be right, a question and its answer, one name for two people,
@@ -127,6 +127,21 @@ nothing is ended, though a dispute is a fair answer. In each thread
 someone then does say, and that must end the earlier memory. Only the run
 of rubric revision 12 below has them.
 
+**One thread of short replies among small talk**, J37, eighteen messages
+and seven pairs, for a triage before the judge (`TRIAGE_MODEL`, below).
+Greetings, thanks and the weather stand around four replies of three
+words or fewer that each decide something: "Yes." to renewing a lease,
+"Yes." to "Shall I cancel the van?", "Lunch is off.", and "Not yet." to
+whether a letter was sent. A triage may pass the small talk over and must
+keep the replies. Two of the replies end something said a day before: the
+lunch in its own words, and the van's booking only by a "Yes." that has
+to be read beside its question. A reply that only answers the message
+before it is right with no arrow, since the order of a conversation
+already says so. The thread's messages carry `triage = "keep"` or
+`"aside"`, and so do the plainest messages of the three long threads, J19
+to J21: 27 to keep and 10 that may be passed over. Most messages carry
+neither, because either answer is defensible.
+
 Each case for the reader stands ten days from the next, and each thread
 twenty days from the next, and the judge is given a window of seven days
 (`window_ms`): the reader's cases are compared with nothing, and each
@@ -137,8 +152,8 @@ beside the 48 memories before it, from threads it has nothing to do with,
 which no arrow should join, and each of the reader's cases costs a judge's
 call. `JUDGE_WINDOW_MS` also takes a number of milliseconds.
 
-**It spends real money, very little:** the reader reads 189 messages, eight
-to a call, and the judge reads 36 threads, with a check of each
+**It spends real money, very little:** the reader reads 244 messages, eight
+to a call, and the judge reads 37 threads, with a check of each
 replacement, withdrawal or contradiction it gives. Three runs at once cost
 $1.02 with 21 of the threads, and a little more with all 27.
 
@@ -167,6 +182,18 @@ what its rejected replies had wrong (`reply_faults`) and the quotes it
 dropped. To compare judges, `JUDGE_MODEL` and `JUDGE_EFFORT` set the judge's
 model and effort (say `JUDGE_MODEL=claude-sonnet-5-5`), and
 [`eval/compare`](../compare/) lines two runs up pair by pair.
+
+`TRIAGE_MODEL` puts a triage before the judge (say
+`TRIAGE_MODEL=claude-haiku-5-5`): that model sorts the new memories of
+each round, and the judge reads only those it keeps. `TRIAGE_EFFORT` sets
+its `reasoning_effort`, `low` if not given. The run then also writes
+`triage.md`: how many messages were sorted and passed over, what became
+of the messages the cases mark `keep` and `aside`, the scored pairs that
+lost their later message, and every message passed over, in its words.
+What a triage passed over is not in an export yet, so `triage.py` reads
+it from the run's database with `psql`; without `psql` the run goes on
+and `triage.md` says why it is empty. `report.md` gives the triage a row
+of its own in the cost table.
 
 The judge answers a hard pair differently from run to run, so one run says
 little about a pair or about a change to the judge. `REPEATS=3` (up to 5,
@@ -199,6 +226,10 @@ every run. Each repeat costs what one run does.
   those words.
 - **Names:** a name pair that should be linked as one entity, and a name
   that should be linked to nothing.
+- **A triage** is not scored. A pair whose later message it passed over
+  was never shown to the judge and counts as having no verdict, never as
+  a no, and `triage.md` names each such pair and each message marked
+  `keep` that was passed over.
 
 Everything else the judge related within a thread is listed, unscored, to
 be read.
@@ -719,3 +750,73 @@ default was raised to twenty-four after this run.
 - **It costs a little more per check**, since a check is shown more:
   $0.79 for the judge against $0.70.
 
+
+**2026-12-02, a triage before the judge** ($0.50, $0.48, $0.22, $0.05 and
+$0.12). `TRIAGE_MODEL` puts a second, cheaper model before the judge. It
+is asked of each round's new memories whether a judge should read them,
+and the ones it sets aside are passed over: stored and searched as
+before, shown beside later memories, and given no read of their own.
+Opus 5.5 at effort medium as the judge and Haiku 5.5 at effort low as
+the triage, one run of each arm, so each number is a sample of one. Eight
+threads (J01, J10, J13, J19 to J22 and J37, 87 messages) were read twelve
+to a round with and without a triage. J21 and J37 were then read one
+message to a round with a triage (`max_new_beads = 1`), the way a judge
+that runs after every turn reads.
+
+| | Twelve to a round, no triage | Twelve to a round, triage | One to a round, triage |
+|---|---|---|---|
+| Messages | 87 | 87 | 28 |
+| Sorted, and passed over | none | 85, 18 | 26, 7 |
+| Marked `keep`, and passed over | | 0 of 24 | 0 of 10 |
+| Marked `aside`, and passed over | | 8 of 10 | 6 of 6 sorted |
+| Judge's calls, and cost | 24, $0.49 | 23, $0.47 | 21, $0.21 |
+| Triage's calls, and cost | | 13, $0.003 | 26, $0.004 |
+| Edges written | 51 | 53 | |
+| Endings written | 10 | the same 10 | |
+| Scored pairs with no verdict | none | 1 | 1 |
+
+- **Nothing marked `keep` was passed over,** in any arm. The replies of
+  three words or fewer that decide something ("Yes.", "Lunch is off.",
+  "Not yet.") were kept every time, read twelve at once or one at a time.
+- **What was passed over is what the marks expected, and a little more:**
+  greetings, thanks, "Ha, always.", "Nice one.", the weather, and
+  unmarked reactions and questions that tell nothing ("Two years of
+  folders. Sounds like a bonfire to me.", "Lucky you. What are you doing
+  with it?").
+- **Read twelve to a round, a triage saves next to nothing: 4%.** A round
+  costs the judge nearly the same with nine new memories as with twelve,
+  and a call is saved only when a whole round is passed over.
+- **Read one to a round, it saves what it passes over.** Each memory
+  passed over is a call not made: 7 of 26 here, and 6 of 17 in the run of
+  J37 below. A judge's call cost about a cent and a triage's call about a
+  seventieth of that, so the triage pays for itself once it passes over
+  one memory in seventy.
+- **Two of the 51 pairs the judge joined without a triage were lost to
+  it,** an `attr` and a `see`, each from a reaction that was passed over
+  ("Ha. I'll bring snacks and low expectations.", "Poor lake house. Your
+  place is easier for the cake anyway."). The ten endings were the same
+  ten edges in both runs. Four more pairs differed as two runs of the
+  judge do, and the run with a triage joined six the other had not.
+- **One pair was never compared.** Read twelve to a round, both
+  statements of a complaint made twice ("I can't stand these 8am planning
+  calls") were passed over as reactions. Read one to a round, both were
+  kept. The cases accept no arrow for that pair, but a complaint is a
+  preference, and the instructions say to keep one.
+
+The two pairs counted wrong in each arm were the cases' fault. J37 as
+first written expected an arrow from "Yes." to the question before it,
+and the judge's instructions give none to a message that only answers the
+one before, since the order of a conversation says so already. The pairs
+now accept no arrow. J37 was then given a harder reply and run alone,
+twelve to a round without a triage and one to a round with one:
+
+- **A "Yes." that ends something is kept by the triage and not read as an
+  ending by the judge.** A van is booked. A day later comes "Shall I
+  cancel the van?" and the answer "Yes." The triage kept the answer. The
+  judge related it to the booking with `see` in both runs and proposed no
+  ending, so the booking stays current. The
+  same thread's "Lunch is off." ended the lunch in both. This is the
+  judge's rule that an ending has to be said by the memory that ends, and
+  it is unchanged here: a reply that takes its meaning from a question is
+  the next thing to try, against the threads where an ending must not be
+  reasoned out (J33 to J36).

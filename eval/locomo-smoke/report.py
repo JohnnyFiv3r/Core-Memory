@@ -74,6 +74,11 @@ def report(out, why):
     reader = next(c["reader"]["binding"] for c in check if "reader" in c)
     # A run that only reads has no judge.
     judge = next((c["judge"]["binding"] for c in check if "judge" in c), None)
+    # A judge may have a triage before it, a binding of its own.
+    triage = next(
+        (c["judge"]["triage"]["binding"] for c in check if (c.get("judge") or {}).get("triage")),
+        None,
+    )
 
     kinds = collections.defaultdict(list)
     for record in lines(out / "export.jsonl"):
@@ -111,6 +116,9 @@ def report(out, why):
     spent = {reader: collections.Counter()}
     if judge:
         spent[judge] = collections.Counter()
+    if triage:
+        spent[triage] = collections.Counter()
+    sorted_ = collections.Counter()
     problems = collections.Counter()
     faults = collections.Counter()
     for round_ in lines(out / "rounds.jsonl"):
@@ -131,6 +139,19 @@ def report(out, why):
                     problems[f"{binding}: {said_['problem']}"] += 1
                 for fault in said_.get("reply_faults", []):
                     faults[f"{binding}: {fault}"] += 1
+        # A judge's round says what its triage did, and the judge's own
+        # counts leave the triage's calls and tokens out.
+        said_ = round_.get("judged") or {}
+        if triage and said_.get("triage_calls"):
+            spent[triage]["rounds"] += 1
+            spent[triage]["calls"] += said_["triage_calls"]
+            spent[triage]["input_tokens"] += said_.get("triage_input_tokens", 0)
+            spent[triage]["output_tokens"] += said_.get("triage_output_tokens", 0)
+        if triage:
+            sorted_["sorted"] += said_.get("sorted", 0)
+            sorted_["passed_over"] += said_.get("passed_over", 0)
+            if said_.get("triage_problem"):
+                problems[f"{triage}: {said_['triage_problem']}"] += 1
 
     w = []
     w.append(f"# LoCoMo smoke test\n\nStopped because {why or 'it was stopped'}.\n")
@@ -190,6 +211,11 @@ def report(out, why):
         + (", ".join(f"{k} {n}" for k, n in ended.most_common()) or "none")
     )
     w.append(f"- group beads: {groups}")
+    if triage:
+        w.append(
+            f"- sorted by the triage: {sorted_['sorted']}, of them passed over, "
+            f"so not read by the judge as new: {sorted_['passed_over']}"
+        )
     w.append(f"- name links: {len(kinds['name_link'])}\n")
 
     w.append("## Calls and cost\n")

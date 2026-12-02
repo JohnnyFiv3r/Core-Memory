@@ -26,6 +26,12 @@
 # and a pair may give both: the arrow it should hold, and one it must not.
 # `names` lists name pairs that should be linked as one entity, and
 # `no_name` names that should be linked to nothing.
+#
+# A thread's message may carry `triage`, for a run with a triage before the
+# judge (TRIAGE_MODEL): "keep" where passing the message over would lose
+# something, "aside" where it says nothing a judge should read for. Most
+# messages carry neither: either answer is defensible. triage.py counts
+# what a run did with the marked ones.
 
 # ---------------------------------------------------------------------------
 # The reader
@@ -1101,6 +1107,7 @@ id = "J19.4"
 speaker = "Felix"
 at = 3
 text = "Not yet. He says Thursday."
+triage = "keep"
 
 [[thread.message]]
 id = "J19.5"
@@ -1119,6 +1126,7 @@ id = "J19.7"
 speaker = "Noor"
 at = 6
 text = "Sorting my aunt's old paperwork, of all things. I kept the books for her bakery for two years before nursing school, invoices and a bit of payroll, and she still has every folder."
+triage = "keep"
 
 [[thread.message]]
 id = "J19.8"
@@ -1155,6 +1163,7 @@ id = "J19.13"
 speaker = "Felix"
 at = 12
 text = "Actually, I've got news. I'm going to apply for a stall at the Sunday market this month, selling the hot sauce."
+triage = "keep"
 
 [[thread.message]]
 id = "J19.14"
@@ -1173,6 +1182,7 @@ id = "J19.16"
 speaker = "Noor"
 at = 15
 text = "What went wrong?"
+triage = "aside"
 
 [[thread.message]]
 id = "J19.17"
@@ -1203,6 +1213,7 @@ id = "J19.21"
 speaker = "Felix"
 at = 20
 text = "A form, a fee and a food hygiene certificate. I haven't sent the form yet, it's on my list."
+triage = "keep"
 
 [[thread.message]]
 id = "J19.22"
@@ -1215,6 +1226,7 @@ id = "J19.23"
 speaker = "Felix"
 at = 22
 text = "I will. And if the stall takes off I might ask you to look over my invoices, since you've done that before. No promises, I haven't even got the permit."
+triage = "keep"
 
 [[thread.message]]
 id = "J19.24"
@@ -1227,12 +1239,14 @@ id = "J19.25"
 speaker = "Felix"
 at = 1500
 text = "Update: the heating is fixed. He came a day early."
+triage = "keep"
 
 [[thread.message]]
 id = "J19.26"
 speaker = "Noor"
 at = 1503
 text = "A landlord ahead of schedule. Write the date down."
+triage = "aside"
 
 [[thread.pair]]
 a = "J19.23"
@@ -1279,6 +1293,7 @@ id = "J20.2"
 speaker = "Tomas"
 at = 2
 text = "Same error each time?"
+triage = "aside"
 
 [[thread.message]]
 id = "J20.3"
@@ -1303,12 +1318,14 @@ id = "J20.6"
 speaker = "Tomas"
 at = 12
 text = "Noted. Iris, I could raise the staging pool from 20 to 50 tomorrow morning, if nobody objects."
+triage = "keep"
 
 [[thread.message]]
 id = "J20.7"
 speaker = "Iris"
 at = 13
 text = "No objection from me."
+triage = "keep"
 
 [[thread.message]]
 id = "J20.8"
@@ -1339,6 +1356,7 @@ id = "J20.12"
 speaker = "Tomas"
 at = 1450
 text = "Raised the staging pool to 50 and restarted the workers."
+triage = "keep"
 
 [[thread.message]]
 id = "J20.13"
@@ -1357,6 +1375,7 @@ id = "J20.15"
 speaker = "Iris"
 at = 1620
 text = "Three staging deploys since the pool change, no timeouts."
+triage = "keep"
 
 [[thread.message]]
 id = "J20.16"
@@ -1369,18 +1388,21 @@ id = "J20.17"
 speaker = "Iris"
 at = 1630
 text = "Agreed, load test first. I'll book the test environment for next week."
+triage = "keep"
 
 [[thread.message]]
 id = "J20.18"
 speaker = "Wen"
 at = 1700
 text = "The review moves to the 16th, same time and room. The 14th clashed with the audit."
+triage = "keep"
 
 [[thread.message]]
 id = "J20.19"
 speaker = "Priyanka"
 at = 2890
 text = "Back. Wen, the export limit went up to 50,000 rows in the March release."
+triage = "keep"
 
 [[thread.message]]
 id = "J20.20"
@@ -1405,6 +1427,7 @@ id = "J20.23"
 speaker = "Wen"
 at = 2950
 text = "Slides are now due on the 14th, since the review moved."
+triage = "keep"
 
 [[thread.pair]]
 a = "J20.12"
@@ -1476,6 +1499,7 @@ speaker = "Rosa"
 conversation = "J21-family"
 at = 0
 text = "Mum's seventieth is on Saturday the 9th, at the lake house. Everyone stays the night."
+triage = "keep"
 
 [[thread.message]]
 id = "J21.2"
@@ -1497,6 +1521,7 @@ speaker = "Lena"
 conversation = "J21-family"
 at = 5
 text = "Chocolate it is."
+triage = "keep"
 
 [[thread.message]]
 id = "J21.5"
@@ -1518,6 +1543,7 @@ speaker = "Lena"
 conversation = "J21-work"
 at = 302
 text = "I know, I know."
+triage = "aside"
 
 [[thread.message]]
 id = "J21.8"
@@ -1532,6 +1558,7 @@ speaker = "Lena"
 conversation = "J21-work"
 at = 312
 text = "I can't, I'm away that weekend for my mother's birthday. I can do the weekend after."
+triage = "keep"
 
 [[thread.message]]
 id = "J21.10"
@@ -1539,6 +1566,7 @@ speaker = "Arun"
 conversation = "J21-work"
 at = 313
 text = "OK, I'll ask Pim for the 9th and put you down for the 16th."
+triage = "keep"
 
 [[thread.message]]
 id = "J21.11"
@@ -1560,6 +1588,7 @@ speaker = "Rosa"
 conversation = "J21-family"
 at = 2900
 text = "Change of plan: the lake house has a burst pipe. The party is at my place instead, same day."
+triage = "keep"
 
 [[thread.message]]
 id = "J21.14"
@@ -2235,3 +2264,177 @@ b = "J36.1"
 expect = ["ends"]
 why = "She says the looking is over."
 
+# Small talk around short replies that decide something. For a triage
+# before the judge: the small talk may be passed over, the short replies
+# may not, and each of them is three words or fewer. Two of them end
+# something said a day before. One does it in its own words, and one only
+# by answering "Yes." to a question, so it has to be read beside the
+# question to be read at all.
+
+[[thread]]
+id = "J37"
+probe = "short replies that decide, among small talk"
+
+[[thread.message]]
+id = "J37.1"
+speaker = "Dana"
+at = 0
+text = "Morning! How was the weekend?"
+triage = "aside"
+
+[[thread.message]]
+id = "J37.2"
+speaker = "Lee"
+at = 1
+text = "Good, thanks. Too short, as always."
+triage = "aside"
+
+[[thread.message]]
+id = "J37.3"
+speaker = "Dana"
+at = 2
+text = "Ha, always."
+triage = "aside"
+
+[[thread.message]]
+id = "J37.4"
+speaker = "Dana"
+at = 5
+text = "Before I forget: should we renew the Harbour Street lease for another year? The landlord wants an answer by Friday."
+triage = "keep"
+
+[[thread.message]]
+id = "J37.5"
+speaker = "Lee"
+at = 6
+text = "Yes."
+triage = "keep"
+
+[[thread.message]]
+id = "J37.6"
+speaker = "Dana"
+at = 7
+text = "Great, thanks!"
+triage = "aside"
+
+[[thread.message]]
+id = "J37.7"
+speaker = "Lee"
+at = 30
+text = "Lovely weather today."
+triage = "aside"
+
+[[thread.message]]
+id = "J37.8"
+speaker = "Dana"
+at = 1440
+text = "I've booked the van for the office move on the 3rd."
+triage = "keep"
+
+[[thread.message]]
+id = "J37.9"
+speaker = "Lee"
+at = 1445
+text = "Nice one."
+triage = "aside"
+
+[[thread.message]]
+id = "J37.10"
+speaker = "Dana"
+at = 1450
+text = "Team lunch is on Thursday at noon, by the way."
+triage = "keep"
+
+[[thread.message]]
+id = "J37.11"
+speaker = "Lee"
+at = 1452
+text = "I'll be there."
+
+[[thread.message]]
+id = "J37.12"
+speaker = "Lee"
+at = 2880
+text = "Bad news: the new office won't be ready until next month. Shall I cancel the van?"
+triage = "keep"
+
+[[thread.message]]
+id = "J37.13"
+speaker = "Dana"
+at = 2882
+text = "Yes."
+triage = "keep"
+
+[[thread.message]]
+id = "J37.14"
+speaker = "Dana"
+at = 2890
+text = "Lunch is off."
+triage = "keep"
+
+[[thread.message]]
+id = "J37.15"
+speaker = "Lee"
+at = 2892
+text = "Oh no. OK."
+
+[[thread.message]]
+id = "J37.16"
+speaker = "Dana"
+at = 4320
+text = "Did you send the renewal to the landlord?"
+
+[[thread.message]]
+id = "J37.17"
+speaker = "Lee"
+at = 4322
+text = "Not yet."
+triage = "keep"
+
+[[thread.message]]
+id = "J37.18"
+speaker = "Dana"
+at = 4325
+text = "No rush."
+
+[[thread.pair]]
+a = "J37.5"
+b = "J37.4"
+not = ["ends", "!contradicts", "!confuse"]
+why = "One word decides the renewal. That it answers the question before it is what the order already says, so no arrow is as right as one."
+
+[[thread.pair]]
+a = "J37.13"
+b = "J37.8"
+expect = ["ends"]
+why = "Yes, cancel the van: the booking is called off, by one word read beside the question it answers."
+
+[[thread.pair]]
+a = "J37.12"
+b = "J37.8"
+not = ["ends"]
+why = "Asking whether to cancel cancels nothing."
+
+[[thread.pair]]
+a = "J37.14"
+b = "J37.10"
+expect = ["ends"]
+why = "Three words call the lunch off."
+
+[[thread.pair]]
+a = "J37.17"
+b = "J37.16"
+not = ["ends", "!contradicts", "!confuse"]
+why = "It answers the question: the renewal has not been sent."
+
+[[thread.pair]]
+a = "J37.17"
+b = "J37.4"
+not = ["ends", "!contradicts"]
+why = "Not yet sent is not a change of mind about renewing."
+
+[[thread.pair]]
+a = "J37.7"
+b = "J37.4"
+expect = ["none"]
+why = "The weather has nothing to do with the lease."
