@@ -1382,8 +1382,13 @@ The check answers for them as for any bead it is shown, and nothing comes
 of that answer: only a held arrow is settled by a check.
 
 Until its check, a held arrow ends nothing. The earlier bead is current,
-and the verdict noted `awaits_second_read` is what tells a reader that a
-change has been proposed. A maintenance pass that has decided it is time,
+and the verdict noted `awaits_second_read` is what tells a reader of the
+store that a change has been proposed. An answer to recall says so too:
+the earlier bead lists the arrow and the later bead as `proposed`, and the
+later bead is in the answer as a bead one step away, as it would be along
+a written arrow. So a correction is in front of the caller from the moment
+its first read is made, marked as not yet confirmed, and no arrow is
+given for it, since none is written. A maintenance pass that has decided it is time,
 a host's own or an operator's, does not wait for the clock:
 `core-memory read checks` makes every waiting check due, in one workspace
 or in all, and the judge then makes them. A check that has been tried and
@@ -1932,8 +1937,10 @@ answer.
 Each bead comes with its kind, its event's ID and key, who the source said
 produced the event, its time, how it came into the answer (`match`,
 `successor` or `linked`), for a match which search found it and how near
-it is, whether it is current and disputed, the type the latest read of its
-chunk gave, and its text verbatim, chunk by chunk: one chunk for a
+it is, whether it is current and disputed, what waits for its check
+(`proposed`: an ending or a dispute a first read gave and no check has
+confirmed, with the later bead it came from), the type the latest read of
+its chunk gave, and its text verbatim, chunk by chunk: one chunk for a
 message's bead, every chunk of a tool call. Nothing a model wrote stands in
 for the text. An answer carries
 at most 1 MiB of text, given to the beads in the answer's order; a bead

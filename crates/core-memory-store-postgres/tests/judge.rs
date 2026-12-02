@@ -10,7 +10,10 @@ mod common;
 use std::sync::Mutex;
 
 use common::{CONFIG, World, behind_a_migration, kind_of};
-use core_memory_contract::{BeadId, EventId, ObjectRef, SourceEvent};
+use core_memory_contract::{
+    BeadId, EventId, ObjectRef, RecallAnswer, RecallMatch, RecallMeaning, RecallVia, RecalledBead,
+    SourceEvent,
+};
 use core_memory_core::judge::Fault;
 use core_memory_core::model::{
     FnTransport, ModelRequest, ModelResponse, ModelTransport, ScriptedTransport, TransportError,
@@ -20,7 +23,9 @@ use core_memory_core::store::{
     Change, JudgeClaim, JudgePermit, JudgePermitRequest, JudgeWork, Purpose, Sending, Store,
     WindowOf, Withheld,
 };
-use core_memory_core::{Clock, JudgeReport, JudgeRound};
+use core_memory_core::{
+    Clock, JudgeReport, JudgeRound, MeaningLeg, RecallQuery, ScopeGrants, Search,
+};
 use core_memory_store_postgres::testing::unique_name;
 use core_memory_store_postgres::{ConnectConfig, PostgresStore, QueuedReads};
 use serde_json::{Value, json};
@@ -867,6 +872,188 @@ fn a_check_waits_and_is_shown_what_was_said_meanwhile() {
     // comes of the answer.
     assert_eq!(chain(&w).len(), 1);
     assert!(held(&w).is_empty());
+}
+
+/// A recall by words of what the caller may read from `scopes`, or from
+/// every scope.
+fn recalled(w: &mut World, query: &str, follow: u32, scopes: Option<&[&str]>) -> RecallAnswer {
+    w.store
+        .recall(&RecallQuery {
+            query: query.into(),
+            scopes: match scopes {
+                None => ScopeGrants::All,
+                Some(scopes) => ScopeGrants::Only(scopes.iter().map(|s| s.to_string()).collect()),
+            },
+            limit: 10,
+            follow,
+            include_ended: false,
+            matching: RecallMatch::Any,
+            search: Search::Words,
+            meaning: MeaningLeg::Without(RecallMeaning::NotAsked),
+        })
+        .unwrap()
+}
+
+/// A bead of an answer: its text, how it came into the answer, whether it
+/// is current, and the arrows that wait on it as the text of the later
+/// bead and the arrow.
+type Told = (String, String, bool, Vec<(String, String)>);
+
+fn recalled_as(answer: &RecallAnswer) -> Vec<Told> {
+    let text =
+        |bead: &RecalledBead| -> String { bead.chunks.iter().map(|c| c.text.as_str()).collect() };
+    answer
+        .beads
+        .iter()
+        .map(|bead| {
+            let via = match &bead.via {
+                RecallVia::Match { .. } => "match".to_string(),
+                RecallVia::Successor { .. } => "successor".to_string(),
+                RecallVia::Linked { steps } => format!("linked {steps}"),
+            };
+            let waits = bead
+                .proposed
+                .iter()
+                .map(|p| {
+                    let from = answer
+                        .beads
+                        .iter()
+                        .find(|b| b.bead_id == p.from_bead)
+                        .map(text)
+                        .unwrap_or_else(|| "not in the answer".to_string());
+                    (from, p.arrow.as_str().to_string())
+                })
+                .collect();
+            (text(bead), via, bead.current, waits)
+        })
+        .collect()
+}
+
+#[test]
+fn recall_says_what_waits_for_its_check() {
+    // The check of an ending is made an hour after the statement. Until
+    // then nothing is ended, and an answer says what waits.
+    let mut w = judging("second_read = true\ncheck_after_ms = 3600000");
+    bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    bead(&mut w, &said("2", 5, "The export still takes three hours."));
+    bead(&mut w, &said("3", 9, "The launch moves to Friday."));
+    let transport = FnTransport(judge_saying(&[(
+        "moves to Friday",
+        "is on Thursday",
+        "repl",
+    )]));
+    assert_eq!(handled(round(&mut w, &transport)).held, 1);
+    assert!(matches!(round(&mut w, &transport), JudgeRound::Idle));
+
+    let thursday = || "The launch is on Thursday.".to_string();
+    let friday = || "The launch moves to Friday.".to_string();
+    let waits = || vec![(friday(), "repl".to_string())];
+
+    // Asked for what was said first: it is current, it says a later
+    // statement may have replaced it, and that statement is beside it.
+    let answer = recalled(&mut w, "Thursday", 1, None);
+    assert_eq!(
+        recalled_as(&answer),
+        [
+            (thursday(), "match".into(), true, waits()),
+            (friday(), "linked 1".into(), true, vec![]),
+        ]
+    );
+    // No arrow is written, so none is given.
+    assert!(answer.arrows.is_empty());
+    assert!(!answer.beads[0].disputed);
+
+    // With nothing followed the later statement is not brought in. The
+    // match still says that it waits, and on which bead.
+    let answer = recalled(&mut w, "Thursday", 0, None);
+    assert_eq!(answer.beads.len(), 1);
+    assert_eq!(answer.beads[0].proposed.len(), 1);
+    assert_eq!(answer.beads[0].proposed[0].arrow.as_str(), "repl");
+
+    // Asked for the later statement, the earlier one is beside it and says
+    // the same.
+    let answer = recalled(&mut w, "Friday", 1, None);
+    assert_eq!(
+        recalled_as(&answer),
+        [
+            (friday(), "match".into(), true, vec![]),
+            (thursday(), "linked 1".into(), true, waits()),
+        ]
+    );
+
+    // Both matched: each is listed once, as the match it is.
+    let answer = recalled(&mut w, "launch", 1, None);
+    assert_eq!(answer.beads.len(), 2);
+    assert!(
+        answer
+            .beads
+            .iter()
+            .all(|b| matches!(b.via, RecallVia::Match { .. }))
+    );
+
+    // The check is made and agrees. The arrow is written, and the answer
+    // is what it is for any ended bead: nothing waits.
+    w.clock.advance_millis(61 * 60_000);
+    assert_eq!(handled(round(&mut w, &transport)).chains, 1);
+    let answer = recalled(&mut w, "Thursday", 1, None);
+    assert_eq!(
+        recalled_as(&answer),
+        [(friday(), "successor".into(), true, vec![])]
+    );
+}
+
+#[test]
+fn what_a_check_drops_no_longer_waits_and_a_caller_sees_only_its_own_scopes() {
+    let mut w = judging("second_read = true\ncheck_after_ms = 3600000");
+    w.store.enroll_scope("beta", "w1").unwrap();
+    allow(&w, "beta");
+    bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    bead(
+        &mut w,
+        &said_in("beta", "2", 9, "The launch moves to Friday."),
+    );
+    // A first read that takes the later statement for a replacement, and a
+    // check that lets the earlier one stand.
+    let says = judge_saying(&[("moves to Friday", "is on Thursday", "repl")]);
+    let transport = FnTransport(move |request: &ModelRequest| {
+        if is_check(request) {
+            return checked(request, |_, _| "stands");
+        }
+        says(request)
+    });
+    assert_eq!(handled(round(&mut w, &transport)).held, 1);
+
+    // A caller that may read both scopes is told what waits.
+    let answer = recalled(&mut w, "Thursday", 1, None);
+    assert_eq!(answer.beads.len(), 2);
+    assert_eq!(answer.beads[0].proposed.len(), 1);
+    // One that may not read the later statement's scope is told nothing of
+    // it: not the statement, and not that one exists.
+    let answer = recalled(&mut w, "Thursday", 1, Some(&["acme"]));
+    assert_eq!(
+        recalled_as(&answer),
+        [(
+            "The launch is on Thursday.".to_string(),
+            "match".to_string(),
+            true,
+            vec![]
+        )]
+    );
+
+    // The check does not agree: nothing was ended, and nothing waits.
+    w.clock.advance_millis(61 * 60_000);
+    let report = handled(round(&mut w, &transport));
+    assert_eq!((report.second_read, report.chains), (true, 0));
+    let answer = recalled(&mut w, "Thursday", 1, None);
+    assert_eq!(
+        recalled_as(&answer),
+        [(
+            "The launch is on Thursday.".to_string(),
+            "match".to_string(),
+            true,
+            vec![]
+        )]
+    );
 }
 
 #[test]

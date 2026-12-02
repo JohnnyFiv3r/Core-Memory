@@ -589,7 +589,8 @@ day (`check_after_ms`) and is shown up to twenty-four memories that
 followed the statement (`max_check_later_beads`). Until then nothing is ended: the
 earlier memory stays current, and its verdict carries the note
 `awaits_second_read`, which is how a reader can tell a change is
-proposed. A maintenance pass that has decided it is time does not wait:
+proposed. Recall says it too, as `proposed` on the earlier memory, with
+the later statement beside it. A maintenance pass that has decided it is time does not wait:
 
 ```bash
 core-memory read checks                    # make every waiting check due now
@@ -675,6 +676,15 @@ bead's event key, and what a judge said of it:
   match does.
 - **Disputes.** A bead is `disputed` while the judge says another current
   statement contradicts it.
+- **What waits for its check.** An ending or a dispute is confirmed some
+  time after the statement that prompted it, a day unless set otherwise.
+  Until then the earlier bead is current and says what waits in
+  `proposed`: the later bead, and the arrow its first reading gave (`repl`,
+  `withdraws` or `!contradicts`). The later bead comes with it as a bead
+  one step away, unless `follow` is 0. Treat it as a statement that may
+  have changed the earlier one, and read both. Once the check is made
+  `proposed` is gone: the bead is ended or disputed, or nothing came of
+  it.
 - **Arrows.** Beads the judge related to the matches, up to `follow` steps
   away (1 unless asked, at most 2), and every arrow between the beads
   returned. Arrows never lead into a scope the caller may not read.

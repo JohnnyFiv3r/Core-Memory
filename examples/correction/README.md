@@ -32,8 +32,10 @@ core-memory read run      # reads all five
 # shows judge work ready, run this again after that.
 core-memory read run
 # A correction is held when it is read, and its check waits a day so that
-# it can be shown what was said next ([judge] check_after_ms). This asks
-# for the checks now, and the second command makes them.
+# it can be shown what was said next ([judge] check_after_ms). Until then
+# recall gives the plan as current, with the correction beside it and
+# listed on the plan as `proposed`. This asks for the checks now, and the
+# second command makes them.
 core-memory read checks
 core-memory read run
 core-memory recall billing page

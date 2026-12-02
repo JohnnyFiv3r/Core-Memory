@@ -192,6 +192,11 @@ are, and the judge decides how they relate.
   maintenance pass may ask for it sooner. Until then nothing is ended, and
   the held verdict is what says a change is proposed. The engine makes its
   checks without a host.
+- Recall never gives a held arrow as a written one. The bead it would end
+  or dispute is current and not disputed on that account, and lists the
+  arrow and the later bead as `proposed`; the answer's arrows are written
+  edges only. A caller is told of a proposed change only by beads in
+  scopes it may read.
 - A bead is ended only by a statement it can no longer be true beside,
   and one that speaks of the very thing it states and says what became of
   it. An ending is never reasoned out from what a later statement takes

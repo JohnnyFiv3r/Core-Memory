@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use core_memory_contract::{
-    Actor, Arrow, BeadId, BeadKind, ChunkId, EdgeType, EventId, EventKey, MatchedBy,
+    Actor, Arrow, BeadId, BeadKind, ChunkId, EdgeType, EventId, EventKey, MatchedBy, ProposedArrow,
     RECALL_MAX_LINKED, RECALL_MAX_TEXT_BYTES, RecallAnswer, RecallCompared, RecallFound,
     RecallMatch, RecallMeaning, RecallVia, RecallWords, RecalledArrow, RecalledBead, RecalledChunk,
     RecalledEvent, SEARCH_MAX_DEPTH, SearchAnswer, SearchHit, TimeBasis, Timestamp,
@@ -821,6 +821,52 @@ fn answer(
         .filter(|id| !seen.contains(id))
         .collect();
     let mut linked_omitted = 0;
+    // The other beads of an arrow that waits for its check are a step
+    // away, as what a judge related to them is: a statement that may have
+    // ended a match is then in the answer beside it, and the match says
+    // what waits (`proposed`).
+    let mut waiting: Vec<Uuid> = Vec::new();
+    if query.follow > 0 && !seeds.is_empty() {
+        let rows = tx
+            .query(
+                "SELECT o.bead, pg_catalog.count(*) OVER ()
+                   FROM core_memory.pending_chains AS p
+                   JOIN core_memory.beads AS s ON s.bead_id = p.source_bead
+                   CROSS JOIN LATERAL (
+                       SELECT p.source_bead AS bead WHERE p.head_beads && $1
+                       UNION
+                       SELECT h.bead FROM pg_catalog.unnest(p.head_beads) AS h (bead)
+                        WHERE p.source_bead = ANY ($1)
+                   ) AS o
+                   JOIN core_memory.beads AS b ON b.bead_id = o.bead
+                  WHERE (p.source_bead = ANY ($1) OR p.head_beads && $1)
+                    AND NOT (o.bead = ANY ($1)) AND NOT (o.bead = ANY ($3))
+                    AND s.state = 'live' AND b.state = 'live'
+                    AND ($2::text[] IS NULL OR b.scope = ANY ($2))
+                  GROUP BY o.bead, b.time_at, b.seq
+                  ORDER BY b.time_at DESC, b.seq DESC
+                  LIMIT $4",
+                &[&seeds, scopes, &left_out, &i64::from(RECALL_MAX_LINKED)],
+            )
+            .map_err(backend)?;
+        if let Some(first) = rows.first() {
+            let total = to_u64(first.get(1), "beads that wait")?;
+            linked_omitted =
+                u32::try_from(total.saturating_sub(rows.len() as u64)).unwrap_or(u32::MAX);
+        }
+        for row in &rows {
+            let bead: Uuid = row.get(0);
+            waiting.push(bead);
+            placed.push(Placed {
+                bead,
+                via: RecallVia::Linked { steps: 1 },
+            });
+        }
+    }
+    // The room left for what is reached along written arrows. One row is
+    // read even when there is none, so that the answer can say how many
+    // beads it left out.
+    let room = (RECALL_MAX_LINKED as usize).saturating_sub(waiting.len());
     if query.follow > 0 && !seeds.is_empty() {
         let rows = tx
             .query(
@@ -846,7 +892,7 @@ fn answer(
                      SELECT r.bead, min(r.steps), pg_catalog.count(*) OVER ()
                        FROM reach AS r
                        JOIN core_memory.beads AS b ON b.bead_id = r.bead
-                      WHERE NOT (r.bead = ANY ($1))
+                      WHERE NOT (r.bead = ANY ($1)) AND NOT (r.bead = ANY ($6))
                       GROUP BY r.bead, b.time_at, b.seq
                       ORDER BY 2, b.time_at DESC, b.seq DESC
                       LIMIT $4",
@@ -854,17 +900,19 @@ fn answer(
                     &seeds,
                     &to_i32_steps(query.follow),
                     &scopes,
-                    &i64::from(RECALL_MAX_LINKED),
+                    &i64::try_from(room.max(1)).unwrap_or(i64::MAX),
                     &left_out,
+                    &waiting,
                 ],
             )
             .map_err(backend)?;
         if let Some(first) = rows.first() {
             let total = to_u64(first.get(2), "beads reached")?;
-            linked_omitted =
-                u32::try_from(total.saturating_sub(rows.len() as u64)).unwrap_or(u32::MAX);
+            let given = rows.len().min(room) as u64;
+            linked_omitted = linked_omitted
+                .saturating_add(u32::try_from(total.saturating_sub(given)).unwrap_or(u32::MAX));
         }
-        for row in &rows {
+        for row in rows.iter().take(room) {
             placed.push(Placed {
                 bead: row.get(0),
                 via: RecallVia::Linked {
@@ -1135,6 +1183,30 @@ fn describe(
         );
     }
 
+    // What a first read said later beads do to them, which waits for its
+    // check: the oldest such statement first.
+    let mut proposed: BTreeMap<Uuid, Vec<ProposedArrow>> = BTreeMap::new();
+    for row in &tx
+        .query(
+            "SELECT h.bead, p.source_bead, p.arrow
+               FROM core_memory.pending_chains AS p
+               JOIN core_memory.beads AS s ON s.bead_id = p.source_bead
+               CROSS JOIN LATERAL pg_catalog.unnest(p.head_beads) AS h (bead)
+              WHERE p.head_beads && $1 AND h.bead = ANY ($1)
+                AND s.state = 'live' AND ($2::text[] IS NULL OR s.scope = ANY ($2))
+              ORDER BY s.time_at, s.seq, p.ordinal",
+            &[&ids, scopes],
+        )
+        .map_err(backend)?
+    {
+        let arrow: &str = row.get(2);
+        proposed.entry(row.get(0)).or_default().push(ProposedArrow {
+            from_bead: BeadId(row.get(1)),
+            arrow: Arrow::from_name(arrow)
+                .ok_or_else(|| corrupt(format!("unknown arrow `{arrow}`")))?,
+        });
+    }
+
     // Text goes to the beads in the answer's order, as long as it fits.
     let mut room = RECALL_MAX_TEXT_BYTES;
     let mut with_text: Vec<Uuid> = Vec::new();
@@ -1204,6 +1276,12 @@ fn describe(
                 .and_then(|(ender, readable)| readable.then_some(BeadId(ender))),
             revised: detail.revised,
             disputed: detail.disputed,
+            // Nothing waits on a bead that has been ended some other way.
+            proposed: if detail.ended_by.is_none() {
+                proposed.remove(&p.bead).unwrap_or_default()
+            } else {
+                Vec::new()
+            },
             type_key: detail.type_key,
             chunks,
             text_omitted: omitted.contains(&p.bead),
