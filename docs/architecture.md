@@ -710,6 +710,16 @@ permitted, no receipt is written, and the work is set aside.
    read from and written to the cache (`cache_read_tokens`,
    `cache_write_tokens`), which are part of `input_tokens`. Caching changes
    nothing a model says, and is not part of a binding's revision.
+
+   A judge's read says as well where its list of memories can be cut so
+   that the start of it is kept: after every fourth bead of the window, as
+   far as the first new bead. The Anthropic adapter sends the list in
+   those pieces, the same text as before, and marks the last cut. While
+   [the window keeps its start](#a-judge-read), the next read opens with
+   the same pieces and reads them from the cache. The last beads of the
+   window, fewer than four, and the new beads are sent at the full price.
+   A read with no other within five minutes pays the quarter more for the
+   window and gets nothing for it. Other adapters send the list whole.
 3. **Validate** the reply against the closed shape above. The engine checks
    every reply itself. It asks the provider to hold the judge's and the
    tool reader's replies to their shape, and not the chunk reader's: held
@@ -1107,6 +1117,22 @@ before the earliest or after the latest, nearest first, up to
 are shown is the only limit on how long ago they were: a memory written
 months before is shown when nothing lies between. `window_ms` sets a limit
 in time as well, for a host that wants one.
+
+A window keeps its start. One that took the 48 nearest beads at every read
+would open with a different bead each time, and no read would send what
+the read before it sent. So where the new beads are the latest there are
+to show, the window opens with the bead that the judge's read before this
+one opened with, and holds more than `max_window_beads`: a third more at
+most, 64. A read that would need more than that starts again from the
+nearest `max_window_beads`. The nearest `max_window_beads` are shown at
+every read, as they were. What is new is that most reads open with the
+text the read before them opened with, and a provider that keeps what it
+was sent [does not charge the full price for it twice](#the-four-steps-of-a-call).
+`max_window_bytes` is never passed: a window it cuts short is the nearest
+beads that fit, and opens differently at every read. The read a window
+runs on from is looked for among the workspace's last eight judge reads.
+A statement that arrives late, written before beads already judged, has
+none: its window is the nearest on both sides of it.
 
 The window had such a limit, of seven days, until engine version 2.6. A
 stream busy enough to fill the window within seven days never met it. A

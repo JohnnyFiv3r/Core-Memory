@@ -36,6 +36,13 @@ use crate::store::{
 /// the window. Beads further apart are read in turn.
 const READ_TOGETHER_WITHIN_MS: u64 = 302_400_000;
 
+/// What part of `max_window_beads` a window may grow by while it keeps its
+/// start: a third. A window that slid by every new bead would open
+/// differently at every read, and a provider that keeps what it was sent
+/// would be paid for all of it each time. Kept in place, it is paid for
+/// once, and starts again only when it has grown by this much.
+const SPARE_PART: u32 = 3;
+
 /// A judge ready to run: its settings and its binding, validated.
 #[derive(Debug, Clone)]
 pub struct CompiledJudge {
@@ -392,6 +399,7 @@ impl Engine {
             None => WindowOf::Near {
                 within_ms: settings.window_ms,
                 max_beads: settings.max_window_beads,
+                spare_beads: settings.max_window_beads / SPARE_PART,
                 max_bytes: settings.max_window_bytes,
                 conflict_beads: settings.max_conflict_beads,
             },

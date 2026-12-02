@@ -321,23 +321,28 @@ const SCAN_PER_SHOWN: u32 = 50;
 /// The beads near the new ones that a judge may be shown, most wanted
 /// first: the beads of open disputes, then the beads of the events the new
 /// beads' sources name, then by distance in time.
+///
+/// With them, how many of them the window reaches for: it goes on past
+/// `max_beads` while it has taken fewer than this, so that it opens where
+/// the last read's window opened. Nought where it has no start to keep.
 fn near<C: GenericClient>(
     tx: &mut C,
     request: &JudgePermitRequest<'_>,
     new: &[ShownBead],
     asked: &[Uuid],
-) -> Result<Vec<Uuid>, StoreError> {
+) -> Result<(Vec<Uuid>, usize), StoreError> {
     let WindowOf::Near {
         within_ms,
         max_beads,
+        spare_beads,
         conflict_beads,
         ..
     } = request.window
     else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     };
     let (Some(first), Some(last)) = (new.first(), new.last()) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     };
     let (from, to) = (first.time_at.0, last.time_at.0);
     let new_ids: Vec<Uuid> = new.iter().map(|bead| bead.bead_id.0).collect();
@@ -494,7 +499,8 @@ fn near<C: GenericClient>(
                    nearest: &str,
                    order: &str,
                    low: Option<OffsetDateTime>,
-                   high: Option<OffsetDateTime>|
+                   high: Option<OffsetDateTime>,
+                   most: u32|
      -> Result<Vec<(Uuid, OffsetDateTime)>, StoreError> {
         let rows = tx
             .query(
@@ -530,7 +536,7 @@ fn near<C: GenericClient>(
                     &high,
                     &asked,
                     &request.destination,
-                    &at_most(max_beads),
+                    &at_most(most),
                     &new_ids,
                     &rev,
                     &scan,
@@ -550,14 +556,7 @@ fn near<C: GenericClient>(
         "b.seq DESC",
         Some(from),
         Some(to),
-    )?;
-    let before = stretch(
-        tx,
-        &format!("b.time_at >= {LOW} AND b.time_at < {HIGH}"),
-        "b.time_at DESC, b.seq DESC",
-        "b.time_at DESC, b.seq DESC",
-        within_ms.map(|within_ms| moved(from, within_ms, false)),
-        Some(from),
+        max_beads,
     )?;
     let after = stretch(
         tx,
@@ -566,10 +565,31 @@ fn near<C: GenericClient>(
         "b.time_at, b.seq",
         Some(to),
         within_ms.map(|within_ms| moved(to, within_ms, true)),
+        max_beads,
+    )?;
+    // With nothing between the new beads and nothing after them, they are
+    // the latest there is to show, and the read runs on from the one
+    // before it. Then the beads before them are read as far as a window
+    // that keeps its start may reach, and one more: the first it may not.
+    let runs_on = between.is_empty() && after.is_empty();
+    let room = max_beads.saturating_add(spare_beads);
+    let before = stretch(
+        tx,
+        &format!("b.time_at >= {LOW} AND b.time_at < {HIGH}"),
+        "b.time_at DESC, b.seq DESC",
+        "b.time_at DESC, b.seq DESC",
+        within_ms.map(|within_ms| moved(from, within_ms, false)),
+        Some(from),
+        if runs_on {
+            room.saturating_add(1)
+        } else {
+            max_beads
+        },
     )?;
     for (id, _) in between {
         want(&mut wanted, id);
     }
+    let by_time = wanted.len();
     let (mut before, mut after) = (before.into_iter().peekable(), after.into_iter().peekable());
     loop {
         let next = match (before.peek(), after.peek()) {
@@ -584,7 +604,66 @@ fn near<C: GenericClient>(
             want(&mut wanted, id);
         }
     }
-    Ok(wanted)
+    let reach = if runs_on && spare_beads > 0 {
+        kept(tx, request, &wanted, by_time, room as usize)?
+    } else {
+        0
+    };
+    Ok((wanted, reach))
+}
+
+/// How many judge reads of a workspace are looked through, latest first,
+/// for the one a window runs on from. A few checks may stand between one
+/// read and the next. Where more do, or the judge's binding has changed
+/// and it has no read of its own yet, none is found and the window starts
+/// again: what is read to find a window stays bounded.
+const READS_BACK: i64 = 8;
+
+/// How many of `wanted` a window that keeps its start reaches for, where
+/// those from `by_time` on are the beads before the new ones, nearest
+/// first, and `room` is the most beads the window may hold.
+///
+/// It reaches as far as the last bead that this judge's read before this
+/// one showed. Where that read showed a bead there is no room for, its
+/// window opened further back than this one may, and this one starts
+/// again: nought, and the nearest `max_beads` are shown.
+fn kept<C: GenericClient>(
+    tx: &mut C,
+    request: &JudgePermitRequest<'_>,
+    wanted: &[Uuid],
+    by_time: usize,
+    room: usize,
+) -> Result<usize, StoreError> {
+    if wanted.len() <= by_time {
+        return Ok(0);
+    }
+    let rev = request.reader.binding_rev.as_bytes().as_slice();
+    let last = tx
+        .query_opt(
+            "SELECT r.window_beads
+               FROM (SELECT read_no, binding_rev, window_beads, seq
+                       FROM core_memory.judge_reads
+                      WHERE workspace_id = $1
+                      ORDER BY seq DESC
+                      LIMIT $3) AS r
+              WHERE r.read_no = 1 AND r.binding_rev = $2
+              ORDER BY r.seq DESC
+              LIMIT 1",
+            &[&request.workspace, &rev, &READS_BACK],
+        )
+        .map_err(backend)?;
+    let Some(last) = last else {
+        return Ok(0);
+    };
+    let shown: BTreeSet<Uuid> = last.get::<_, Vec<Uuid>>(0).into_iter().collect();
+    if wanted.get(room).is_some_and(|id| shown.contains(id)) {
+        return Ok(0);
+    }
+    let within = wanted.len().min(room);
+    Ok((by_time..within)
+        .rev()
+        .find(|place| shown.contains(&wanted[*place]))
+        .map_or(0, |place| place + 1))
 }
 
 /// What became of an arrow that ends currency which a read gave.
@@ -1010,11 +1089,10 @@ impl PostgresStore {
                 max_beads,
                 max_bytes,
                 ..
-            } => (
-                near(&mut tx, request, &new, &asked)?,
-                Some((max_beads as usize, max_bytes)),
-                0,
-            ),
+            } => {
+                let (wanted, reach) = near(&mut tx, request, &new, &asked)?;
+                (wanted, Some((max_beads as usize, reach, max_bytes)), 0)
+            }
         };
         let mut found = load_beads(&mut tx, request.workspace, request.destination, &wanted)?;
         let (mut window, mut bytes) = (Vec::new(), 0u64);
@@ -1041,13 +1119,16 @@ impl PostgresStore {
                 }
             };
             let (pending, bead) = bead;
-            if let Some((max_beads, max_bytes)) = limits {
+            if let Some((max_beads, reach, max_bytes)) = limits {
                 // A bead that waits to be judged meets these when its own
                 // turn comes.
                 if pending {
                     continue;
                 }
-                if window.len() >= max_beads
+                // A window that keeps its start goes on past `max_beads`
+                // to the bead it reaches for. Nothing takes it past
+                // `max_bytes`.
+                if (window.len() >= max_beads && place >= reach)
                     || bytes.saturating_add(bead.content.bytes()) > max_bytes
                 {
                     break;

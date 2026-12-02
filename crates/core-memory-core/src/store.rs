@@ -738,9 +738,19 @@ pub enum WindowOf<'a> {
     /// bead. Up to `conflict_beads` beads of open disputes come first,
     /// whatever their time: two beads that contradict each other, or of
     /// which one says the other is wrong, while both are current.
+    ///
+    /// A window keeps its start. Where the new beads are the latest there
+    /// are to show, it opens with the bead the judge's read before this
+    /// one opened with, and so holds more than `max_beads`: `spare_beads`
+    /// more at most. A window that would hold more than that starts again
+    /// from the nearest `max_beads`. So the nearest `max_beads` are always
+    /// shown, a read opens as the read before it did, and a provider that
+    /// keeps what it was sent is not paid for it twice. `max_bytes` bounds
+    /// every window: one it cuts short is the nearest beads that fit.
     Near {
         within_ms: Option<u64>,
         max_beads: u32,
+        spare_beads: u32,
         max_bytes: u64,
         conflict_beads: u32,
     },
