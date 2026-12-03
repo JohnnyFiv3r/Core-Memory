@@ -473,12 +473,15 @@ relationship does more harm than a wrong type.
 ```toml
 [judge]
 binding = "small"
-# max_window_beads = 48      # most memories shown beside the new ones, in all
+# max_window_beads = 48      # the nearest memories shown beside the new ones; up to a third more, see below
 # window_ms = 604800000      # not set by default: also leave out any written further off than this
 # max_window_bytes = 64000   # most bytes of their text, in all
 # max_conflict_beads = 6     # most memories of open disputes, taken first
+# max_found_beads = 0        # memories from further back that a search finds for the new ones; off by default, 12 turns it on
 # max_new_beads = 8          # new memories in one read
 # second_read = true         # check a replacement or a contradiction before it is written
+# check_after_ms = 86400000  # how long that check waits, so it can be shown what was said meanwhile
+# max_check_later_beads = 24 # most memories that followed the statement that a check is shown
 ```
 
 The list stops at `max_window_beads` or `max_window_bytes`, whichever is
@@ -488,6 +491,17 @@ time are the first to be left out. The judge sees the chosen ones in time
 order. Raising `max_window_beads` adds text only if there are more memories to
 show and `max_window_bytes` leaves room.
 
+The list may hold up to a third more than `max_window_beads`, 64 where it
+is 48. A list of exactly the nearest 48 would begin with a different memory
+at every read. Instead it begins where the read before it began and grows,
+and when it would pass 64 it starts again from the nearest 48. Most reads
+then begin with the same text as the one before, and a provider that keeps
+what it was sent charges a fraction of the price for that part: Anthropic a
+tenth or less when the next read comes within five minutes, where the
+engine marks the part to keep, and OpenAI by itself. A provider that keeps
+nothing is sent up to a third more text for the same result.
+`max_window_bytes` is a hard limit all the same.
+
 How many are shown is the only limit on how old they may be. A new memory
 is read beside the 48 before it whether they were written this morning or
 last spring, so a plan made in one month is still shown beside what became
@@ -496,6 +510,25 @@ hours. In a slow one they reach back as far as it takes, and every new
 memory is then worth a judge's call, where one with nothing near it in
 time used to be settled without one. Set `window_ms` to leave out what is
 older than that, as every version before 2.6 did at seven days.
+
+Nearness in time is not always what matters. A statement that changes a
+decision from another session is read without that decision once more than
+a list's worth of memories lie between, so the two are never related and
+the old decision is never marked as over. With `max_found_beads` set, the
+engine searches further back than the list reaches, for each new memory,
+for memories that hold its words, and shows the judge the best of them, up
+to that many in all, in a list of their own after the others. They never
+take the place of a near memory, and they add little: a dozen memories
+beside 48 or more. The judge is told that shared words are why they are
+shown and no reason to relate them, and a memory shown this way is never
+made one memory with a new one: the two are related by an arrow or not at
+all. The search asks no model and costs nothing but the database's time;
+on a store so large that it runs past the time
+[a search may take](#recalling), the read goes ahead without it.
+
+This is off by default. `max_found_beads = 12` turns it on. It is the
+engine's search by words, so it finds an earlier statement only where the
+later one uses its words.
 
 The judge needs each scope's consent to its destination, as a reader does,
 and `core-memory read run`, `read status`, `read queue` and `serve` work for
@@ -574,7 +607,30 @@ is asked of each one whether it still stands: `stands`, `replaced`,
 said. What is written is what both readings support. A memory both end is
 ended. One that both find at odds with the later statement, where either
 of them leaves it unsettled, is put in dispute with it and stays current.
-One the check says stands is left as it was. Either way both verdicts are
+One the check says stands is left as it was. A memory is ended only by a
+statement it can no longer be true beside, and one that says what became
+of it: good news about a trouble, a milestone on the way to a goal, or a
+later remark that takes the matter as settled makes an end likely and
+ends nothing.
+
+
+A check is not made at once. A statement that seems to change something
+is often explained, or undone, by what is said next, so the check waits a
+day (`check_after_ms`) and is shown up to twenty-four memories that
+followed the statement (`max_check_later_beads`). Until then nothing is ended: the
+earlier memory stays current, and its verdict carries the note
+`awaits_second_read`, which is how a reader can tell a change is
+proposed. Recall says it too, as `proposed` on the earlier memory, with
+the later statement beside it. A maintenance pass that has decided it is time does not wait:
+
+```bash
+core-memory read checks                    # make every waiting check due now
+core-memory read checks --workspace pilot  # or one workspace's
+core-memory read run                       # and make them
+```
+
+`check_after_ms = 0` makes each check as soon as its arrow is held, as
+the engine did before. Either way both verdicts are
 kept, and the check's verdict of a
 memory that stands is `none`: that says the later statement neither ends
 it nor disputes it, not that the two are unrelated. Arrows that share a
@@ -651,6 +707,15 @@ bead's event key, and what a judge said of it:
   match does.
 - **Disputes.** A bead is `disputed` while the judge says another current
   statement contradicts it.
+- **What waits for its check.** An ending or a dispute is confirmed some
+  time after the statement that prompted it, a day unless set otherwise.
+  Until then the earlier bead is current and says what waits in
+  `proposed`: the later bead, and the arrow its first reading gave (`repl`,
+  `withdraws` or `!contradicts`). The later bead comes with it as a bead
+  one step away, unless `follow` is 0. Treat it as a statement that may
+  have changed the earlier one, and read both. Once the check is made
+  `proposed` is gone: the bead is ended or disputed, or nothing came of
+  it.
 - **Arrows.** Beads the judge related to the matches, up to `follow` steps
   away (1 unless asked, at most 2), and every arrow between the beads
   returned. Arrows never lead into a scope the caller may not read.
@@ -1218,6 +1283,11 @@ view, column or function, and takes a moment on a store of any size. From
 then on a verdict of a second read says whether a memory still stands, as
 [Judging how memories relate](#judging-how-memories-relate) describes:
 `none` there is the check's answer that it does.
+
+Migration 8, in the next release, adds one column, `found_beads`, to the
+`judge_reads` table: the memories a search found for a read, beside those
+chosen by time. It takes a moment on a store of any size and changes
+nothing else a host reads or calls.
 
 The engine turns PostgreSQL's just-in-time compiler off for its own
 sessions (`SET jit = off`). On a server that has it on, which is the

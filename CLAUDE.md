@@ -181,11 +181,29 @@ are, and the judge decides how they relate.
   after a check, made without the first read, gives it again. So is a
   contradiction: it is shown to every later read while it is open, and an
   edge is never deleted. A check shows the bead the arrows run from, the
-  beads they are about, and what the first read showed between them in
-  time. Each bead is settled on its own, by what both reads support: none
+  beads they are about, what the first read showed between them in time,
+  and a bounded number of beads that followed. Each bead is settled on its
+  own, by what both reads support: none
   is ended that two reads did not end, and none is put in dispute that two
   reads did not find at odds. The setting `second_read` turns this off;
   nothing else does.
+- A check is not made when its arrow is held. It waits, a setting says
+  how long, so that it can be shown what was said meanwhile, and a
+  maintenance pass may ask for it sooner. Until then nothing is ended, and
+  the held verdict is what says a change is proposed. The engine makes its
+  checks without a host.
+- Recall never gives a held arrow as a written one. The bead it would end
+  or dispute is current and not disputed on that account, and lists the
+  arrow and the later bead as `proposed`; the answer's arrows are written
+  edges only. A caller is told of a proposed change only by beads in
+  scopes it may read.
+- A bead is ended only by a statement it can no longer be true beside,
+  and one that speaks of the very thing it states and says what became of
+  it. An ending is never reasoned out from what a later statement takes
+  for granted: then the two are related or put in dispute, and both stay
+  current. News of progress, in either direction, ends nothing, and where
+  careful readers could disagree whether an earlier statement is over, it
+  stands.
 - A check is asked a question of its own and has to answer it: of every
   bead shown beside the new one, whether it still stands. A reply that
   leaves one out is rejected. A read that is asked what a bead is related
@@ -198,6 +216,22 @@ are, and the judge decides how they relate.
   long ago they were. A limit in time is a setting and off by default.
   What the store reads to find a window is bounded and does not grow with
   the store.
+- A window keeps its start: it opens where the judge's read before it
+  opened, and holds up to a third more than that number to do so. It never
+  shows fewer of the nearest than the number, and never more bytes than
+  its limit. Only its length is chosen this way: which beads are near is
+  still time's to say.
+- Where a setting asks for it, a read is also shown a few beads that a
+  search finds from further back than its window, for the words of the
+  new ones. They are offered before
+  the permit, by a search that holds no lock on the workspace and stops
+  at the time one search may take, and the permit decides which are
+  shown, by the rules of the window. They never
+  take the place of a bead of the window, and nothing of them changes how
+  a bead of the window is written: the window's text is the same bytes
+  with them as without. A judge is told that shared words are why they
+  are shown and no reason to relate them. A new bead is never joined into
+  one memory with a found one, unless the two are chunks of one event.
 - A group is one memory, and `same-memory` joins: beads joined by it,
   directly or through one another, are one group, with the group any of
   them already belongs to. Two groups already recorded are never made one.

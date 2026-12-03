@@ -11,10 +11,11 @@ use core_memory_contract::{
 };
 use core_memory_core::store::{
     AdmissionCommit, AdmissionWrite, BeadsOf, CallFinish, CallFinished, Change, CheckpointAdvance,
-    CheckpointState, EmbedBatch, EmbedFinish, ExportedEvent, JudgeBatch, JudgeClaim, JudgePermit,
-    JudgePermitRequest, JudgeSettle, JudgmentFinish, JudgmentFinished, LeasedChunk, LeasedToolCall,
-    MeaningReady, Permit, PermitRequest, PermittedChunk, PinKind, PinResult, Purpose, ReadBatch,
-    ScopeInfo, ScopeState, Sending, Store, StoredEvent, WorkCounts, WorkItem, WorkNext, WorkUpdate,
+    CheckpointState, EmbedBatch, EmbedFinish, ExportedEvent, JudgeBatch, JudgeClaim, JudgeFind,
+    JudgePermit, JudgePermitRequest, JudgeSettle, JudgmentFinish, JudgmentFinished, LeasedChunk,
+    LeasedToolCall, MeaningReady, Permit, PermitRequest, PermittedChunk, PinKind, PinResult,
+    Purpose, ReadBatch, ScopeInfo, ScopeState, Sending, Store, StoredEvent, WorkCounts, WorkItem,
+    WorkNext, WorkUpdate,
 };
 use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, StoreError};
 use postgres::types::{Json, ToSql};
@@ -484,6 +485,42 @@ impl PostgresStore {
             .map_err(backend)?;
         tx.commit().map_err(backend)?;
         Ok(retried)
+    }
+
+    /// Makes the check of every held arrow due now, in one workspace or in
+    /// all of them: a maintenance pass has decided it is time, and does
+    /// not wait for `judge.check_after_ms`. Returns how many checks were
+    /// brought forward. One that is being made, was set aside as failed,
+    /// or is waiting after a failed call is left as it is.
+    pub fn checks_due_now(
+        &mut self,
+        workspace: Option<&str>,
+        at: Timestamp,
+    ) -> Result<u64, StoreError> {
+        let brought = self.write_checks_due(workspace, at);
+        self.settled(brought)
+    }
+
+    fn write_checks_due(
+        &mut self,
+        workspace: Option<&str>,
+        at: Timestamp,
+    ) -> Result<u64, StoreError> {
+        let mut tx = write_transaction(self.client()?)?;
+        hold_schema(&mut tx)?;
+        // A check that has been tried waits for its retry, not for this.
+        let brought = tx
+            .execute(
+                "UPDATE core_memory.work
+                    SET not_before = $2
+                  WHERE kind = 'second_read' AND state = 'ready' AND attempts = 0
+                    AND not_before > $2
+                    AND ($1::text IS NULL OR workspace_id = $1)",
+                &[&workspace, &at.0],
+            )
+            .map_err(backend)?;
+        tx.commit().map_err(backend)?;
+        Ok(brought)
     }
 
     /// Erases every live revision of one source object: every event of the
@@ -1204,6 +1241,11 @@ impl Store for PostgresStore {
     fn claim_judgment(&mut self, claim: &JudgeClaim) -> Result<Option<JudgeBatch>, StoreError> {
         let claimed = self.write_claim_judgment(claim);
         self.settled(claimed)
+    }
+
+    fn find_for_judgment(&mut self, find: &JudgeFind<'_>) -> Result<Vec<BeadId>, StoreError> {
+        let found = self.read_find_for_judgment(find);
+        self.settled(found)
     }
 
     fn permit_judgment(

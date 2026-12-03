@@ -182,6 +182,7 @@ pub fn describe(round: &Round) -> serde_json::Value {
             "second_read": report.second_read,
             "new_beads": report.new_beads,
             "window_beads": report.window_beads,
+            "found_beads": report.found_beads,
             "judged": report.judged,
             "verdicts": report.verdicts,
             "edges": report.edges,

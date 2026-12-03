@@ -10,17 +10,22 @@ mod common;
 use std::sync::Mutex;
 
 use common::{CONFIG, World, behind_a_migration, kind_of};
-use core_memory_contract::{BeadId, EventId, ObjectRef, SourceEvent};
+use core_memory_contract::{
+    BeadId, EventId, ObjectRef, RecallAnswer, RecallMatch, RecallMeaning, RecallVia, RecalledBead,
+    SourceEvent,
+};
 use core_memory_core::judge::Fault;
 use core_memory_core::model::{
     FnTransport, ModelRequest, ModelResponse, ModelTransport, ScriptedTransport, TransportError,
     Usage,
 };
 use core_memory_core::store::{
-    Change, JudgeClaim, JudgePermit, JudgePermitRequest, JudgeWork, Purpose, Sending, Store,
-    WindowOf, Withheld,
+    Change, JudgeClaim, JudgeFind, JudgePermit, JudgePermitRequest, JudgeWork, Purpose, Sending,
+    Store, WindowOf, Withheld,
 };
-use core_memory_core::{Clock, JudgeReport, JudgeRound};
+use core_memory_core::{
+    Clock, JudgeReport, JudgeRound, MeaningLeg, RecallQuery, ScopeGrants, Search,
+};
 use core_memory_store_postgres::testing::unique_name;
 use core_memory_store_postgres::{ConnectConfig, PostgresStore, QueuedReads};
 use serde_json::{Value, json};
@@ -28,6 +33,15 @@ use serde_json::{Value, json};
 const DESTINATION: &str = "judge.test:8080";
 
 fn judge_config(judge: &str, extra: &str) -> String {
+    // A check is made as soon as its arrow is held, and is shown nothing
+    // that followed, unless a test sets otherwise: most tests are of
+    // something else.
+    let mut settings = String::new();
+    for (name, value) in [("check_after_ms", 0), ("max_check_later_beads", 0)] {
+        if !judge.contains(name) {
+            settings.push_str(&format!("{name} = {value}\n"));
+        }
+    }
     format!(
         r#"{CONFIG}
 [judge]
@@ -35,7 +49,7 @@ binding = "careful"
 debounce_ms = 0
 max_attempts = 3
 retry_backoff_ms = 1000
-{judge}
+{settings}{judge}
 
 [[binding]]
 id = "careful"
@@ -137,6 +151,31 @@ fn shown(request: &ModelRequest) -> (Vec<Value>, Vec<Value>) {
     (memories_of(&user, "B"), memories_of(&user, "N"))
 }
 
+/// What a search found for a request's new memories, from further back
+/// than the others: a list of its own, after them.
+fn earlier(request: &ModelRequest) -> Vec<Value> {
+    let user: Value = serde_json::from_str(
+        request
+            .user
+            .split("\n\nYour previous reply")
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    match user.get("earlier") {
+        Some(found) => found.as_array().unwrap().clone(),
+        None => Vec::new(),
+    }
+}
+
+/// The texts of memories as shown.
+fn texts(memories: &[Value]) -> Vec<String> {
+    memories
+        .iter()
+        .map(|memory| memory["text"].as_str().unwrap().to_string())
+        .collect()
+}
+
 /// The handle of the memory whose text holds `part`.
 fn handle(memories: &[Value], part: &str) -> Option<String> {
     memories
@@ -235,7 +274,8 @@ fn judge_saying(
             });
         }
         let (listed, new) = shown(request);
-        let all: Vec<Value> = listed.iter().chain(&new).cloned().collect();
+        let found = earlier(request);
+        let all: Vec<Value> = listed.iter().chain(&found).chain(&new).cloned().collect();
         let entries: Vec<Value> = new
             .iter()
             .map(|memory| {
@@ -785,6 +825,305 @@ fn an_arrow_that_changes_what_is_current_waits_for_a_second_read_that_agrees() {
     assert_eq!(listed[0]["current"], false);
     assert_eq!(listed[1]["chain"], "repl");
     assert!(listed[1].get("current").is_none() && listed[0].get("chain").is_none());
+}
+
+#[test]
+fn a_check_waits_and_is_shown_what_was_said_meanwhile() {
+    // An arrow's check is made an hour after the arrow is held, and is
+    // shown up to two memories that followed the statement.
+    let mut w = judging("second_read = true\ncheck_after_ms = 3600000\nmax_check_later_beads = 2");
+    bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    bead(&mut w, &said("2", 9, "The launch moves to Friday."));
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let says = judge_saying(&[("moves to Friday", "is on Thursday", "repl")]);
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        says(request)
+    });
+    let report = handled(round(&mut w, &transport));
+    assert_eq!((report.held, report.chains), (1, 0));
+
+    // The arrow is held, and nothing is due: no check is made yet.
+    assert!(matches!(round(&mut w, &transport), JudgeRound::Idle));
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert!(chain(&w).is_empty());
+    assert_eq!(held(&w).len(), 1);
+
+    // More is said meanwhile: three messages, of which the check is shown
+    // the two nearest the statement.
+    for (id, minutes, text) in [
+        ("3", 12, "Invites for Friday went out."),
+        ("4", 15, "Catering is booked for Friday."),
+        ("5", 20, "Parking passes are ordered."),
+    ] {
+        bead(&mut w, &said(id, minutes, text));
+    }
+    let report = handled(round(&mut w, &transport));
+    assert_eq!(
+        (report.second_read, report.new_beads, report.held),
+        (false, 3, 0)
+    );
+    assert!(matches!(round(&mut w, &transport), JudgeRound::Idle));
+
+    // Forty minutes on it still waits. After the hour it is made.
+    w.clock.advance_millis(40 * 60_000);
+    assert!(matches!(round(&mut w, &transport), JudgeRound::Idle));
+    w.clock.advance_millis(21 * 60_000);
+    let before = requests.lock().unwrap().len();
+    let report = handled(round(&mut w, &transport));
+    assert_eq!(
+        (
+            report.second_read,
+            report.new_beads,
+            report.window_beads,
+            report.chains
+        ),
+        (true, 1, 3, 1)
+    );
+    let check = requests.lock().unwrap()[before].clone();
+    let (listed, new) = shown(&check);
+    assert_eq!(new[0]["text"], "The launch moves to Friday.");
+    assert_eq!(
+        listed
+            .iter()
+            .map(|m| m["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "The launch is on Thursday.",
+            "Invites for Friday went out.",
+            "Catering is booked for Friday."
+        ]
+    );
+    // What followed is context: the check answers for it, and nothing
+    // comes of the answer.
+    assert_eq!(chain(&w).len(), 1);
+    assert!(held(&w).is_empty());
+}
+
+/// A recall by words of what the caller may read from `scopes`, or from
+/// every scope.
+fn recalled(w: &mut World, query: &str, follow: u32, scopes: Option<&[&str]>) -> RecallAnswer {
+    w.store
+        .recall(&RecallQuery {
+            query: query.into(),
+            scopes: match scopes {
+                None => ScopeGrants::All,
+                Some(scopes) => ScopeGrants::Only(scopes.iter().map(|s| s.to_string()).collect()),
+            },
+            limit: 10,
+            follow,
+            include_ended: false,
+            matching: RecallMatch::Any,
+            search: Search::Words,
+            meaning: MeaningLeg::Without(RecallMeaning::NotAsked),
+        })
+        .unwrap()
+}
+
+/// A bead of an answer: its text, how it came into the answer, whether it
+/// is current, and the arrows that wait on it as the text of the later
+/// bead and the arrow.
+type Told = (String, String, bool, Vec<(String, String)>);
+
+fn recalled_as(answer: &RecallAnswer) -> Vec<Told> {
+    let text =
+        |bead: &RecalledBead| -> String { bead.chunks.iter().map(|c| c.text.as_str()).collect() };
+    answer
+        .beads
+        .iter()
+        .map(|bead| {
+            let via = match &bead.via {
+                RecallVia::Match { .. } => "match".to_string(),
+                RecallVia::Successor { .. } => "successor".to_string(),
+                RecallVia::Linked { steps } => format!("linked {steps}"),
+            };
+            let waits = bead
+                .proposed
+                .iter()
+                .map(|p| {
+                    let from = answer
+                        .beads
+                        .iter()
+                        .find(|b| b.bead_id == p.from_bead)
+                        .map(text)
+                        .unwrap_or_else(|| "not in the answer".to_string());
+                    (from, p.arrow.as_str().to_string())
+                })
+                .collect();
+            (text(bead), via, bead.current, waits)
+        })
+        .collect()
+}
+
+#[test]
+fn recall_says_what_waits_for_its_check() {
+    // The check of an ending is made an hour after the statement. Until
+    // then nothing is ended, and an answer says what waits.
+    let mut w = judging("second_read = true\ncheck_after_ms = 3600000");
+    bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    bead(&mut w, &said("2", 5, "The export still takes three hours."));
+    bead(&mut w, &said("3", 9, "The launch moves to Friday."));
+    let transport = FnTransport(judge_saying(&[(
+        "moves to Friday",
+        "is on Thursday",
+        "repl",
+    )]));
+    assert_eq!(handled(round(&mut w, &transport)).held, 1);
+    assert!(matches!(round(&mut w, &transport), JudgeRound::Idle));
+
+    let thursday = || "The launch is on Thursday.".to_string();
+    let friday = || "The launch moves to Friday.".to_string();
+    let waits = || vec![(friday(), "repl".to_string())];
+
+    // Asked for what was said first: it is current, it says a later
+    // statement may have replaced it, and that statement is beside it.
+    let answer = recalled(&mut w, "Thursday", 1, None);
+    assert_eq!(
+        recalled_as(&answer),
+        [
+            (thursday(), "match".into(), true, waits()),
+            (friday(), "linked 1".into(), true, vec![]),
+        ]
+    );
+    // No arrow is written, so none is given.
+    assert!(answer.arrows.is_empty());
+    assert!(!answer.beads[0].disputed);
+
+    // With nothing followed the later statement is not brought in. The
+    // match still says that it waits, and on which bead.
+    let answer = recalled(&mut w, "Thursday", 0, None);
+    assert_eq!(answer.beads.len(), 1);
+    assert_eq!(answer.beads[0].proposed.len(), 1);
+    assert_eq!(answer.beads[0].proposed[0].arrow.as_str(), "repl");
+
+    // Asked for the later statement, the earlier one is beside it and says
+    // the same.
+    let answer = recalled(&mut w, "Friday", 1, None);
+    assert_eq!(
+        recalled_as(&answer),
+        [
+            (friday(), "match".into(), true, vec![]),
+            (thursday(), "linked 1".into(), true, waits()),
+        ]
+    );
+
+    // Both matched: each is listed once, as the match it is.
+    let answer = recalled(&mut w, "launch", 1, None);
+    assert_eq!(answer.beads.len(), 2);
+    assert!(
+        answer
+            .beads
+            .iter()
+            .all(|b| matches!(b.via, RecallVia::Match { .. }))
+    );
+
+    // The check is made and agrees. The arrow is written, and the answer
+    // is what it is for any ended bead: nothing waits.
+    w.clock.advance_millis(61 * 60_000);
+    assert_eq!(handled(round(&mut w, &transport)).chains, 1);
+    let answer = recalled(&mut w, "Thursday", 1, None);
+    assert_eq!(
+        recalled_as(&answer),
+        [(friday(), "successor".into(), true, vec![])]
+    );
+}
+
+#[test]
+fn what_a_check_drops_no_longer_waits_and_a_caller_sees_only_its_own_scopes() {
+    let mut w = judging("second_read = true\ncheck_after_ms = 3600000");
+    w.store.enroll_scope("beta", "w1").unwrap();
+    allow(&w, "beta");
+    bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    bead(
+        &mut w,
+        &said_in("beta", "2", 9, "The launch moves to Friday."),
+    );
+    // A first read that takes the later statement for a replacement, and a
+    // check that lets the earlier one stand.
+    let says = judge_saying(&[("moves to Friday", "is on Thursday", "repl")]);
+    let transport = FnTransport(move |request: &ModelRequest| {
+        if is_check(request) {
+            return checked(request, |_, _| "stands");
+        }
+        says(request)
+    });
+    assert_eq!(handled(round(&mut w, &transport)).held, 1);
+
+    // A caller that may read both scopes is told what waits.
+    let answer = recalled(&mut w, "Thursday", 1, None);
+    assert_eq!(answer.beads.len(), 2);
+    assert_eq!(answer.beads[0].proposed.len(), 1);
+    // One that may not read the later statement's scope is told nothing of
+    // it: not the statement, and not that one exists.
+    let answer = recalled(&mut w, "Thursday", 1, Some(&["acme"]));
+    assert_eq!(
+        recalled_as(&answer),
+        [(
+            "The launch is on Thursday.".to_string(),
+            "match".to_string(),
+            true,
+            vec![]
+        )]
+    );
+
+    // The check does not agree: nothing was ended, and nothing waits.
+    w.clock.advance_millis(61 * 60_000);
+    let report = handled(round(&mut w, &transport));
+    assert_eq!((report.second_read, report.chains), (true, 0));
+    let answer = recalled(&mut w, "Thursday", 1, None);
+    assert_eq!(
+        recalled_as(&answer),
+        [(
+            "The launch is on Thursday.".to_string(),
+            "match".to_string(),
+            true,
+            vec![]
+        )]
+    );
+}
+
+#[test]
+fn a_maintenance_pass_brings_checks_forward() {
+    let mut w = judging("second_read = true\ncheck_after_ms = 86400000");
+    w.store.create_workspace("w2").unwrap();
+    w.store.enroll_scope("beta", "w2").unwrap();
+    allow(&w, "beta");
+    bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    bead(&mut w, &said("2", 9, "The launch moves to Friday."));
+    bead(&mut w, &said_in("beta", "1", 0, "The offsite is in May."));
+    bead(
+        &mut w,
+        &said_in("beta", "2", 9, "The offsite moves to June."),
+    );
+    let says = judge_saying(&[
+        ("moves to Friday", "is on Thursday", "repl"),
+        ("moves to June", "is in May", "repl"),
+    ]);
+    let transport = FnTransport(says);
+    // One read in each workspace, and an arrow held in each.
+    assert_eq!(handled(round(&mut w, &transport)).held, 1);
+    assert_eq!(handled(round(&mut w, &transport)).held, 1);
+    assert!(matches!(round(&mut w, &transport), JudgeRound::Idle));
+    assert_eq!(held(&w).len(), 2);
+
+    // One workspace's checks are asked for. Only that one is made.
+    let now = w.clock.now();
+    assert_eq!(w.store.checks_due_now(Some("w2"), now).unwrap(), 1);
+    let report = handled(round(&mut w, &transport));
+    assert_eq!((report.second_read, report.chains), (true, 1));
+    assert!(matches!(round(&mut w, &transport), JudgeRound::Idle));
+    assert_eq!(
+        rows(&w, "SELECT workspace_id FROM core_memory.pending_chains"),
+        [row(&["w1"])]
+    );
+    // Asked again, nothing in that workspace waits. Asked of all, the
+    // other one's check comes forward.
+    assert_eq!(w.store.checks_due_now(Some("w2"), now).unwrap(), 0);
+    assert_eq!(w.store.checks_due_now(None, now).unwrap(), 1);
+    let report = handled(round(&mut w, &transport));
+    assert_eq!((report.second_read, report.chains), (true, 1));
+    assert!(held(&w).is_empty());
+    assert_eq!(w.store.checks_due_now(None, now).unwrap(), 0);
 }
 
 #[test]
@@ -2071,6 +2410,7 @@ fn a_call_that_fails_is_recorded_and_a_bead_the_judge_declines_alone_is_set_asid
         nothing(&ModelRequest {
             system: String::new(),
             user: r#"{"memories":[{"id":"N1"}],"new":["N1"]}"#.into(),
+            stable_cuts: Vec::new(),
             response_schema: Value::Null,
             enforce_schema: true,
             max_output_tokens: 0,
@@ -2139,6 +2479,7 @@ fn claim(w: &World, max_new: u32) -> JudgeClaim {
         max_attempts: 3,
         within_ms: 3_600_000,
         wait_for_reads_ms: None,
+        check_after_ms: 0,
     }
 }
 
@@ -2407,13 +2748,16 @@ fn the_window_is_the_nearest_beads_up_to_its_limits_and_open_disputes_come_first
         );
         handled(round(&mut w, &transport));
     }
-    // The last of them was shown three beads: both sides of the open
-    // contradiction, and of the rest only the nearest.
+    // The last of them was shown both sides of the open contradiction,
+    // and of the rest the nearest and the one before it. Three is the
+    // limit, and a window keeps its start: the read before this one opened
+    // with that one, so this one does too, one bead over.
     assert_eq!(
         listed(&requests),
         [
             "The launch is on Friday.",
             "Saturday, says ops.",
+            "Other business 2.",
             "Other business 3."
         ]
     );
@@ -2456,6 +2800,624 @@ fn the_window_is_the_nearest_beads_up_to_its_limits_and_open_disputes_come_first
         w.count("SELECT bytes_sent FROM core_memory.outbound_calls ORDER BY seq DESC LIMIT 1"),
         ("Other business 4.".len() + "One more.".len() + "And another.".len()) as i64
     );
+}
+
+#[test]
+fn a_window_keeps_its_start_until_it_has_grown_by_a_third_and_then_starts_again() {
+    // One new bead to a read and the six nearest shown: eight at most,
+    // while the window opens where the read before it opened.
+    let mut w = judging("max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0");
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    // What the reads since `from` were shown beside their new bead: the
+    // number of the first statement and how many.
+    let windows = |from: usize| -> Vec<(u32, usize)> {
+        requests.lock().unwrap()[from..]
+            .iter()
+            .map(|request| {
+                let (listed, _) = shown(request);
+                let first = listed[0]["text"].as_str().unwrap();
+                let first = first.trim_start_matches("Statement ").trim_end_matches('.');
+                (first.parse().unwrap(), listed.len())
+            })
+            .collect()
+    };
+    let say = |w: &mut World, n: u32, minutes: u32| {
+        bead(
+            w,
+            &said(&format!("m{n}"), minutes, &format!("Statement {n}.")),
+        );
+        handled(round(w, &transport));
+    };
+    for n in 0..14 {
+        say(&mut w, n, 10 + n);
+    }
+    assert_eq!(
+        windows(0),
+        [
+            // All there is, until there are six.
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (0, 4),
+            (0, 5),
+            (0, 6),
+            // Then two more, opening as before.
+            (0, 7),
+            (0, 8),
+            // A ninth has no room: the nearest six, and on from there.
+            (3, 6),
+            (3, 7),
+            (3, 8),
+            (6, 6),
+            (6, 7),
+        ]
+    );
+    // What a read says can be kept of its text opens the next read as it
+    // stood, while the window keeps its start, and not when it starts again.
+    {
+        let requests = requests.lock().unwrap();
+        let opens_the_next = |read: usize| {
+            let kept = *requests[read].stable_cuts.last().unwrap();
+            requests[read + 1]
+                .user
+                .starts_with(&requests[read].user[..kept])
+        };
+        assert!(requests[2].stable_cuts.is_empty());
+        for read in [3, 4, 5, 6, 8, 9, 11] {
+            assert!(opens_the_next(read), "read {read}");
+        }
+        for read in [7, 10] {
+            assert!(!opens_the_next(read), "read {read}");
+        }
+    }
+
+    // A statement written before them all, arriving late, is read with
+    // the six after it: there is no read it runs on from.
+    say(&mut w, 100, 0);
+    assert_eq!(windows(13), [(0, 6)]);
+    // The next one at the end starts again from the nearest six.
+    say(&mut w, 14, 24);
+    assert_eq!(windows(14), [(8, 6)]);
+    say(&mut w, 15, 25);
+    assert_eq!(windows(15), [(8, 7)]);
+
+    // A limit in bytes is never passed: a window it cuts short is the
+    // nearest beads that fit, read after read.
+    w.engine = common::engine_with(
+        &judge_config(
+            "second_read = false\nmax_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0\nmax_window_bytes = 40",
+            "",
+        ),
+        &w.clock,
+    );
+    say(&mut w, 16, 26);
+    say(&mut w, 17, 27);
+    assert_eq!(windows(16), [(13, 3), (14, 3)]);
+}
+
+/// Statements that share no word with each other or with the tests'
+/// statements about the exporter and about lunch.
+const OTHER_MATTERS: [&str; 8] = [
+    "The printer on floor two is broken.",
+    "Omar is away until Monday.",
+    "The garage door sticks in the cold.",
+    "Budget review moved to March.",
+    "Coffee beans arrive on Tuesday.",
+    "The lift is out of order again.",
+    "Parking permits renew in June.",
+    "Visitors wait at reception.",
+];
+
+#[test]
+fn a_read_is_shown_what_a_search_finds_further_back_beside_the_nearest() {
+    // One new bead to a read, the six nearest shown, and up to two that
+    // hold its words from further back.
+    let mut w = judging(
+        "max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0\nmax_found_beads = 2",
+    );
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let judge = judge_saying(&[("one file an hour", "one file a day", "repl")]);
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        judge(request)
+    });
+    let say = |w: &mut World, minutes: u32, text: &str| {
+        let bead = bead(w, &said(&format!("m{minutes}"), minutes, text));
+        (bead, handled(round(w, &transport)))
+    };
+    let (daily, _) = say(&mut w, 0, "The exporter writes one file a day.");
+    let (signed, _) = say(
+        &mut w,
+        1,
+        "Priya asked for the exporter's file to be signed.",
+    );
+    let (noon, _) = say(&mut w, 2, "Lunch is at noon.");
+    for (n, text) in OTHER_MATTERS.iter().take(7).enumerate() {
+        say(&mut w, 3 + n as u32, text);
+    }
+    // So far no read was shown anything from further back: a statement
+    // either had the others in its window or shared no word with them.
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| earlier(r).is_empty())
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.judge_reads WHERE found_beads <> '{}'"),
+        0
+    );
+
+    // A statement that takes up the first, ten statements on.
+    let (hourly, report) = say(&mut w, 10, "The exporter now writes one file an hour.");
+    let last = requests.lock().unwrap().last().unwrap().clone();
+    let (listed, new) = shown(&last);
+    let found = earlier(&last);
+    // The window is what it would be without the search: the nearest
+    // statements, none of them about the exporter.
+    assert!((6..=8).contains(&listed.len()), "{}", listed.len());
+    assert!(texts(&listed).iter().all(|text| !text.contains("exporter")));
+    // The two that hold its words are shown after, in the order of their
+    // times, under handles that follow the window's.
+    assert_eq!(
+        texts(&found),
+        [
+            "The exporter writes one file a day.",
+            "Priya asked for the exporter's file to be signed.",
+        ]
+    );
+    let handles: Vec<String> = found
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        handles,
+        [
+            format!("B{}", listed.len() + 1),
+            format!("B{}", listed.len() + 2)
+        ]
+    );
+    assert_eq!(new.len(), 1);
+    // The read counts them among what it showed, has a verdict for each,
+    // and what the judge said of one is written as of any other bead.
+    assert_eq!(
+        (
+            report.window_beads as usize,
+            report.found_beads,
+            report.verdicts as usize,
+            report.chains
+        ),
+        (listed.len() + 2, 2, listed.len() + 2, 1)
+    );
+    assert_eq!(
+        chain(&w),
+        [row(&[
+            "repl",
+            "The exporter now writes one file an hour.",
+            "The exporter writes one file a day."
+        ])]
+    );
+    // The read's row says which beads were chosen by time and which a
+    // search found, and its receipt names them all.
+    let uuids = |w: &World, sql: &str| -> Vec<BeadId> {
+        let row = w.db.connect().query_one(sql, &[]).unwrap();
+        row.get::<_, Vec<uuid::Uuid>>(0)
+            .into_iter()
+            .map(BeadId)
+            .collect()
+    };
+    const LAST: &str = "FROM core_memory.judge_reads ORDER BY seq DESC LIMIT 1";
+    assert_eq!(
+        uuids(&w, &format!("SELECT found_beads {LAST}")),
+        [daily, signed]
+    );
+    let window = uuids(&w, &format!("SELECT window_beads {LAST}"));
+    assert_eq!(window.len(), listed.len());
+    assert!(!window.contains(&daily) && !window.contains(&signed));
+    let sent = uuids(
+        &w,
+        "SELECT bead_ids FROM core_memory.outbound_calls ORDER BY permitted_at DESC, seq DESC LIMIT 1",
+    );
+    assert!(
+        [daily, signed, hourly]
+            .iter()
+            .all(|bead| sent.contains(bead))
+    );
+    assert_eq!(sent.len(), listed.len() + 3);
+
+    // The next statement is about something else, and the search finds
+    // other beads for it. The window opens as it did, byte for byte, up
+    // to where the read before said it could be kept.
+    say(&mut w, 11, "Lunch moves to one o'clock.");
+    let requests = requests.lock().unwrap();
+    let (before, next) = (&requests[requests.len() - 2], &requests[requests.len() - 1]);
+    let found = earlier(next);
+    assert_eq!(
+        texts(&found),
+        ["The exporter writes one file a day.", "Lunch is at noon."]
+    );
+    // A found bead is shown as one of the window is: the first is no
+    // longer current.
+    assert_eq!(found[0]["current"], json!(false));
+    assert_eq!(found[1].get("current"), None);
+    let kept = *before.stable_cuts.last().unwrap();
+    assert!(next.user.starts_with(&before.user[..kept]));
+    assert_eq!(
+        uuids(&w, &format!("SELECT found_beads {LAST}")),
+        [daily, noon]
+    );
+}
+
+#[test]
+fn with_no_found_beads_allowed_a_read_is_what_it_was() {
+    let mut w = judging(
+        "max_new_beads = 1\nmax_window_beads = 2\nmax_conflict_beads = 0\nmax_found_beads = 0",
+    );
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    for n in 0..6 {
+        bead(
+            &mut w,
+            &said(&format!("m{n}"), n, "The exporter writes one file a day."),
+        );
+        handled(round(&mut w, &transport));
+    }
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(requests.iter().all(|r| earlier(r).is_empty()));
+    assert!(requests.iter().all(|r| !r.user.contains("\"earlier\"")));
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.judge_reads WHERE found_beads <> '{}'"),
+        0
+    );
+}
+
+#[test]
+fn a_repair_is_shown_the_found_beads_of_the_call_it_repairs() {
+    let mut w = judging(
+        "max_new_beads = 1\nmax_window_beads = 2\nmax_conflict_beads = 0\nmax_found_beads = 2",
+    );
+    let quiet = FnTransport(nothing);
+    bead(
+        &mut w,
+        &said("m0", 0, "The exporter writes one file a day."),
+    );
+    handled(round(&mut w, &quiet));
+    for (n, text) in OTHER_MATTERS.iter().take(4).enumerate() {
+        bead(&mut w, &said(&format!("o{n}"), 1 + n as u32, text));
+        handled(round(&mut w, &quiet));
+    }
+    bead(
+        &mut w,
+        &said("m9", 9, "The exporter now writes one file an hour."),
+    );
+    // The first reply names a memory that was not shown; the second is
+    // the repair's.
+    let transport = ScriptedTransport::new(vec![
+        answer(json!({"new": [
+            {"id": "N1", "related": [{"to": "B9", "arrow": "see"}], "unsure": []}
+        ], "names": []})),
+        answer(json!({"new": [
+            {"id": "N1", "related": [{"to": "B3", "arrow": "repl"}], "unsure": []}
+        ], "names": []})),
+    ]);
+    let report = handled(round(&mut w, &transport));
+    assert_eq!((report.calls, report.judged, report.problem), (2, 1, None));
+    let requests = transport.requests();
+    // The repair opens with the first call's text, found bead and all.
+    assert_eq!(
+        texts(&earlier(&requests[0])),
+        ["The exporter writes one file a day."]
+    );
+    assert_eq!(earlier(&requests[0])[0]["id"], json!("B3"));
+    assert!(requests[1].user.starts_with(&requests[0].user));
+    assert_eq!(
+        chain(&w),
+        [row(&[
+            "repl",
+            "The exporter now writes one file an hour.",
+            "The exporter writes one file a day."
+        ])]
+    );
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT cardinality(window_beads)::text, cardinality(found_beads)::text
+               FROM core_memory.judge_reads ORDER BY seq DESC LIMIT 1"
+        ),
+        [row(&["2", "1"])]
+    );
+}
+
+#[test]
+fn a_check_is_shown_the_found_beads_that_lay_between() {
+    // A statement ends one from far back, which only a search showed it.
+    // The check of that arrow is shown what the first read showed between
+    // the two: the other bead the search found, and its window.
+    let mut w = judging(
+        "second_read = true\nmax_new_beads = 1\nmax_window_beads = 2\nmax_conflict_beads = 0\nmax_found_beads = 2",
+    );
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let judge = judge_saying(&[("one file an hour", "one file a day", "repl")]);
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        judge(request)
+    });
+    let say = |w: &mut World, minutes: u32, text: &str| {
+        bead(w, &said(&format!("m{minutes}"), minutes, text));
+        handled(round(w, &transport))
+    };
+    say(&mut w, 1, "The exporter writes one file a day.");
+    say(
+        &mut w,
+        2,
+        "Priya asked for the exporter's file to be signed.",
+    );
+    for (n, text) in OTHER_MATTERS.iter().take(4).enumerate() {
+        say(&mut w, 3 + n as u32, text);
+    }
+    let first = say(&mut w, 9, "The exporter now writes one file an hour.");
+    assert_eq!((first.held, first.chains), (1, 0));
+    let read = requests.lock().unwrap().last().unwrap().clone();
+    assert_eq!(earlier(&read).len(), 2);
+    let (window, _) = shown(&read);
+
+    let second = handled(round(&mut w, &transport));
+    assert_eq!((second.second_read, second.chains), (true, 1));
+    let check = requests.lock().unwrap().last().unwrap().clone();
+    assert!(is_check(&check));
+    let (beside, _) = shown(&check);
+    // The statement it would end, the other found bead, which came after
+    // it, and the window.
+    let mut expected = vec![
+        "The exporter writes one file a day.".to_string(),
+        "Priya asked for the exporter's file to be signed.".to_string(),
+    ];
+    expected.extend(texts(&window));
+    assert_eq!(texts(&beside), expected);
+    assert!(earlier(&check).is_empty());
+}
+
+/// A request for a permit whose window is the two nearest beads, with
+/// `found` offered beside them.
+fn permit_with_found<'a>(
+    mut request: JudgePermitRequest<'a>,
+    found: &'a [BeadId],
+    max_found: u32,
+    max_bytes: u64,
+) -> JudgePermitRequest<'a> {
+    request.window = WindowOf::Near {
+        within_ms: Some(3_600_000),
+        max_beads: 2,
+        spare_beads: 0,
+        max_bytes,
+        conflict_beads: 0,
+        found,
+        max_found,
+    };
+    request
+}
+
+#[test]
+fn a_bead_a_search_offers_is_shown_only_where_a_bead_of_the_window_would_be() {
+    // Stored before there was a judge, so that none waits to be judged.
+    let mut w = World::new();
+    w.store.enroll_scope("gamma", "w1").unwrap();
+    let too_old = bead(
+        &mut w,
+        &said_at("old", "2026-10-26T09:00:00Z", "Too long ago."),
+    );
+    let far = bead(&mut w, &said("1", 0, "Far back."));
+    let far_too = bead(&mut w, &said("2", 1, "Far back too."));
+    let paused = bead(&mut w, &said_in("gamma", "1", 2, "Paused."));
+    let long = bead(
+        &mut w,
+        &said("3", 3, "A far longer statement than the others here."),
+    );
+    let near = bead(&mut w, &said("4", 50, "Near."));
+    let nearer = bead(&mut w, &said("5", 51, "Nearer."));
+    let new = bead(&mut w, &said("6", 52, "New."));
+    let later = bead(&mut w, &said("7", 58, "Later."));
+    w.engine = common::engine_with(&judge_config("second_read = false", ""), &w.clock);
+    allow(&w, "acme");
+    allow(&w, "gamma");
+    w.store
+        .set_scope_state("gamma", core_memory_core::store::ScopeState::Paused)
+        .unwrap();
+    // Stored now that there is a judge: it waits for its own read.
+    let waiting = bead(&mut w, &said("8", 4, "Waits to be judged."));
+    let reader = w.engine.judge().unwrap().reader_ref.clone();
+    let asked = [new];
+    let permitted = |w: &mut World, found: &[BeadId], max_found: u32, max_bytes: u64| {
+        let request = permit_request(w.clock.now(), &reader, &asked, &some_cost);
+        let request = permit_with_found(request, found, max_found, max_bytes);
+        let JudgePermit::Granted { shown, .. } = w.store.permit_judgment(&request).unwrap() else {
+            panic!("not permitted");
+        };
+        let ids = |beads: &[core_memory_core::store::ShownBead]| -> Vec<BeadId> {
+            beads.iter().map(|bead| bead.bead_id).collect()
+        };
+        let (by_time, found) = shown.by_time_and_found();
+        (ids(by_time), ids(found))
+    };
+
+    // Offered every kind. The window is the two nearest whatever is
+    // offered. Of the offered, those shown are from before the new bead,
+    // within reach, of a scope that allows it, not waiting, and not in
+    // the window already: in the order of their times.
+    let offered = [
+        nearer, later, paused, waiting, too_old, new, far_too, far, far_too,
+    ];
+    assert_eq!(
+        permitted(&mut w, &offered, 8, 10_000),
+        (vec![near, nearer], vec![far, far_too])
+    );
+    // No more than are allowed, the best first.
+    assert_eq!(
+        permitted(&mut w, &offered, 1, 10_000),
+        (vec![near, nearer], vec![far_too])
+    );
+    assert_eq!(
+        permitted(&mut w, &offered, 0, 10_000),
+        (vec![near, nearer], vec![])
+    );
+    // And no more than fit beside the window: one too long is passed
+    // over, and a shorter one after it is shown. The window's twelve
+    // bytes and nine more.
+    let offered = [long, far_too, far];
+    assert_eq!(
+        permitted(&mut w, &offered, 8, 21),
+        (vec![near, nearer], vec![far])
+    );
+    // Nothing found takes the place of a bead of the window.
+    assert_eq!(
+        permitted(&mut w, &offered, 8, 12),
+        (vec![near, nearer], vec![])
+    );
+}
+
+#[test]
+fn a_search_for_a_read_looks_further_back_than_its_window_and_only_where_a_judge_may() {
+    let mut w = World::new();
+    w.store.enroll_scope("beta", "w1").unwrap();
+    w.store.enroll_scope("gamma", "w1").unwrap();
+    w.store.create_workspace("w2").unwrap();
+    w.store.enroll_scope("elsewhere", "w2").unwrap();
+    for scope in ["acme", "gamma", "elsewhere"] {
+        allow(&w, scope);
+    }
+    let daily = bead(&mut w, &said("1", 0, "The exporter writes one file a day."));
+    // Scopes a judge may not be shown, and another workspace's.
+    bead(
+        &mut w,
+        &said_in("beta", "1", 1, "The exporter writes one file a week."),
+    );
+    bead(
+        &mut w,
+        &said_in("gamma", "1", 2, "The exporter writes one file a month."),
+    );
+    bead(
+        &mut w,
+        &said_in("elsewhere", "1", 3, "The exporter writes one file a year."),
+    );
+    w.store
+        .set_scope_state("gamma", core_memory_core::store::ScopeState::Paused)
+        .unwrap();
+    let signed = bead(
+        &mut w,
+        &said("2", 4, "Priya asked for the exporter's file to be signed."),
+    );
+    let noon = bead(&mut w, &said("3", 5, "Lunch is at noon."));
+    bead(&mut w, &said("4", 6, OTHER_MATTERS[0]));
+    // The two nearest the new ones: a window shows them.
+    bead(&mut w, &said("5", 7, "The exporter file is ready."));
+    bead(&mut w, &said("6", 8, OTHER_MATTERS[1]));
+    let hourly = bead(
+        &mut w,
+        &said("7", 9, "The exporter now writes one file an hour."),
+    );
+    let lunch = bead(&mut w, &said("8", 10, "Lunch moves to one o'clock."));
+    let silent = bead(&mut w, &said("9", 11, "Hmm, zzyzx."));
+
+    let find = |w: &mut World, new: &[BeadId], beyond, within_ms, per_bead, limit| {
+        w.store
+            .find_for_judgment(&JudgeFind {
+                workspace: "w1",
+                new,
+                destination: DESTINATION,
+                beyond,
+                within_ms,
+                per_bead,
+                limit,
+            })
+            .unwrap()
+    };
+    // The best for each new bead, the new beads in the order of their
+    // times however they were named, then the next best for each. Only
+    // from before the two nearest, and only where the judge may read.
+    let new = [silent, lunch, hourly];
+    assert_eq!(find(&mut w, &new, 2, None, 2, 12), [daily, noon, signed]);
+    assert_eq!(find(&mut w, &new, 2, None, 1, 12), [daily, noon]);
+    assert_eq!(find(&mut w, &new, 2, None, 2, 2), [daily, noon]);
+    assert_eq!(find(&mut w, &new, 2, None, 2, 0), []);
+    // No further back than a window with a limit in time reaches: five
+    // minutes before the first of the new ones.
+    assert_eq!(find(&mut w, &new, 2, Some(300_000), 2, 12), [signed, noon]);
+    // With nothing beyond the nearest beads there is nothing to find.
+    // Eight beads of the workspace came before the first new one.
+    assert_eq!(find(&mut w, &new, 8, None, 2, 12), []);
+    assert_eq!(find(&mut w, &new, 7, None, 2, 12), [daily]);
+    // A new bead with no word any other holds finds nothing, and one of
+    // another workspace is not searched for.
+    assert_eq!(find(&mut w, &[silent], 0, None, 2, 12), []);
+    let mut other = w.store.find_for_judgment(&JudgeFind {
+        workspace: "w2",
+        new: &[hourly],
+        destination: DESTINATION,
+        beyond: 0,
+        within_ms: None,
+        per_bead: 2,
+        limit: 12,
+    });
+    assert_eq!(other.as_mut().unwrap().len(), 0);
+}
+
+#[test]
+fn version_8_adds_what_a_search_found_to_a_judges_read_and_nothing_else_a_host_sees() {
+    let db = core_memory_store_postgres::testing::TestDb::create_at(7);
+    let mut client = db.connect();
+    let names: Vec<String> = client
+        .query(
+            "SELECT c.relname::text FROM pg_catalog.pg_class AS c
+              WHERE c.relnamespace = 'core_memory'::regnamespace AND c.relkind IN ('r', 'v')
+             UNION
+             SELECT p.proname::text FROM pg_catalog.pg_proc AS p
+              WHERE p.pronamespace = 'core_memory'::regnamespace",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let before = common::fingerprint(&mut client, &names);
+    db.migrate();
+    let after = common::fingerprint(&mut client, &names);
+    let named = |lines: Vec<&String>| -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| line.split(' ').take(3).collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    // Nothing that was there has changed, and one column is new. That it
+    // is never null is part of the column, and PostgreSQL 18 lists it as
+    // a rule of its own as well.
+    assert_eq!(
+        named(before.iter().filter(|line| !after.contains(line)).collect()),
+        Vec::<String>::new()
+    );
+    let added: Vec<String> = named(after.iter().filter(|line| !before.contains(line)).collect())
+        .into_iter()
+        .filter(|line| line != "constraint judge_reads judge_reads_found_beads_not_null")
+        .collect();
+    assert_eq!(added, ["column judge_reads.found_beads uuid[]"]);
+    let never_null: bool = client
+        .query_one(
+            "SELECT a.attnotnull FROM pg_catalog.pg_attribute AS a
+              WHERE a.attrelid = 'core_memory.judge_reads'::regclass
+                AND a.attname = 'found_beads'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(never_null);
 }
 
 /// `event` with its source naming the event `of` as what it is a revision
@@ -2624,10 +3586,14 @@ fn what_a_source_names_is_shown_however_far_back_and_ahead_of_the_nearest() {
     let (listed, _) = last(&requests);
     let listed = texts(&listed);
     assert_eq!(
-        listed.iter().filter(|t| *t == "Other business 3.").count(),
-        1
+        listed,
+        [
+            "Other business 2.",
+            "Other business 3.",
+            "QA report: Verdict: pass.",
+            "Go with eu-west-1."
+        ]
     );
-    assert_eq!(listed.len(), 3);
 
     // An erased event is not shown, however it is named.
     erase(&w, question);
@@ -2872,8 +3838,11 @@ fn permit_request<'a>(
         window: WindowOf::Near {
             within_ms: Some(3_600_000),
             max_beads: 10,
+            spare_beads: 0,
             max_bytes: 10_000,
             conflict_beads: 0,
+            found: &[],
+            max_found: 0,
         },
         destination: DESTINATION,
         reader,
@@ -2937,6 +3906,7 @@ fn judging_waits_for_a_migration_holding_nothing_else() {
         reader: &reader,
         work: &[],
         at: w.clock.now(),
+        check_not_before: w.clock.now(),
     };
     let finished = behind_a_migration(db, "finish_judgment", || store.finish_judgment(&finish));
     assert_eq!(finished.unwrap().verdicts, 0);
@@ -3040,14 +4010,20 @@ fn a_permit_decides_bead_by_bead_and_says_what_it_withheld() {
     let asked = [ours];
     let these = [also_ours, unconsenting, paused, erased, foreign];
     let mut request = permit_request(w.clock.now(), &reader, &asked, &some_cost);
-    request.window = WindowOf::These(&these);
+    request.window = WindowOf::These {
+        beads: &these,
+        found: 0,
+    };
     assert_eq!(
         w.store.permit_judgment(&request).unwrap(),
         JudgePermit::NothingToJudge(withheld_ones.to_vec())
     );
     let these = [also_ours];
     let mut request = permit_request(w.clock.now(), &reader, &asked, &some_cost);
-    request.window = WindowOf::These(&these);
+    request.window = WindowOf::These {
+        beads: &these,
+        found: 0,
+    };
     let JudgePermit::Granted { shown, .. } = w.store.permit_judgment(&request).unwrap() else {
         panic!("not permitted");
     };
@@ -3110,6 +4086,7 @@ fn the_end_of_a_judges_call_is_recorded_once() {
         reader: &reader,
         work: &[],
         at: w.clock.now(),
+        check_not_before: w.clock.now(),
     };
     // A caller whose answer was lost on the way back asks again. Nothing
     // is stored twice, and it is told what was stored.
@@ -3969,6 +4946,7 @@ fn a_reply_that_comes_after_its_lease_ran_out_stores_nothing_for_work_another_wo
                 reader: &reader,
                 work: &[],
                 at: w.clock.now(),
+                check_not_before: w.clock.now(),
             })
             .unwrap()
     };
@@ -4027,7 +5005,10 @@ fn a_late_second_read_settles_no_arrow_it_did_not_read() {
     let a_new = [s];
     let mut request = permit_request(w.clock.now(), &reader, &a_new, &some_cost);
     request.purpose = Purpose::SecondRead;
-    request.window = WindowOf::These(heads);
+    request.window = WindowOf::These {
+        beads: heads,
+        found: 0,
+    };
     let JudgePermit::Granted {
         call_id: a_call,
         shown: a_shown,
@@ -4079,6 +5060,7 @@ fn a_late_second_read_settles_no_arrow_it_did_not_read() {
             reader: &reader,
             work: &[],
             at: w.clock.now(),
+            check_not_before: w.clock.now(),
         })
         .unwrap();
     assert_eq!((a_finished.verdicts, a_finished.chains), (0, 0));
@@ -4697,7 +5679,7 @@ fn version_7_changes_the_rules_of_held_arrows_and_nothing_else_a_host_sees() {
     let before = common::fingerprint(&mut client, &names);
     assert!(before.len() > 200, "{}", before.len());
 
-    db.migrate();
+    core_memory_store_postgres::testing::migrate_to(&mut client, 7);
 
     // No table, view or function is added, and every column, right, view
     // and function is as it was. What changes are four rules, each named:

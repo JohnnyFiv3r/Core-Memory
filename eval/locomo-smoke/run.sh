@@ -137,6 +137,24 @@ set MODELS_CA_FILE to the certificate authority of the proxy or gateway that re-
     fi
     break
   fi
+  # An arrow that would end a memory is held, and its check waits a day so
+  # that it can be shown what was said next. This run is its own
+  # maintenance pass: once nothing else is left for the judge, it asks for
+  # the checks, and the next round makes them.
+  if [ "$calls" -eq 0 ]; then
+    checks=$(cm read status | python3 -I -c '
+import json, sys
+work = {}
+for line in sys.stdin:
+    if line.strip():
+        row = json.loads(line); work[row.get("work")] = row
+judge = work.get("judge", {}); held = work.get("second_read", {})
+waiting = held.get("ready", 0) and not (judge.get("ready", 0) or judge.get("leased", 0))
+print(1 if waiting else 0)')
+    if [ "$checks" -eq 1 ] && [ "$(cm read checks | python3 -I -c 'import json, sys; print(json.loads(sys.stdin.readline())["checks_due"])')" -gt 0 ]; then
+      continue
+    fi
+  fi
   if [ "$calls" -eq 0 ]; then
     quiet=$((quiet + 1))
   else

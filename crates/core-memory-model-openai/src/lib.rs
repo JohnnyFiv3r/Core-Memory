@@ -221,6 +221,7 @@ mod tests {
         ModelRequest {
             system: "classify".into(),
             user: "{\"chunks\": []}".into(),
+            stable_cuts: Vec::new(),
             response_schema: json!({"type": "object"}),
             enforce_schema: true,
             max_output_tokens: 1024,

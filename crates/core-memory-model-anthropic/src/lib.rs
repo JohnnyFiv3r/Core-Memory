@@ -136,7 +136,7 @@ impl AnthropicTransport {
                 "text": request.system,
                 "cache_control": {"type": "ephemeral"},
             }],
-            "messages": [{"role": "user", "content": request.user}],
+            "messages": [{"role": "user", "content": user_content(request)}],
         });
         if !output_config.is_empty() {
             body["output_config"] = Value::Object(output_config);
@@ -146,6 +146,33 @@ impl AnthropicTransport {
         }
         body
     }
+}
+
+/// The user message: its text whole, or the same text in pieces where the
+/// request says the start of it will come again. The pieces end at the
+/// request's cuts and the last of them is marked, so the provider keeps
+/// what it has read up to there and charges a fraction for it the next
+/// time. It finds what it kept only at a piece's end, a bounded number of
+/// pieces back, which is why the earlier cuts are made too. A cut that
+/// cannot be made, out of order, outside the text or inside a character,
+/// is left out: the text is sent in full either way.
+fn user_content(request: &ModelRequest) -> Value {
+    let text = request.user.as_str();
+    let mut pieces = Vec::new();
+    let mut from = 0;
+    for &cut in &request.stable_cuts {
+        if cut <= from || cut >= text.len() || !text.is_char_boundary(cut) {
+            continue;
+        }
+        pieces.push(json!({"type": "text", "text": &text[from..cut]}));
+        from = cut;
+    }
+    let Some(last) = pieces.last_mut() else {
+        return json!(text);
+    };
+    last["cache_control"] = json!({"type": "ephemeral"});
+    pieces.push(json!({"type": "text", "text": &text[from..]}));
+    Value::Array(pieces)
 }
 
 /// Keywords the API's structured outputs do not take: bounds on a number,
@@ -301,6 +328,7 @@ mod tests {
         ModelRequest {
             system: "classify".into(),
             user: "{\"chunks\": []}".into(),
+            stable_cuts: Vec::new(),
             response_schema: json!({"type": "object", "additionalProperties": false, "properties": {}}),
             enforce_schema: true,
             max_output_tokens: 4096,
@@ -348,6 +376,49 @@ mod tests {
         );
         assert!(sent.get("temperature").is_none());
         assert!(sent.get("fallbacks").is_none());
+    }
+
+    #[test]
+    fn text_that_comes_again_is_cut_and_its_end_is_marked() {
+        let mut request = request();
+        request.user = "one,\ntwo,\nthree,\nnew".into();
+        request.stable_cuts = vec![5, 10];
+        let body = AnthropicTransport::body(&binding("http://127.0.0.1:1"), &request);
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": "one,\n"},
+                {"type": "text", "text": "two,\n", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "three,\nnew"},
+            ])
+        );
+        // The pieces are the text, whole and in order.
+        let sent: String = body["messages"][0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|piece| piece["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(sent, request.user);
+    }
+
+    #[test]
+    fn a_cut_that_cannot_be_made_is_left_out() {
+        let mut request = request();
+        request.user = "é,\nnew".into();
+        // Inside a character, out of order, at the end and past it.
+        request.stable_cuts = vec![1, 4, 3, 7, 99];
+        let body = AnthropicTransport::body(&binding("http://127.0.0.1:1"), &request);
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": "é,\n", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "new"},
+            ])
+        );
+        request.stable_cuts = vec![0, 99];
+        let body = AnthropicTransport::body(&binding("http://127.0.0.1:1"), &request);
+        assert_eq!(body["messages"][0]["content"], json!("é,\nnew"));
     }
 
     #[test]

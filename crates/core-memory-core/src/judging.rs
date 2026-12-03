@@ -26,15 +26,29 @@ use crate::model::{BindingConfig, ModelRequest, ModelTransport, Usage};
 use crate::read::repair;
 use crate::reader::{DEFER_MS, Failure, LEASE_MARGIN_MS, asked_again, counted, failure};
 use crate::store::{
-    CallResult, HeldArrows, JudgeBatch, JudgeClaim, JudgePermit, JudgePermitRequest, JudgeSettle,
-    JudgeWork, JudgmentFinish, JudgmentFinished, JudgmentWrite, LeasedBead, Purpose, Sending,
-    Shown, Store, WindowOf, Withheld, WorkItem, WorkNext, WorkUpdate, tokens_in,
+    CallResult, HeldArrows, JudgeBatch, JudgeClaim, JudgeFind, JudgePermit, JudgePermitRequest,
+    JudgeSettle, JudgeWork, JudgmentFinish, JudgmentFinished, JudgmentWrite, LeasedBead, Purpose,
+    Sending, Shown, Store, WindowOf, Withheld, WorkItem, WorkNext, WorkUpdate, tokens_in,
 };
 
 /// How far apart in time the new beads of one read may lie when the window
 /// has no limit in time: half of seven days, as it was while seven days was
 /// the window. Beads further apart are read in turn.
 const READ_TOGETHER_WITHIN_MS: u64 = 302_400_000;
+
+/// What part of `max_window_beads` a window may grow by while it keeps its
+/// start: a third. A window that slid by every new bead would open
+/// differently at every read, and a provider that keeps what it was sent
+/// would be paid for all of it each time. Kept in place, it is paid for
+/// once, and starts again only when it has grown by this much.
+const SPARE_PART: u32 = 3;
+
+/// How many beads a search looks for, further back than the window, for
+/// each new bead. On the one log this was measured on, the best two for
+/// each held every far statement that a new one took up, and the best one
+/// alone missed some. Each one more is a bead that only looks alike, read
+/// on every read.
+const FOUND_PER_NEW: u32 = 2;
 
 /// A judge ready to run: its settings and its binding, validated.
 #[derive(Debug, Clone)]
@@ -82,6 +96,12 @@ impl CompiledJudge {
         )?;
         within("max_window_bytes", settings.max_window_bytes, 1, 16 << 20)?;
         within(
+            "max_found_beads",
+            u64::from(settings.max_found_beads),
+            0,
+            64,
+        )?;
+        within(
             "max_conflict_beads",
             u64::from(settings.max_conflict_beads),
             0,
@@ -92,6 +112,18 @@ impl CompiledJudge {
         if let Some(window_ms) = settings.window_ms {
             within("window_ms", window_ms, 1, 366 * 86_400_000)?;
         }
+        within(
+            "check_after_ms",
+            settings.check_after_ms,
+            0,
+            366 * 86_400_000,
+        )?;
+        within(
+            "max_check_later_beads",
+            u64::from(settings.max_check_later_beads),
+            0,
+            100,
+        )?;
         if settings.max_attempts == 0 {
             return Err(ConfigError::new("judge.max_attempts must be 1 or more"));
         }
@@ -139,6 +171,9 @@ pub struct JudgeReport {
     pub new_beads: u32,
     /// Beads shown beside them.
     pub window_beads: u32,
+    /// Of those, the beads a search found from further back than the
+    /// window.
+    pub found_beads: u32,
     /// New beads whose judgment was stored.
     pub judged: u32,
     pub verdicts: u32,
@@ -324,6 +359,7 @@ impl Engine {
                 .reader
                 .as_ref()
                 .map(|_| judge.settings.max_wait_for_reads_ms),
+            check_after_ms: judge.settings.check_after_ms,
         };
         let Some(batch) = store.claim_judgment(&claim)? else {
             return Ok(JudgeRound::Idle);
@@ -387,13 +423,40 @@ impl Engine {
             None => validate(reply, shown, names).map(Said::Read),
         };
         let held_beads = reading.held.map(HeldArrows::beads).unwrap_or_default();
+        // What a search finds for the new beads, further back than the
+        // window reaches. It is looked for before the permit, which holds
+        // the workspace while it decides: a search may take a while, and
+        // nothing waits on it. A search that ran out of time found nothing,
+        // and the read goes ahead without it.
+        let found = match reading.held {
+            None if settings.max_found_beads > 0 => {
+                let find = JudgeFind {
+                    workspace: &reading.batch.workspace,
+                    new: &new,
+                    destination: &judge.destination,
+                    beyond: settings.max_window_beads,
+                    within_ms: settings.window_ms,
+                    per_bead: FOUND_PER_NEW,
+                    limit: settings.max_found_beads,
+                };
+                // It writes nothing, so it may be asked again.
+                asked_again(|| store.find_for_judgment(&find))?
+            }
+            _ => Vec::new(),
+        };
         let window = match reading.held {
-            Some(_) => WindowOf::Held(&held_beads),
+            Some(_) => WindowOf::Held {
+                about: &held_beads,
+                later: settings.max_check_later_beads,
+            },
             None => WindowOf::Near {
                 within_ms: settings.window_ms,
                 max_beads: settings.max_window_beads,
+                spare_beads: settings.max_window_beads / SPARE_PART,
                 max_bytes: settings.max_window_bytes,
                 conflict_beads: settings.max_conflict_beads,
+                found: &found,
+                max_found: settings.max_found_beads,
             },
         };
 
@@ -426,6 +489,7 @@ impl Engine {
             refused => return self.put_off(store, reading, &refused, &new, false, report),
         };
         report.window_beads = shown.window.len() as u32;
+        report.found_beads = shown.found as u32;
         // New beads that may not be shown are settled with the first call.
         let mut aside: Vec<WorkUpdate> = not_shown
             .iter()
@@ -501,7 +565,10 @@ impl Engine {
             purpose: reading.purpose,
             new: &shown_new,
             // The same beads again, and no others.
-            window: WindowOf::These(&shown_window),
+            window: WindowOf::These {
+                beads: &shown_window,
+                found: shown.found,
+            },
             destination: &judge.destination,
             reader: &judge.reader_ref,
             attempt: 2,
@@ -789,6 +856,7 @@ impl Engine {
         reading: &Reading<'_>,
         ended: Ended<'_>,
     ) -> Result<JudgmentFinished, EngineError> {
+        let at = self.clock.now().truncated_to_micros();
         let finish = JudgmentFinish {
             call_id: ended.call_id,
             workspace: &reading.batch.workspace,
@@ -799,7 +867,8 @@ impl Engine {
             settles: ended.settles,
             reader: &reading.judge.reader_ref,
             work: &ended.work,
-            at: self.clock.now().truncated_to_micros(),
+            at,
+            check_not_before: at.plus_millis(reading.judge.settings.check_after_ms),
         };
         // The store records the end of a call once, so a store that is
         // busy for a moment can be asked again.
@@ -872,6 +941,14 @@ max_output_tokens = 2000
             ),
             ("max_window_bytes = 0", "judge.max_window_bytes"),
             ("window_ms = 0", "judge.window_ms"),
+            (
+                "check_after_ms = 31622400001",
+                "judge.check_after_ms must be 0 to 31622400000",
+            ),
+            (
+                "max_check_later_beads = 101",
+                "judge.max_check_later_beads must be 0 to 100",
+            ),
             (
                 "max_conflict_beads = 49",
                 "judge.max_conflict_beads must be 0 to 48",
