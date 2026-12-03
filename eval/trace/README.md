@@ -9,6 +9,10 @@ This test asks whether they do, and whether what can be done with no judge
 would have done as well. It makes no model call and needs no database: it
 reads the export of a store a judge has already read.
 
+A second script beside it does call a model. It asks what a judge finds
+when it may search older memory for what led to a statement:
+[a judge that searches](#a-judge-that-searches).
+
 ## What it asks
 
 A history is counted first pair by pair: a later statement that changes,
@@ -137,6 +141,90 @@ pair further apart than that is one no single read was shown together.
 python3 -I eval/trace/test_recover.py     # its own checks, on a synthetic export
 ```
 
+## A judge that searches
+
+A judge relates what it is shown together, and it is shown what is near.
+What led to a statement may lie further back than that, and seldom in the
+same words, so one search by the statement's words does not reach it
+either. `explore.py` asks what a judge finds when it looks for itself.
+
+For the later statement of every pair more than a window apart, a model is
+shown that statement and the five before it, and may search everything
+older a set number of times. It is held to looking for causes, by the arrow
+it would write:
+
+- **It must search.** It may write an arrow only to a statement a search of
+  its own returned. An answer with no search behind it is asked for once
+  more, and a judge that still has not searched has written nothing.
+- **Each search is for one arrow.** A search takes the arrow the judge is
+  looking to write and the earlier statement it supposes is at the other
+  end of it, written out as its speaker would have said it then. For "the
+  server is on a larger machine now", a `cause-by` search is "the nightly
+  job ran out of memory again". The supposed statement's words are what is
+  searched by, with the word ranking `recover.py` uses.
+- **Only six arrows can be written**, those by which an earlier statement
+  leads to a later one, named from the later statement's side: `cause-by`,
+  `result-of`, `enabled-by`, `implem`, `repl` and `withdraws`
+  ([the arrows](../../docs/architecture.md#the-arrows)). A statement that
+  is only about the same subject has no arrow it could be given.
+
+What is searched is the export's statements more than a window before the
+new one, with those of every `--also` file: events, as `core-memory ingest`
+takes them, of material that has nothing to do with the export, to stand
+for a store of real size. An arrow to one of those is a wrong arrow, and so
+is one to a control's earlier statement.
+
+With an Anthropic API key in `CORE_MEMORY_ANTHROPIC_KEY` and the SDK
+installed (`pip install anthropic`), on the working log with the hard cases
+as the unrelated material:
+
+```bash
+python3 -I eval/adversarial/cases_to_events.py eval/adversarial/cases.toml cases cases-events.jsonl
+python3 -I eval/trace/explore.py export.jsonl --journal eval/trace/journal.toml \
+    --model claude-sonnet-5-5 --also cases-events.jsonl --out details.jsonl
+```
+
+Only the export's statements are used, so no judge need have read the
+store. `--cases` and `--pairs` are as for `recover.py`.
+
+The report sets the judge beside one search by the new statement's own
+words, allowed as many statements as the judge saw. It counts the earlier
+statements each brought up and those the judge gave an arrow, by which
+arrow; the arrows to controls and to `--also`; the searches made for each
+arrow; what the judge ended of what a history undid; and the calls and
+tokens it took. Only IDs and counts are printed. `--out` keeps each
+statement's searches and reply, and those repeat words of the source: keep
+that file where the export is kept.
+
+An arrow to a statement the pairs do not name with it is listed and not
+judged. The pairs say what their writer knew of, and a statement can follow
+from more than one.
+
+A pair of `--pairs` may carry a `"label"`, your own word for the kind of
+history it is, and histories are then counted by label as well:
+
+```json
+[{"id": "lease", "earlier": "msg-104", "later": "msg-311", "label": "outcome"}]
+```
+
+That matters on real talk, where much of what recurs is a thing said again
+or enlarged on. None of the six arrows is for that, and a judge held to
+causes is right to leave it.
+
+`--searches 6` and `--results 8` set how many searches a statement is
+allowed and how many statements one returns, and `--window 48` how far
+apart a pair must lie. `--effort medium` is passed to the model.
+
+A model of another provider is called through a file of your own, given
+with `--driver`. It defines `Driver`, with the four methods of the
+`Anthropic` class in `explore.py`: begin a conversation, take one turn,
+answer the searches of that turn, and say something more.
+
+```bash
+python3 -I eval/trace/explore.py export.jsonl --pairs pairs.json --model your-model --driver your_driver.py
+python3 -I eval/trace/test_explore.py     # its own checks, with a scripted judge and no model
+```
+
 ## What it does not say
 
 - **It is as good as its pairs.** The hard cases were written to mislead a
@@ -157,6 +245,13 @@ python3 -I eval/trace/test_recover.py     # its own checks, on a synthetic expor
   whichever arrow joins it. Whether an undone statement is marked is
   counted only where a history names it, and the [hard cases](../adversarial/)
   score it case by case.
+- **The judge that searches is a script, not the engine.** The engine's
+  judge makes one call and is shown what code chose, by time and by what a
+  source names. Nothing in the engine searches for it or lets it search.
+- **It is tried only where a pair says to look.** The statements explored
+  are the later ones of far pairs and far controls. What a searching judge
+  would write for the many statements with nothing behind them, and what
+  that would cost on every statement of a store, is not measured.
 
 ## What it has found
 
@@ -260,3 +355,53 @@ What no longer stands:
   window that holds all of it. A search finds these far statements at once.
   What is missing is to show the judge what a search finds, beside what is
   near.
+
+**2026-12-03, a judge that searches, on the working log.** One run of
+`explore.py` with `claude-sonnet-5-5`, six searches of eight statements
+allowed, and the hard cases' 195 statements added as unrelated material.
+It explored 15 statements: the later one of each of the 11 pairs more than
+48 apart and of the 4 controls that far apart. 39 calls, 98,124 input
+tokens (50,587 of them read from a cache) and 5,362 output: about $0.17,
+or a cent a statement.
+
+| The earlier statement | Histories (11) | Controls (4) |
+|---|---|---|
+| one search by the statement's own words, in the first 2 | 11 | 1 |
+| one search by the statement's own words, in the first 8 | 11 | 3 |
+| one search by the statement's own words, in the first 48 | 11 | 4 |
+| came up in a search the judge made | 11 | 2 |
+| was given an arrow by the judge | 10 | 0 |
+
+- **It joined the far histories and nothing wrong.** Ten of the 11 earlier
+  statements got an arrow: `result-of` four, `cause-by` three, `repl` two
+  and `implem` one. No control got one, and none of the 195 unrelated
+  statements did. The eleventh history ends "Putting the dolphin line back
+  was right." The judge found the request to put it back and the reply that
+  it was done, and wrote its arrow to the reply.
+- **It wrote six more arrows, each of one matter by our reading.** The
+  pairs name one earlier statement for each later one, and these go to
+  another statement of the same exchange: the broker's answer back to "that
+  one needs the broker", the dropped checkout back to the hosted page
+  allowing one line of text.
+- **It searched as told.** Every statement was searched for before it was
+  answered, and no answer had to be sent back for want of a search. 49
+  searches, three a statement as a rule and made in one go: `cause-by` 17,
+  `implem` 12, `result-of` 10, `repl` 8, `enabled-by` 1, `withdraws` 1.
+  They were supposed statements and not the new statement's words. For
+  "June closed at 4.2 percent no-shows", an `implem` search for "We need to
+  get no-shows down to 5 percent this season" brought back the season's
+  goal first.
+- **It ended two of the three undone statements within its reach**, the
+  checkout decision and the refit quote, both by `repl`. The third is a
+  guess the logs refuted, and none of the six arrows is for a refutation.
+  It also ended the refund rule for its weather exception, as the judge
+  shown the whole log did.
+- **This log cannot show what the searching is for.** Its far histories
+  share their words: one search by the later statement's own words brings
+  back all 11 in its first two. What the judge added here is the decision.
+  That same search puts three of the four lookalikes in its first eight,
+  and the judge gave none of them an arrow. Whether it finds what such a
+  search does not has to be measured on talk where what led to a statement
+  is not in its words.
+- **One run is one run.** A run before it, whose searches took loose words
+  and not a supposed statement, gave all 11 an arrow and no wrong one.

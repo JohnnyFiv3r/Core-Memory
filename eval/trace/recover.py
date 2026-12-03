@@ -85,6 +85,24 @@ def words(text):
     return [stem(w) for w in re.findall(r"[a-z0-9']+", text.lower()) if w not in STOP]
 
 
+def scores(query, docs, df, mean):
+    """How well each of `docs` matches the words of `query`, by BM25, for
+    those that share a word with it. `df` is in how many of them each word
+    is found, and `mean` their mean length."""
+    query, n = set(query), len(docs)
+    score = {}
+    for x, doc in docs.items():
+        if not doc:
+            continue
+        tf, s = collections.Counter(doc), 0.0
+        for w in query & tf.keys():
+            idf = math.log(1 + (n - df[w] + 0.5) / (df[w] + 0.5))
+            s += idf * tf[w] * 2.2 / (tf[w] + 1.2 * (0.25 + 0.75 * len(doc) / mean))
+        if s > 0:
+            score[x] = s
+    return score
+
+
 class Store:
     """One scope of an export: its statements in time order, their text, and
     the judge's arrows as a graph over statements and groups."""
@@ -139,17 +157,8 @@ class Store:
 
     def ranked(self, start):
         """Every other statement that shares a word with `start`, best first."""
-        query, n = set(self.docs[start]), len(self.docs)
-        score = {}
-        for x, doc in self.docs.items():
-            if x == start or not doc:
-                continue
-            tf, s = collections.Counter(doc), 0.0
-            for w in query & tf.keys():
-                idf = math.log(1 + (n - self.df[w] + 0.5) / (self.df[w] + 0.5))
-                s += idf * tf[w] * 2.2 / (tf[w] + 1.2 * (0.25 + 0.75 * len(doc) / self.mean))
-            if s > 0:
-                score[x] = s
+        score = scores(self.docs[start], self.docs, self.df, self.mean)
+        score.pop(start, None)
         return sorted(score, key=lambda x: (-score[x], self.pos[x]))
 
 
