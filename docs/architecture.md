@@ -1213,8 +1213,8 @@ it replies to a found one.
 A found bead is never made one memory with a new one. One memory is one
 telling, and a found bead was said long before: a statement that says it
 again, or comes back to it, is another memory, related to the first by the
-arrow that says how. On conversations no one here had read, a judge shown
-found beads joined three of them to new ones with `same-memory`, a
+arrow that says how. On conversations no one here had read, six of the
+eight links a judge made to found beads were `same-memory`, up to a
 hundred statements apart, where an arrow was meant. So the instructions
 say it, and the validator refuses `same-memory` between a new bead and a
 found one as it refuses any reply that breaks a rule of groups, and the
