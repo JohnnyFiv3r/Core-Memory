@@ -108,7 +108,12 @@ use crate::store::{
 /// window, which a search found for the new ones. They come as a list of
 /// their own, "earlier", and the instructions say what they are: shown
 /// for the words they share, which is no reason to relate them.
-pub const RUBRIC_REV: u32 = 14;
+/// Revision 15: a memory in "earlier" was said at another time, and the
+/// instructions say it is never one memory with a new one. On real
+/// conversations a judge had joined a statement to one from a hundred
+/// statements before as parts of one memory, where it meant that the
+/// later one came back to the earlier.
+pub const RUBRIC_REV: u32 = 15;
 /// Revision of the reply validator. Part of every binding revision.
 /// Revision 3 reads arrows, whatever their case.
 /// Revision 4: a name is found loosely as a reader's quote is (reader
@@ -129,7 +134,9 @@ pub const RUBRIC_REV: u32 = 14;
 /// new memories of a group, and refused an account told as one is told,
 /// each memory joined to the one it carries on from. Only two groups that
 /// are already recorded are not joined into one.
-pub const JUDGE_VALIDATOR_REV: u32 = 8;
+/// Revision 9: `same-memory` between a new memory and one a search found
+/// from further back is refused, unless the two are pieces of one message.
+pub const JUDGE_VALIDATOR_REV: u32 = 9;
 
 const BINDING_REV_DOMAIN: &str = "core-memory/judge-binding-rev/v1";
 const MAX_REPORTED_ERRORS: usize = 20;
@@ -177,7 +184,7 @@ const SYSTEM_PROMPT: &str = r#"You read memories kept for one person or one team
 
 You are given "memories", in the order of their times, and "new", the ids of the ones that have just arrived. A memory whose id begins with N is new. One whose id begins with B was stored and read before. You say what each new memory is related to, among all the memories shown. Say nothing of how two B memories relate to each other: that was read when they arrived.
 
-You may also be given "earlier": stored memories from longer ago than the others, shown because a search found a new memory's words in them. Shared words are why they are shown and no reason to relate them: most have nothing to do with a new memory. Where one is what a new memory takes up, changes, settles, carries out or reports on, relate the two as you would any others.
+You may also be given "earlier": stored memories from longer ago than the others, shown because a search found a new memory's words in them. Shared words are why they are shown and no reason to relate them: most have nothing to do with a new memory. Where one is what a new memory takes up, changes, settles, carries out or reports on, relate the two as you would any others. A memory in "earlier" was said at another time, so it is never "same-memory" with a new one unless the two are pieces of one message: where a new memory says it again or comes back to it, give the arrow that says how the two relate.
 
 What a memory shows:
 - "at": when it was written or took place. "at_precision" is "approximate" when the source gave only a date or a coarser time, and "arrival" when the time is only when the memory was stored. Memories do not always arrive in the order things happened, so a new memory may stand before stored ones.
@@ -349,7 +356,8 @@ pub struct JudgeConfig {
     pub max_window_bytes: u64,
     /// Most beads shown from further back than the window, which a search
     /// for the new beads' words found: up to two for each new bead, and no
-    /// more than this in all. Zero shows none and makes no search.
+    /// more than this in all. Zero, the default, shows none and makes no
+    /// search.
     #[serde(default = "default_max_found_beads")]
     pub max_found_beads: u32,
     /// Most beads of open conflicts shown first, whatever their time.
@@ -405,7 +413,7 @@ fn default_max_window_bytes() -> u64 {
     64_000
 }
 fn default_max_found_beads() -> u32 {
-    12
+    0
 }
 fn default_max_conflict_beads() -> u32 {
     6
@@ -1329,6 +1337,25 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
                         );
                         continue;
                     };
+                    // One memory is one telling. A bead a search found
+                    // was said long before, so a new bead is never part
+                    // of it, however much it says the same: only pieces
+                    // of one message are, and a message can be long.
+                    if arrow.0 == Arrow::SameMemory
+                        && listing.is_found(other)
+                        && listing.beads[other].key != listing.beads[index].key
+                    {
+                        problems.push(
+                            Fault::Group,
+                            format!(
+                                "{at}: {} is in `earlier`, said at another time than {name}, so \
+                                 the two are not one memory: give the arrow that says how they \
+                                 relate, or leave it out",
+                                listing.handle(other)
+                            ),
+                        );
+                        continue;
+                    }
                     take(
                         &mut answers,
                         &mut early,
@@ -4706,7 +4733,7 @@ mod tests {
         // revision it belongs to.
         assert_eq!(
             rev.to_string(),
-            "2b77a427b8533d5efa414d744e7bb3b8e9c9af1444738481504e1660eb18b036"
+            "0518dd41e6a4b674f29af9fb34264b85f43d6c5e6ae732a68b0365f145c9c4cc"
         );
         // A judge and a reader on one binding are different readers.
         assert_ne!(rev, crate::read::binding_rev(&binding).unwrap());
@@ -4981,5 +5008,59 @@ mod tests {
                 {"to": "B3", "arrow": "see"}]})],
         );
         assert!(problems(&beyond, &shown).contains("B1..B2"));
+    }
+
+    #[test]
+    fn a_new_memory_is_never_one_memory_with_one_a_search_found() {
+        let shown = read_with(
+            vec![bead(10, 100, "Lunch is at noon.")],
+            vec![bead(2, 2, "I want to open a shop of my own one day.")],
+            vec![bead(20, 200, "I still want that shop of my own.")],
+        );
+        // Said again long after is another telling, not a part of the
+        // first: the reply is refused, and told what to give in its place.
+        let joined = reply(
+            &shown,
+            vec![json!({"id": "N1", "unsure": [], "related": [
+                {"to": "B2", "arrow": "same-memory"}]})],
+        );
+        let refused = validate(&joined.to_string(), &shown, Names::MustBeFound).unwrap_err();
+        assert_eq!(refused.faults, [Fault::Group]);
+        let told = problems(&joined, &shown);
+        assert!(told.contains("B2 is in `earlier`"), "{told}");
+        assert!(
+            told.contains("the arrow that says how they relate"),
+            "{told}"
+        );
+        // Any other arrow to it is taken, and so is `same-memory` with a
+        // memory of the window.
+        for (to, arrow) in [("B2", "see"), ("B1", "same-memory")] {
+            let said = reply(
+                &shown,
+                vec![json!({"id": "N1", "unsure": [], "related": [
+                    {"to": to, "arrow": arrow}]})],
+            );
+            assert!(judged(&said, &shown).is_ok(), "{to} {arrow}");
+        }
+
+        // Pieces of one message are one memory however many lie between:
+        // a long document's first piece may be found for its last.
+        let mut first = bead(2, 2, "Minutes of the March meeting, part one.");
+        let mut last = bead(20, 2, "Minutes of the March meeting, the last part.");
+        last.key = first.key.clone();
+        first.part = Some((1, 60));
+        last.part = Some((60, 60));
+        let shown = read_with(
+            vec![bead(10, 1, "Lunch is at noon.")],
+            vec![first],
+            vec![last],
+        );
+        let said = reply(
+            &shown,
+            vec![json!({"id": "N1", "unsure": [], "related": [
+                {"to": "B2", "arrow": "same-memory"}]})],
+        );
+        let judged = judged(&said, &shown).unwrap();
+        assert_eq!(judged.groups.len(), 1);
     }
 }

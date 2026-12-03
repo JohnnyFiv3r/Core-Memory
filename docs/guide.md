@@ -477,7 +477,7 @@ binding = "small"
 # window_ms = 604800000      # not set by default: also leave out any written further off than this
 # max_window_bytes = 64000   # most bytes of their text, in all
 # max_conflict_beads = 6     # most memories of open disputes, taken first
-# max_found_beads = 12       # most memories from further back that a search finds for the new ones; 0 turns it off
+# max_found_beads = 0        # memories from further back that a search finds for the new ones; off by default, 12 turns it on
 # max_new_beads = 8          # new memories in one read
 # second_read = true         # check a replacement or a contradiction before it is written
 # check_after_ms = 86400000  # how long that check waits, so it can be shown what was said meanwhile
@@ -514,16 +514,21 @@ older than that, as every version before 2.6 did at seven days.
 Nearness in time is not always what matters. A statement that changes a
 decision from another session is read without that decision once more than
 a list's worth of memories lie between, so the two are never related and
-the old decision is never marked as over. For each new memory the engine
-therefore searches further back than the list reaches for memories that
-hold its words, and shows the judge the best of them, up to
-`max_found_beads` in all, in a list of their own after the others. They
-never take the place of a near memory, and they add little: a dozen
-memories beside 48 or more. The judge is told that shared words are why
-they are shown and no reason to relate them. The search asks no model and
-costs nothing but the database's time; on a store so large that it runs
-past the time [a search may take](#recalling), the read goes ahead without
-it. Set `max_found_beads = 0` for a judge that is shown only what is near.
+the old decision is never marked as over. With `max_found_beads` set, the
+engine searches further back than the list reaches, for each new memory,
+for memories that hold its words, and shows the judge the best of them, up
+to that many in all, in a list of their own after the others. They never
+take the place of a near memory, and they add little: a dozen memories
+beside 48 or more. The judge is told that shared words are why they are
+shown and no reason to relate them, and a memory shown this way is never
+made one memory with a new one: the two are related by an arrow or not at
+all. The search asks no model and costs nothing but the database's time;
+on a store so large that it runs past the time
+[a search may take](#recalling), the read goes ahead without it.
+
+This is off by default. `max_found_beads = 12` turns it on. It is the
+engine's search by words, so it finds an earlier statement only where the
+later one uses its words.
 
 The judge needs each scope's consent to its destination, as a reader does,
 and `core-memory read run`, `read status`, `read queue` and `serve` work for

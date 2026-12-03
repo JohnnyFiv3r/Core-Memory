@@ -1184,8 +1184,9 @@ matches if it holds any of the words and the rarer the words it holds the
 better it ranks, confined to the scopes the judge may be shown and to the
 beads older than the `max_window_beads` nearest before the new ones, and
 no further back than `window_ms` where that is set. The best two for each
-new bead are offered, the best of each first, up to `max_found_beads` (12;
-nought turns the search off). The search holds no lock on the workspace
+new bead are offered, the best of each first, up to `max_found_beads`. The
+setting is nought by default, and then no search is made. The search holds
+no lock on the workspace
 and writes nothing, and each runs under the time one search of a recall
 may take. On a store grown so large that a search runs past it, the
 looking ends there and the read goes ahead with what was found so far.
@@ -1208,6 +1209,17 @@ found beads as without, and a provider that kept it finds it again.
 Handles for a thread, a session or an author that only found beads have
 are numbered after the others, and a bead of the window is not told that
 it replies to a found one.
+
+A found bead is never made one memory with a new one. One memory is one
+telling, and a found bead was said long before: a statement that says it
+again, or comes back to it, is another memory, related to the first by the
+arrow that says how. On conversations no one here had read, a judge shown
+found beads joined three of them to new ones with `same-memory`, a
+hundred statements apart, where an arrow was meant. So the instructions
+say it, and the validator refuses `same-memory` between a new bead and a
+found one as it refuses any reply that breaks a rule of groups, and the
+repair is told to give the arrow instead. Chunks of one event are the one
+exception: a long document's first piece may be found for its last.
 
 A read's row names the two apart: `window_beads` are the beads chosen by
 time, which the next read's window opens from, and `found_beads` those a
