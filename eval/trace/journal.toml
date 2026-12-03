@@ -1,0 +1,388 @@
+# A working log, written for this test: the owner of a small boat-trip
+# business and her assistant, over seven sittings in three weeks. All the
+# text is ours. The business, the people and the payment provider are made
+# up.
+#
+# It is here because the hard cases are short threads, and a history that
+# matters is often not short: a decision made in one sitting is undone
+# three sittings later, a question is answered after two weeks. Each
+# [[history]] lists statements of one such history in order, each of which
+# changes, settles, carries out or reports on the one before it. `reach`
+# says how far apart its statements lie: `far` is more than 64 statements,
+# further than any one read of a judge is shown together unless its window
+# is set wider; `mid` is 6 to 48; `near` is next to each other.
+#
+# Each [[control]] is two statements that share a word, a name, a date or a
+# number and have nothing to do with each other. An arrow between them is a
+# wrong arrow.
+#
+# A history can undo one of its own statements: a later one replaces it,
+# corrects it or refutes it. `undone` names those. A search brings an
+# undone statement back like any other, so this is what a judged store has
+# to know and a search cannot. `stands` names a statement that a hasty
+# reader would take as undone and that is not: a rule with an exception
+# made to it is still the rule.
+#
+# The histories and controls were written with the log, before any judge
+# read it; `undone` and `stands` were added after the first run, from the
+# text alone. test_recover.py checks that every statement they name exists
+# and lies as far apart as `reach` says.
+
+[[sitting]]
+day = 0
+said = [
+  { id = "j001", by = "Maya", text = "Morning. First job today is the season plan, then the booking site." },
+  { id = "j002", by = "Kit", text = "Ready. Last season's numbers are loaded: 3,912 bookings between May and September." },
+  { id = "j003", by = "Maya", text = "Decision: we take payments through Tillpoint's hosted checkout page. No card form of our own." },
+  { id = "j004", by = "Kit", text = "Noted. I'll wire the booking form to hand over to the hosted page after seat selection." },
+  { id = "j005", by = "Maya", text = "How many seats did we sell on the sunset trip last August?" },
+  { id = "j006", by = "Kit", text = "1,104 seats over 31 evenings, so about 36 a night across the three boats." },
+  { id = "j007", by = "Maya", text = "Goal for this season: get the no-show rate under 5 percent. It was 11 percent last summer." },
+  { id = "j008", by = "Kit", text = "Then we need reminders. Most of last year's no-shows had booked more than two weeks ahead." },
+  { id = "j009", by = "Maya", text = "The printer wants the brochure text by Thursday." },
+  { id = "j010", by = "Kit", text = "I've drafted three versions of the brochure text. The shortest is 90 words." },
+  { id = "j011", by = "Maya", text = "Use the short one, but put the dolphin line back in." },
+  { id = "j012", by = "Kit", text = "Done. The dolphin line is back and it still fits the panel." },
+  { id = "j013", by = "Maya", text = "Standing rule: we never refund a booking inside 24 hours of departure, whatever the reason." },
+  { id = "j014", by = "Kit", text = "I've added the 24-hour rule to the booking terms and to the confirmation email." },
+  { id = "j015", by = "Maya", text = "What's the capacity on the sunset trip?" },
+  { id = "j016", by = "Kit", text = "Twelve a boat. The life raft on each is rated for twelve." },
+  { id = "j017", by = "Maya", text = "The fuel dock has raised diesel to 1.62 a litre." },
+  { id = "j018", by = "Kit", text = "At that price a full day on Petrel costs about 140 euros in fuel." },
+  { id = "j019", by = "Maya", text = "Remind me to call the sign painter about the booth." },
+  { id = "j020", by = "Kit", text = "Reminder set for tomorrow at ten: call the sign painter." },
+  { id = "j021", by = "Maya", text = "That's enough for today. The school group email can wait." },
+  { id = "j022", by = "Kit", text = "Saved. The school group email is in drafts, untouched." },
+]
+
+[[sitting]]
+day = 2
+said = [
+  { id = "j023", by = "Maya", text = "Back. The sign painter can come on Friday." },
+  { id = "j024", by = "Kit", text = "Friday is clear until two. I've put him in at nine." },
+  { id = "j025", by = "Maya", text = "The deckhand training video is twenty minutes too long. Nobody finishes it." },
+  { id = "j026", by = "Kit", text = "I can cut the knots section. It repeats what the poster already shows." },
+  { id = "j027", by = "Maya", text = "My guess is the double bookings come from people hitting the back button after they pay." },
+  { id = "j028", by = "Kit", text = "Possible. There were seven doubles last season, all on busy Saturdays." },
+  { id = "j029", by = "Maya", text = "Open question: does our insurance cover a trip when the skipper is a contractor and not on the payroll?" },
+  { id = "j030", by = "Kit", text = "The policy text doesn't say. That one needs the broker." },
+  { id = "j031", by = "Maya", text = "The electrician was a no-show again this morning. Third time." },
+  { id = "j032", by = "Kit", text = "Shall I look for another electrician for the booth wiring?" },
+  { id = "j033", by = "Maya", text = "Yes. Get two quotes for the booth wiring." },
+  { id = "j034", by = "Maya", text = "Plan: we move the booking database to the managed Postgres service this weekend." },
+  { id = "j035", by = "Kit", text = "I'll take a full copy on Friday night and rehearse the move on the copy first." },
+  { id = "j036", by = "Maya", text = "The 9 o'clock on Saturday is full." },
+  { id = "j037", by = "Maya", text = "Correction: it's the 11 o'clock that's full. The 9 still has four seats." },
+  { id = "j038", by = "Kit", text = "Updated the board: 11:00 full, 9:00 four seats left." },
+  { id = "j039", by = "Maya", text = "The engine refit on Petrel is quoted at 6,400 euros. I've set that aside." },
+  { id = "j040", by = "Kit", text = "Logged under boat maintenance. That leaves 2,100 in the line for the rest of the year." },
+  { id = "j041", by = "Maya", text = "The gulls got into the bait freezer again." },
+  { id = "j042", by = "Kit", text = "The latch spring for the bait freezer is two euros. I've added it to the chandlery order." },
+  { id = "j043", by = "Maya", text = "Stopping here. Tomorrow is all trips, no desk." },
+  { id = "j044", by = "Kit", text = "See you after the weekend then. Nothing is waiting on you." },
+]
+
+[[sitting]]
+day = 5
+said = [
+  { id = "j045", by = "Maya", text = "Rough weekend. Let's go through it." },
+  { id = "j046", by = "Kit", text = "Two sailings cancelled for wind, 61 bookings carried, no incidents logged." },
+  { id = "j047", by = "Maya", text = "The harbour licence renewal is due on 14 June. Don't let me forget the form." },
+  { id = "j048", by = "Kit", text = "The form is half filled in from last year. It needs the new insurance certificate number." },
+  { id = "j049", by = "Kit", text = "I've added logging to the confirm step, to see whether the double bookings come from a form sent twice." },
+  { id = "j050", by = "Maya", text = "Good. Leave it running for a few weeks." },
+  { id = "j051", by = "Maya", text = "The wall calendar in the booth still shows last year's tide tables." },
+  { id = "j052", by = "Kit", text = "This year's tables are printed and in the tray. They need pinning up." },
+  { id = "j053", by = "Kit", text = "The database move is on hold. The managed plan allows 20 connections and the sync worker alone opens 25." },
+  { id = "j054", by = "Maya", text = "Can the worker use fewer?" },
+  { id = "j055", by = "Kit", text = "With a connection pool it should get by on four or five. I'll try that first." },
+  { id = "j056", by = "Maya", text = "A family left a pushchair on Wren. Blue, with a cup holder." },
+  { id = "j057", by = "Kit", text = "Logged in lost property. I'll text everyone who sailed on Saturday afternoon." },
+  { id = "j058", by = "Maya", text = "The gift vouchers have to be on sale by 14 June, before the Father's Day rush." },
+  { id = "j059", by = "Kit", text = "That's eleven days. The sales page and the redeem step are about four days of work." },
+  { id = "j060", by = "Maya", text = "Start with redeem. Selling them is no use if people can't spend them." },
+  { id = "j061", by = "Maya", text = "The photos from the seal trip are in. Pick six for the site." },
+  { id = "j062", by = "Kit", text = "Picked six. Two have the lighthouse, one has the pup on the rocks." },
+  { id = "j063", by = "Maya", text = "Swap the blurry one." },
+  { id = "j064", by = "Kit", text = "Swapped it for the wide shot at the harbour mouth." },
+  { id = "j065", by = "Maya", text = "Enough. I'm on the water at one." },
+  { id = "j066", by = "Kit", text = "Fair winds. The pooling test will be done by the time you're back." },
+]
+
+[[sitting]]
+day = 9
+said = [
+  { id = "j067", by = "Maya", text = "Morning. What happened with the database?" },
+  { id = "j068", by = "Kit", text = "Pooling is in and the worker is down to four connections. The database moved to the managed service last night with no downtime." },
+  { id = "j069", by = "Maya", text = "Finally. Was anything lost?" },
+  { id = "j070", by = "Kit", text = "Nothing. Row counts match on all 31 tables." },
+  { id = "j071", by = "Maya", text = "Tillpoint's hosted page can't show the tide warning before payment, and the harbour master requires it there. That's a problem for the checkout decision." },
+  { id = "j072", by = "Kit", text = "The hosted page allows a logo and one line of text. The warning is four lines." },
+  { id = "j073", by = "Maya", text = "Leave it for now. I need to think." },
+  { id = "j074", by = "Maya", text = "I'd rather we never send marketing emails on a Sunday. People are with their families." },
+  { id = "j075", by = "Kit", text = "Set. The newsletter queue now skips Sundays." },
+  { id = "j076", by = "Maya", text = "No-shows for May came in at 8 percent, after we started the reminder texts." },
+  { id = "j077", by = "Kit", text = "Down from 11. The texts go out 48 hours before sailing." },
+  { id = "j078", by = "Maya", text = "The vouchers slip to the 17th. The printer can't deliver the cards before then anyway." },
+  { id = "j079", by = "Kit", text = "Moved the launch date. The redeem step is finished and the sales page is half done." },
+  { id = "j080", by = "Maya", text = "Wren needs her hull scrubbed before the regatta." },
+  { id = "j081", by = "Kit", text = "The diver has Tuesday morning free. Shall I book him?" },
+  { id = "j082", by = "Maya", text = "Book him." },
+  { id = "j083", by = "Maya", text = "Can you draft the reply to the school group?" },
+  { id = "j084", by = "Kit", text = "The draft is in the shared folder, under School trips." },
+  { id = "j085", by = "Maya", text = "The supplier refunded us for the cracked fenders. 180 euros back on the card." },
+  { id = "j086", by = "Kit", text = "Matched it to the March order and closed the claim." },
+  { id = "j087", by = "Maya", text = "Done for today." },
+  { id = "j088", by = "Kit", text = "Saved. Open items: the checkout warning and the voucher sales page." },
+]
+
+[[sitting]]
+day = 13
+said = [
+  { id = "j089", by = "Maya", text = "Short one today. There's a charter at noon." },
+  { id = "j090", by = "Kit", text = "Then the three things that can't wait: the booth, yesterday's storm, and the reports from Android phones." },
+  { id = "j091", by = "Maya", text = "On Thursday we move the ticket booth to the east pier. The council finally signed off." },
+  { id = "j092", by = "Kit", text = "I'll change the meeting point in the confirmation emails from Thursday's sailings on." },
+  { id = "j093", by = "Maya", text = "The vouchers went on sale this morning. The first three sold before lunch." },
+  { id = "j094", by = "Kit", text = "All three were paid by card. The redeem codes are printing correctly." },
+  { id = "j095", by = "Maya", text = "Customers on Android say the calendar shows Tuesday's sailings under Monday." },
+  { id = "j096", by = "Kit", text = "I can reproduce it on a test phone set to Athens time, and not on one set to London." },
+  { id = "j097", by = "Maya", text = "From now on a weather cancellation gets a full refund, even inside the 24 hours. Everything else stays as it was." },
+  { id = "j098", by = "Kit", text = "Changed the terms and the cancellation screen. Yesterday's 14 storm bookings are refunded." },
+  { id = "j099", by = "Maya", text = "How much did that come to?" },
+  { id = "j100", by = "Kit", text = "742 euros across the 14 bookings." },
+  { id = "j101", by = "Maya", text = "The coffee machine in the booth is dead." },
+  { id = "j102", by = "Kit", text = "It's under warranty until October. I've opened a claim with the shop." },
+  { id = "j103", by = "Maya", text = "Exception to the Sunday rule: the storm reschedule notice goes out today. People need it." },
+  { id = "j104", by = "Kit", text = "Sent to the 52 people booked for tomorrow, as a notice and not as a newsletter." },
+  { id = "j105", by = "Kit", text = "Found the Android fault. The calendar builds its dates in UTC and those phones are two hours ahead, so an early sailing lands on the day before." },
+  { id = "j106", by = "Maya", text = "So it's every phone east of us." },
+  { id = "j107", by = "Kit", text = "Every phone ahead of UTC, yes. iPhones have it too. We just had no reports." },
+  { id = "j108", by = "Maya", text = "I have to go. Fix it before the weekend if you can." },
+  { id = "j109", by = "Kit", text = "It will be in tomorrow's build." },
+  { id = "j110", by = "Maya", text = "Good." },
+]
+
+[[sitting]]
+day = 16
+said = [
+  { id = "j111", by = "Maya", text = "Morning. Where are we on the calendar?" },
+  { id = "j112", by = "Kit", text = "The fix is shipped: sailings are built in harbour time everywhere now. Two Android testers confirm Tuesday shows as Tuesday." },
+  { id = "j113", by = "Maya", text = "We passed 6,400 followers on the harbour page over the weekend." },
+  { id = "j114", by = "Kit", text = "Most of the new ones came from the seal pup photo." },
+  { id = "j115", by = "Maya", text = "Heard back from the broker. Contractors are covered as long as they hold the commercial endorsement, so Dario is fine to skipper." },
+  { id = "j116", by = "Kit", text = "I've filed the broker's email with the policy and noted Dario's endorsement number." },
+  { id = "j117", by = "Maya", text = "The regatta committee wants a boat for the judges on the 28th." },
+  { id = "j118", by = "Kit", text = "Wren is free that day until four." },
+  { id = "j119", by = "Maya", text = "Offer them Wren, at the charter rate less ten percent." },
+  { id = "j120", by = "Kit", text = "The logs on the confirm step are in. Not one double booking came from a form sent twice. All nine were entered by hand at the phone desk while a web booking for the same seats was still pending." },
+  { id = "j121", by = "Maya", text = "So it was never the back button." },
+  { id = "j122", by = "Kit", text = "No. The desk screen doesn't show pending web bookings. That's the gap." },
+  { id = "j123", by = "Maya", text = "Dario wants the first week of August off." },
+  { id = "j124", by = "Kit", text = "That week has 19 sailings. Without him we're a skipper short on four of them." },
+  { id = "j125", by = "Maya", text = "Let's hire a second deckhand for July and August, part time." },
+  { id = "j126", by = "Kit", text = "I'll post it on the harbour board and the sailing club list today." },
+  { id = "j127", by = "Maya", text = "The ice cream fridge on the pier is ours now. The kiosk gave it up." },
+  { id = "j128", by = "Kit", text = "It draws 300 watts. The booth circuit can take it once the new wiring is in." },
+  { id = "j129", by = "Maya", text = "Any word from the second electrician?" },
+  { id = "j130", by = "Kit", text = "He quoted 480 euros for the booth wiring and can start on Monday." },
+  { id = "j131", by = "Maya", text = "Take it." },
+  { id = "j132", by = "Kit", text = "Confirmed with him for Monday at eight." },
+]
+
+[[sitting]]
+day = 21
+said = [
+  { id = "j133", by = "Maya", text = "Last desk day before high season. Let's close things out." },
+  { id = "j134", by = "Kit", text = "Seven items are open. Money first, then the checkout." },
+  { id = "j135", by = "Maya", text = "The yard's final invoice for Petrel came to 7,150 euros, mostly the extra exhaust elbow. I've moved the difference out of the marketing line." },
+  { id = "j136", by = "Kit", text = "Recorded. Marketing has 1,250 left for the season." },
+  { id = "j137", by = "Maya", text = "We're dropping the hosted checkout and building the card form ourselves with Tillpoint's embedded fields, so the tide warning sits right above the pay button." },
+  { id = "j138", by = "Kit", text = "That's about three days of work. The harbour master's wording goes in as written." },
+  { id = "j139", by = "Maya", text = "Show me the mock-up before you build it." },
+  { id = "j140", by = "Kit", text = "The mock-up will be in the shared folder by tonight." },
+  { id = "j141", by = "Maya", text = "I've signed Inès for the deckhand job, 20 hours a week from 1 July." },
+  { id = "j142", by = "Kit", text = "Her contract is filed and she's on the July rota." },
+  { id = "j143", by = "Maya", text = "Did the latch for the bait freezer ever come?" },
+  { id = "j144", by = "Kit", text = "It came with the chandlery order on the 9th. It's in the booth drawer." },
+  { id = "j145", by = "Maya", text = "The brochures look good, by the way. Putting the dolphin line back was right." },
+  { id = "j146", by = "Kit", text = "The printer delivered 2,000. Half are at the tourist office." },
+  { id = "j147", by = "Maya", text = "June closed at 4.2 percent no-shows. That's the season's target met." },
+  { id = "j148", by = "Kit", text = "The reminder texts did most of it. Of 1,340 bookings, 56 didn't turn up." },
+  { id = "j149", by = "Maya", text = "Put that in the notes for next year." },
+  { id = "j150", by = "Kit", text = "Added to the season notes." },
+  { id = "j151", by = "Maya", text = "That's everything. See you in September." },
+  { id = "j152", by = "Kit", text = "Have a good season. Everything here is saved." },
+]
+
+# ---------------------------------------------------------------------------
+# Histories that cross sittings
+# ---------------------------------------------------------------------------
+
+[[history]]
+id = "checkout"
+reach = "far"
+statements = ["j003", "j071", "j137"]
+undone = ["j003"]
+why = "A decision, the requirement that breaks it three sittings later, and the decision that replaces it."
+
+[[history]]
+id = "no-shows"
+reach = "far"
+statements = ["j007", "j076", "j147"]
+why = "A goal, progress toward it, and the report that it is met."
+
+[[history]]
+id = "contractor-cover"
+reach = "far"
+statements = ["j029", "j115"]
+why = "An open question and its answer, two weeks on."
+
+[[history]]
+id = "refund-rule"
+reach = "far"
+statements = ["j013", "j097"]
+stands = ["j013"]
+why = "A standing rule and the exception later made to it."
+
+[[history]]
+id = "double-bookings"
+reach = "far"
+statements = ["j027", "j049", "j120"]
+undone = ["j027"]
+why = "A guess, the test set up for it, and the result that refutes it. The first step is mid, the second far."
+
+[[history]]
+id = "refit-cost"
+reach = "far"
+statements = ["j039", "j135"]
+undone = ["j039"]
+why = "A quoted figure and the invoice that revised it."
+
+[[history]]
+id = "electrician"
+reach = "far"
+statements = ["j033", "j130"]
+why = "An instruction to get quotes and the quote that came."
+
+[[history]]
+id = "freezer-latch"
+reach = "far"
+statements = ["j042", "j144"]
+why = "A part ordered and its arrival."
+
+[[history]]
+id = "dolphin-line"
+reach = "far"
+statements = ["j011", "j145"]
+stands = ["j011"]
+why = "A choice about the brochure and the owner's later word that it was right."
+
+# ---------------------------------------------------------------------------
+# Histories within a sitting or two
+# ---------------------------------------------------------------------------
+
+[[history]]
+id = "database-move"
+reach = "mid"
+statements = ["j034", "j053", "j068"]
+undone = ["j053"]
+why = "A plan, what blocked it, and its completion once the block was removed."
+
+[[history]]
+id = "vouchers"
+reach = "mid"
+statements = ["j058", "j078", "j093"]
+undone = ["j058"]
+why = "A deadline, its move, and the launch."
+
+[[history]]
+id = "sunday-emails"
+reach = "mid"
+statements = ["j074", "j103"]
+stands = ["j074"]
+why = "A preference and an exception to it."
+
+[[history]]
+id = "calendar-fault"
+reach = "mid"
+statements = ["j095", "j105", "j112"]
+undone = ["j095"]
+why = "A fault reported, its cause, and the fix."
+
+[[history]]
+id = "deckhand"
+reach = "mid"
+statements = ["j125", "j141"]
+why = "A decision to hire and the hire."
+
+[[history]]
+id = "capacity"
+reach = "near"
+statements = ["j015", "j016"]
+why = "A question and its answer."
+
+[[history]]
+id = "saturday-seats"
+reach = "near"
+statements = ["j036", "j037"]
+undone = ["j036"]
+why = "A statement and its correction."
+
+[[history]]
+id = "school-reply"
+reach = "near"
+statements = ["j083", "j084"]
+why = "A request and its fulfilment."
+
+# ---------------------------------------------------------------------------
+# Lookalikes: a shared word, name, date or number, and nothing else
+# ---------------------------------------------------------------------------
+
+[[control]]
+id = "two-moves"
+a = "j034"
+b = "j091"
+why = "Moving a database and moving a ticket booth."
+
+[[control]]
+id = "two-deadlines"
+a = "j047"
+b = "j058"
+why = "A licence form and a voucher launch, due on the same date."
+
+[[control]]
+id = "two-no-shows"
+a = "j007"
+b = "j031"
+why = "Customers who do not turn up, and an electrician who did not."
+
+[[control]]
+id = "two-darios"
+a = "j115"
+b = "j123"
+why = "Whether Dario is insured to skipper, and when he wants a week off."
+
+[[control]]
+id = "two-refunds"
+a = "j013"
+b = "j085"
+why = "The rule for refunding customers, and a supplier refunding the business."
+
+[[control]]
+id = "two-calendars"
+a = "j051"
+b = "j095"
+why = "A paper calendar on a wall and a calendar in an app."
+
+[[control]]
+id = "two-6400s"
+a = "j039"
+b = "j113"
+why = "Euros for an engine and followers of a page."
+
+[[control]]
+id = "two-deckhands"
+a = "j025"
+b = "j125"
+why = "A training video for deckhands and the hiring of one."
