@@ -532,7 +532,7 @@ as his SSTorytime names them, each of one of his four types:
 | Type | Arrows | Meaning |
 |---|---|---|
 | `leadsto` | `cause`, `result`, `enables`, `implem`, `repl`, `withdraws` | One follows from the other: it caused it, came of it, made it possible, carried it out, or, as a later statement, replaces or withdraws it. |
-| `contains` | `same-memory`, `has-pt` | Pieces of one memory, in one message or across several; or one is an item of a whole. |
+| `contains` | `same-memory`, `has-pt` | Pieces of one memory, in one message or across several at one sitting; or one is an item of a whole. |
 | `express` | `note`, `e.g.`, `i.e.`, `attr`, `def`, `source`, `solution`, `answers`, `confirms` | One states something of the other: a note, an example, an attribute, a definition, its source, an answer, a confirmation. |
 | `near` | `see`, `sim`, `!contradicts`, `!confuse` | They are about one matter, say much the same, cannot both hold, or are easily confused and are not one. |
 

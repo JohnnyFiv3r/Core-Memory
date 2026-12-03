@@ -82,7 +82,14 @@ use crate::store::{
 /// out the decision it changed, and related a report of progress to the
 /// question it answered and left out the goal. The instructions now ask
 /// for both, and say that a report of slow progress ends nothing.
-pub const RUBRIC_REV: u32 = 10;
+/// Revision 11: one memory is one telling. The instructions said that an
+/// account its author runs on across messages is one memory, and a judge
+/// took a person's return to a subject, days or weeks on, for the account
+/// running on: statements from several conversations, weeks apart, came
+/// out as one memory, two different matters among them. They now say that
+/// the account is one told at one sitting, and that what its author says
+/// of the matter another day is another memory with an arrow to the first.
+pub const RUBRIC_REV: u32 = 11;
 /// Revision of the reply validator. Part of every binding revision.
 /// Revision 3 reads arrows, whatever their case.
 /// Revision 4: a name is found loosely as a reader's quote is (reader
@@ -103,7 +110,18 @@ pub const RUBRIC_REV: u32 = 10;
 /// new memories of a group, and refused an account told as one is told,
 /// each memory joined to the one it carries on from. Only two groups that
 /// are already recorded are not joined into one.
-pub const JUDGE_VALIDATOR_REV: u32 = 8;
+/// Revision 9: `same-memory` between two memories written more than a
+/// day apart is refused, unless they are pieces of one message.
+pub const JUDGE_VALIDATOR_REV: u32 = 9;
+
+/// The longest that two memories of one telling lie apart. One memory is
+/// what was said at one sitting, and no sitting lasts a day. The number
+/// is not a fine one and need not be: in every store measured, the
+/// longest pause between one member of a group and the next was under an
+/// hour or over a day, and never between. Under an hour it was an account
+/// told across a run of messages. Over a day it was a person coming back
+/// to a matter.
+const ONE_TELLING_MS: i64 = 24 * 60 * 60 * 1000;
 
 const BINDING_REV_DOMAIN: &str = "core-memory/judge-binding-rev/v1";
 const MAX_REPORTED_ERRORS: usize = 20;
@@ -183,7 +201,7 @@ Then give the two every arrow that says what they establish, and none that says 
 - The later one takes the earlier up as its reason: "cause-by". As what had to be so first: "enabled-by". As where its fact came from: "source". It only refers back to it: "see".
 - It carries the earlier plan or request out: "implem". Says more of the plan, or reports how it is going: "pt-of" or "attr-of". Changes it: "repl". Drops it: "withdraws". Answers a question that waited: "answers".
 - It proposes a way out of the earlier problem: "issolution". Reports what an action or a fix led to: "result-of". Reports the problem over: "repl".
-- It changes the earlier fact: "repl". Says more of the same thing: "attr-of" or "isnotefor". Carries on its author's account: "same-memory". Cannot both hold with it: "!contradicts".
+- It changes the earlier fact: "repl". Says more of the same thing: "attr-of" or "isnotefor". Carries on its author's account at the same sitting: "same-memory". Cannot both hold with it: "!contradicts".
 
 The arrows
 
@@ -199,7 +217,7 @@ LEADS TO: what one describes follows from what the other describes, and came aft
 That one mentions the other, or replies to it, is not LEADS TO. A question and its answer are not LEADS TO: the answer tells what already was, and the question did not bring it about.
 
 CONTAINS: one is a part of the other.
-- "same-memory": the two are parts of one memory. They are pieces of one message or document, or one account that its author runs on across messages, so that a reader needs both to have the whole. Two messages about the same subject are not parts of one memory, and messages by different people never are.
+- "same-memory": the two are parts of one memory. They are pieces of one message or document, or one account that its author runs on across messages at one sitting, so that a reader needs both to have the whole. Two messages about the same subject are not parts of one memory, and messages by different people never are. Nor is what an author says of the same matter on another day, however much it carries the story on: that is another memory, and takes the arrow that says how it relates to the first.
 - "has-pt": the new memory has the other as a part. "pt-of": it is a part of the other. One is a whole, such as a plan, an agenda, a list or a meeting, and the other, a memory of its own, is one of its items or events.
 
 EXPRESSES: one states something of the other, without being a part of it and without changing what it says.
@@ -1174,6 +1192,26 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
                         );
                         continue;
                     };
+                    // One memory is one telling. What its author says of
+                    // the matter another day is another memory, however
+                    // much it carries the story on. Pieces of one message
+                    // have one time, and are one memory whatever it is.
+                    if arrow.0 == Arrow::SameMemory {
+                        let (this, that) = (listing.beads[index], listing.beads[other]);
+                        let apart = this.time_at.unix_millis() - that.time_at.unix_millis();
+                        if this.key != that.key && apart.abs() > ONE_TELLING_MS {
+                            problems.push(
+                                Fault::Group,
+                                format!(
+                                    "{at}: {} and {name} were written more than a day apart, so \
+                                     they are not one memory: give the arrow that says how they \
+                                     relate, or leave it out",
+                                    listing.handle(other)
+                                ),
+                            );
+                            continue;
+                        }
+                    }
                     take(
                         &mut answers,
                         &mut early,
@@ -4538,7 +4576,7 @@ mod tests {
         // revision it belongs to.
         assert_eq!(
             rev.to_string(),
-            "e0bb26157da3822427a8512b013894add2c1240b6bfe4777c472a725fefd5aa7"
+            "2243db7668a85cb5dce249864c0e54438054b2f1b11946b1d7ea6f9fe111804a"
         );
         // A judge and a reader on one binding are different readers.
         assert_ne!(rev, crate::read::binding_rev(&binding).unwrap());
@@ -4570,5 +4608,104 @@ mod tests {
         }
         // Every arrow but a group bead's own is one a judge may give.
         assert_eq!(judged_arrows().count(), Arrow::ALL.len() - 1);
+    }
+
+    #[test]
+    fn one_memory_is_one_telling_and_not_what_is_said_of_a_matter_another_day() {
+        let day = 24 * 60;
+        // An account its author runs on, a minute later, is one memory.
+        let shown = Shown {
+            window: vec![bead(1, 0, "Steps to reset the router: 1) unplug it,")],
+            new: vec![bead(
+                2,
+                1,
+                "2) plug it back in and wait for the green light.",
+            )],
+        };
+        let joined = |shown: &Shown| {
+            reply(
+                shown,
+                vec![json!({"id": "N1", "unsure": [], "related": [
+                    {"to": "B1", "arrow": "same-memory"}]})],
+            )
+        };
+        assert_eq!(judged(&joined(&shown), &shown).unwrap().groups.len(), 1);
+        // So is one a whole day later, to the minute.
+        let shown = Shown {
+            window: vec![bead(1, 0, "My knee is still swollen from the fall.")],
+            new: vec![bead(2, day, "It is no better this morning.")],
+        };
+        assert!(judged(&joined(&shown), &shown).is_ok());
+
+        // What is said of the matter a minute past the day is another
+        // memory: the reply is refused, and told what to give instead.
+        let shown = Shown {
+            window: vec![bead(1, 0, "My knee is still swollen from the fall.")],
+            new: vec![bead(
+                2,
+                day + 1,
+                "The swelling is gone, and I'm back on the stairs.",
+            )],
+        };
+        let refused =
+            validate(&joined(&shown).to_string(), &shown, Names::MustBeFound).unwrap_err();
+        assert_eq!(refused.faults, [Fault::Group]);
+        let told = problems(&joined(&shown), &shown);
+        assert!(
+            told.contains("B1 and N1 were written more than a day apart"),
+            "{told}"
+        );
+        assert!(
+            told.contains("the arrow that says how they relate"),
+            "{told}"
+        );
+        // The arrow that says how they relate is taken.
+        let ended = reply(
+            &shown,
+            vec![json!({"id": "N1", "unsure": [], "related": [
+                {"to": "B1", "arrow": "repl"}]})],
+        );
+        assert!(judged(&ended, &shown).is_ok());
+
+        // A memory that arrived late is held to the same: it is the times
+        // of the two that count, whichever is listed first.
+        let shown = Shown {
+            window: vec![bead(1, day + 1, "The swelling is gone.")],
+            new: vec![bead(2, 0, "My knee is still swollen from the fall.")],
+        };
+        assert!(judged(&joined(&shown), &shown).is_err());
+
+        // Two new memories, said in either entry.
+        let shown = Shown {
+            window: Vec::new(),
+            new: vec![
+                bead(1, 0, "I'm still looking for a flat near the hospital."),
+                bead(
+                    2,
+                    2 * day,
+                    "Viewing another flat near the hospital on Thursday.",
+                ),
+            ],
+        };
+        for (id, to) in [("N2", "N1"), ("N1", "N2")] {
+            let said = reply(
+                &shown,
+                vec![json!({"id": id, "unsure": [], "related": [
+                    {"to": to, "arrow": "same-memory"}]})],
+            );
+            assert!(judged(&said, &shown).is_err(), "{id} to {to}");
+        }
+
+        // Pieces of one message are one memory whenever each is dated.
+        let mut first = bead(1, 0, "Minutes of the March meeting, part one.");
+        let mut last = bead(2, 3 * day, "Minutes of the March meeting, the last part.");
+        last.key = first.key.clone();
+        first.part = Some((1, 2));
+        last.part = Some((2, 2));
+        let shown = Shown {
+            window: vec![first],
+            new: vec![last],
+        };
+        assert_eq!(judged(&joined(&shown), &shown).unwrap().groups.len(), 1);
     }
 }
