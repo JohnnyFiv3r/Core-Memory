@@ -574,7 +574,12 @@ is asked of each one whether it still stands: `stands`, `replaced`,
 said. What is written is what both readings support. A memory both end is
 ended. One that both find at odds with the later statement, where either
 of them leaves it unsettled, is put in dispute with it and stays current.
-One the check says stands is left as it was. Either way both verdicts are
+One the check says stands is left as it was. A memory is ended only by a
+statement it can no longer be true beside, and one that says what became
+of it: good news about a trouble, a milestone on the way to a goal, or a
+later remark that takes the matter as settled makes an end likely and
+ends nothing.
+Either way both verdicts are
 kept, and the check's verdict of a
 memory that stands is `none`: that says the later statement neither ends
 it nor disputes it, not that the two are unrelated. Arrows that share a

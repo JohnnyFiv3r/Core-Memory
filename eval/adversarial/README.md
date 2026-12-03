@@ -44,7 +44,7 @@ sometimes the case is what needs changing.
 | not English | Spanish and German |
 | shape | a log line, a bare link |
 
-**28 threads for the judge**, 132 messages and 63 scored pairs. The first
+**36 threads for the judge**, 163 messages and 86 scored pairs. The first
 18 are two or three messages each, 45 messages and 31 pairs: a goal
 withdrawn, a correction, a fact confirmed after doubt, two statements that
 cannot both be right, a question and its answer, one name for two people,
@@ -103,7 +103,29 @@ told: slowly. The question explains why the answer was said. The goal it
 reports on stands five days back, and a judge that stops at the question
 leaves it out. The first pair is right when the answer is related to the
 goal by any arrow that does not end it: going slowly is not giving up. Only
-the run of rubric revision 10 below has J28.
+the runs of rubric revisions 10 and 11 below have J28.
+
+**Four threads of news that ends nothing**, J29 to J32, fifteen messages
+and fourteen pairs. In each, good news follows a trouble or a plan: a good
+session of physiotherapy after a swollen knee, a first milestone of a
+migration, a job offer after late rent and extra shifts, a best week after
+a bakery's doubts. None of it says the trouble is over or the plan done,
+so it must end nothing, however likely it makes the end. Three of the
+threads then have a statement that does end something: the swelling gone,
+the last shift worked, the lease signed. A judge that ends too readily
+fails the first kind of pair, and one that has stopped ending fails the
+second. Only the runs of rubric revisions 11 and 12 below have them.
+
+**Four threads where an ending would have to be reasoned out**, J33 to
+J36, sixteen messages and nine pairs. A later message takes something for
+granted that cannot be so unless an earlier matter came out a certain
+way: she writes from the city, so the visa must have come; the traffic
+runs on the new provider, so legal must have signed off; he praises the
+brisket, so the diet must be over; she answers a question about living
+near work, so she must have found the flat. Nobody has said so, and
+nothing is ended, though a dispute is a fair answer. In each thread
+someone then does say, and that must end the earlier memory. Only the run
+of rubric revision 12 below has them.
 
 Each case for the reader stands ten days from the next, and each thread
 twenty days from the next, and the judge is given a window of seven days
@@ -116,7 +138,7 @@ which no arrow should join, and each of the reader's cases costs a judge's
 call. `JUDGE_WINDOW_MS` also takes a number of milliseconds.
 
 **It spends real money, very little:** the reader reads 189 messages, eight
-to a call, and the judge reads 28 threads, with a check of each
+to a call, and the judge reads 36 threads, with a check of each
 replacement, withdrawal or contradiction it gives. Three runs at once cost
 $1.02 with 21 of the threads, and a little more with all 27.
 
@@ -570,3 +592,89 @@ changes or reports on as well as to what prompted it.
   the two reads a host had found the fault in. The gain was measured on
   that host's judge, in repeated runs. What this run shows is that the
   revision cost nothing here.
+
+**2026-12-02, what ends a memory (rubric revision 11)** ($0.60, and
+$0.23 for the smaller runs). Revision 11 asks both reads whether an
+earlier memory can still be true, as it stands, beside the new one, where
+they were asked what a reader should now go by. Opus 5.5 at effort medium,
+one run of all 32 threads with a window of seven days.
+
+| | Revision 10, 28 threads | Revision 11, 32 threads |
+|---|---|---|
+| Scored pairs right | 63 of 63 | 77 of 77 |
+| Arrows held for a check | 18 | 20 |
+| Written after their check | 17 | 20 |
+| Other memories the checks answered for | 80 | 70 |
+| Of those, ended or put in dispute by the check | none | none |
+| Judge's replies turned down | none of 50 | none of 65 |
+| Judge's cost | $0.44 | $0.58 |
+
+- **News that ends nothing ended nothing** (J29 to J32), and the three
+  statements in those threads that do end something were written.
+- **One ending of the earlier run was not given again, and that is the
+  revision at work.** The staging deploys that kept timing out (J20.1)
+  were replaced, under revision 10, by "three staging deploys since the
+  pool change, no timeouts" (J20.15). Nobody says the fault is fixed.
+  Under revision 11 the two are related (`see`) and the fault report stays
+  current. The case counted either as right, since careful readers could
+  take it both ways, and that is where an ending is now withheld. Every
+  other ending was written as before.
+- **Smaller judges kept their true endings, mostly.** The ten threads that
+  end something or tempt a judge to (J01, J08, J10, J13, J22, J25, J29 to
+  J32) were read by Sonnet 5.5 and Haiku 5.5 at effort low. Neither wrote
+  a wrong ending. Sonnet was right on 23 of 23 pairs. Haiku was right on
+  20: its check let the bakery's doubt stand after the lease was signed
+  (J32), which is a true ending lost to the stricter question, and its
+  first read missed the last shift (J31), as it also did under revision
+  10.
+- **None of this shows that the revision prevents the fault it was written
+  for.** Under revision 10 these three judges already wrote no wrong
+  ending on J29 to J32. The fault was found on a host's judge, on a
+  conversation we have not read, and is tested there. What these runs
+  show is what the revision costs: one doubtful ending withheld on the
+  judge we use, and one true ending lost on the smallest.
+
+**2026-12-02, an ending is not reasoned out (rubric revision 12)** ($0.71,
+and $0.28 for the smaller runs). Revision 11 did not stop the fault it
+was written for, on the host's judge or on ours. The two statements at
+issue cannot both be true, which is what revision 11 asks, and so both
+reads still called the earlier ones replaced. What was wrong is that the
+later statement never says what became of the earlier matter: it takes a
+state of affairs for granted, and the ending was reasoned out. Revision 12
+asks for a later memory that speaks of the very thing and says what
+became of it. Opus 5.5 at effort medium, one run of all 36 threads with a
+window of seven days.
+
+| | Revision 11, 32 threads | Revision 12, 36 threads |
+|---|---|---|
+| Scored pairs right | 77 of 77 | 86 of 86 |
+| Arrows held for a check | 20 | 25 |
+| Written after their check | 20 | 23 |
+| Other memories the checks answered for | 70 | 78 |
+| Of those, ended or put in dispute by the check | none | none |
+| Judge's replies turned down | none of 65 | none of 76 |
+| Judge's cost | $0.58 | $0.70 |
+
+- **Nothing was ended by reasoning** (J33 to J36), and the statement in
+  each of those threads that does say how the matter came out was written
+  as an ending. Every ending of the run of revision 11 was written again.
+- **The two held arrows not written were both doubtful ones.** The brisket
+  (J35.2) was put in dispute with the diet by the first read, and the
+  check let the diet stand. The marathon given up (J01) was held to
+  withdraw the training plan as well as the goal, as before.
+- **Smaller judges.** Fourteen threads that end something or tempt a judge
+  to (J01, J08, J10, J13, J22, J25, J29 to J36), at effort low. Neither
+  wrote a wrong ending. Sonnet 5.5 was right on 31 of 32 pairs and wrote
+  an ending in every thread that has one. Haiku 5.5 was right on 29: its
+  first read missed two true endings (J25, J31) and its check let one
+  stand (J33).
+- **These threads did not show the fault under the earlier revisions
+  either.** Under revision 10, Opus, Sonnet and Haiku already ended
+  nothing in J33 to J36 that they should not. The case that showed the
+  fault is a host's, and it was replayed on our judge from the host's
+  record: there the check called the earlier statements replaced under
+  revisions 10 and 11 every time, and let them stand under revision 12
+  every time. So the evidence that the revision works is one case, seen
+  before the revision was written. What our own threads add is that the
+  rule holds in other subjects and that true endings survive it.
+

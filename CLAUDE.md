@@ -186,6 +186,13 @@ are, and the judge decides how they relate.
   is ended that two reads did not end, and none is put in dispute that two
   reads did not find at odds. The setting `second_read` turns this off;
   nothing else does.
+- A bead is ended only by a statement it can no longer be true beside,
+  and one that speaks of the very thing it states and says what became of
+  it. An ending is never reasoned out from what a later statement takes
+  for granted: then the two are related or put in dispute, and both stay
+  current. News of progress, in either direction, ends nothing, and where
+  careful readers could disagree whether an earlier statement is over, it
+  stands.
 - A check is asked a question of its own and has to answer it: of every
   bead shown beside the new one, whether it still stands. A reply that
   leaves one out is rejected. A read that is asked what a bead is related
