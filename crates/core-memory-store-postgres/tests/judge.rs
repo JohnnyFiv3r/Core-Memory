@@ -2654,6 +2654,199 @@ fn what_a_source_names_is_shown_however_far_back_and_ahead_of_the_nearest() {
     );
 }
 
+/// A document of one chunk for each of `parts`: each is a paragraph too
+/// long to share a chunk with the next.
+fn document(id: &str, minutes: u32, parts: &[&str]) -> SourceEvent {
+    let text: Vec<String> = parts
+        .iter()
+        .map(|part| format!("{part}. {}", "More of the same follows. ".repeat(50)))
+        .collect();
+    serde_json::from_value(json!({
+        "scope": "acme",
+        "source_ns": "notes",
+        "external_id": id,
+        "profile_id": "core.document",
+        "occurred_at": {
+            "at": format!("2026-10-26T{:02}:{:02}:00Z", 12 + minutes / 60, minutes % 60),
+            "precision": "second"
+        },
+        "media_type": "text/markdown",
+        "content": {"text": text.join("\n\n")},
+        "parser_contract_version": "notes/1"
+    }))
+    .unwrap()
+}
+
+#[test]
+fn each_event_a_source_names_is_shown_before_any_is_shown_twice() {
+    // A window of four beads, which what a source names fills: nothing is
+    // shown here for being near in time.
+    let mut w = judging("max_new_beads = 1\nmax_window_beads = 4\nmax_conflict_beads = 0");
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    let judge_all = |w: &mut World| {
+        while let JudgeRound::Handled(_) = round(w, &transport) {}
+    };
+    // What the judge was shown beside the last new bead: the first words
+    // of each memory, and the handles the new one names.
+    let last = |requests: &Mutex<Vec<ModelRequest>>| -> (Vec<String>, Value) {
+        let (listed, new) = shown(requests.lock().unwrap().last().unwrap());
+        let starts = listed
+            .iter()
+            .map(|m| {
+                let text = m["text"].as_str().unwrap();
+                text.split(". ").next().unwrap().to_string()
+            })
+            .collect();
+        (starts, new[0].clone())
+    };
+    let named_by = |new: &Value, how: &str| -> usize {
+        new.get(how).and_then(Value::as_array).map_or(0, Vec::len)
+    };
+    let elsewhere = |id: &str| {
+        Some(ObjectRef {
+            source_ns: Some("slack/T01".into()),
+            external_id: id.into(),
+            revision: None,
+        })
+    };
+
+    // A question, the turn that answered it, a note of six chunks, and
+    // then other business, so that none of them is near what comes next.
+    bead(
+        &mut w,
+        &said("question", 0, "Which day does the freeze start."),
+    );
+    bead(
+        &mut w,
+        &said("turn", 1, "Noted: the freeze starts on Friday."),
+    );
+    let (_, first) = w.accept(&document(
+        "note-1",
+        2,
+        &[
+            "Part one",
+            "Part two",
+            "Part three",
+            "Part four",
+            "Part five",
+            "Part six",
+        ],
+    ));
+    assert_eq!(first.len(), 6);
+    for n in 0..5u32 {
+        bead(
+            &mut w,
+            &said(
+                &format!("later-{n}"),
+                300 + n,
+                &format!("Other business {n}."),
+            ),
+        );
+    }
+    judge_all(&mut w);
+
+    // A new version of the note that names the earlier one alone is shown
+    // its first four chunks, in their order.
+    bead(
+        &mut w,
+        &naming(
+            document("note-2", 400, &["Second draft"]),
+            "revision_of",
+            "note-1",
+        ),
+    );
+    judge_all(&mut w);
+    let (listed, new) = last(&requests);
+    assert_eq!(listed, ["Part one", "Part two", "Part three", "Part four"]);
+    assert_eq!(named_by(&new, "revision_of"), 4);
+
+    // One that also says which turn it belongs under is shown that turn.
+    // The earlier version does not take its place, however long it is.
+    let mut third = naming(
+        document("note-3", 410, &["Third draft"]),
+        "revision_of",
+        "note-1",
+    );
+    third.structure.parent = elsewhere("turn");
+    bead(&mut w, &third);
+    judge_all(&mut w);
+    let (listed, new) = last(&requests);
+    assert_eq!(
+        listed,
+        [
+            "Noted: the freeze starts on Friday.",
+            "Part one",
+            "Part two",
+            "Part three"
+        ]
+    );
+    assert_eq!(
+        (named_by(&new, "parent"), named_by(&new, "revision_of")),
+        (1, 3)
+    );
+
+    // With what it replies to as well, each of the three has a place, and
+    // the one left over goes to the earlier version: the other two have
+    // no second bead to show.
+    let mut fourth = naming(
+        document("note-4", 420, &["Fourth draft"]),
+        "revision_of",
+        "note-1",
+    );
+    fourth.structure.parent = elsewhere("turn");
+    fourth.structure.reply_to = elsewhere("question");
+    bead(&mut w, &fourth);
+    judge_all(&mut w);
+    let (listed, new) = last(&requests);
+    assert_eq!(
+        listed,
+        [
+            "Which day does the freeze start.",
+            "Noted: the freeze starts on Friday.",
+            "Part one",
+            "Part two"
+        ]
+    );
+    assert_eq!(
+        (
+            named_by(&new, "reply_to"),
+            named_by(&new, "parent"),
+            named_by(&new, "revision_of")
+        ),
+        (1, 1, 2)
+    );
+
+    // A reply to the note that belongs under the turn: the turn has its
+    // place, and what is left over goes to what is replied to.
+    let mut reply = said("reply", 430, "About that note.");
+    reply.structure.reply_to = Some(ObjectRef {
+        source_ns: Some("notes".into()),
+        external_id: "note-1".into(),
+        revision: None,
+    });
+    reply.structure.parent = elsewhere("turn");
+    bead(&mut w, &reply);
+    judge_all(&mut w);
+    let (listed, new) = last(&requests);
+    assert_eq!(
+        listed,
+        [
+            "Noted: the freeze starts on Friday.",
+            "Part one",
+            "Part two",
+            "Part three"
+        ]
+    );
+    assert_eq!(
+        (named_by(&new, "reply_to"), named_by(&new, "parent")),
+        (3, 1)
+    );
+}
+
 #[test]
 fn a_dispute_is_shown_first_only_while_both_sides_are_current() {
     let mut w = judging("max_new_beads = 1\nmax_window_beads = 2\nmax_conflict_beads = 2");

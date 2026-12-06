@@ -1122,10 +1122,18 @@ open disputes come before them, most recent first, up to
 `max_conflict_beads`. Between the two come the beads of the events a new
 bead's source names in its own scope, as what it is a revision of
 (`revision_of`), replies to (`reply_to`) or belongs under (`parent`),
-however far apart in time they are: the latest revision of each first, in
-the order of its chunks, up to four for each new bead. The source said the
-two are related, so the judge is shown them; how they relate is still the
-judge's to say. A source that names an event this way is how a document
+however far apart in time they are, up to four for each new bead. Each
+event named is given a bead before any is given a second: an earlier
+version of many chunks does not take the places of the message its source
+says the new one answers or belongs under. Through engine version 2.6.2 it
+did, and a note written in a session, sent with the turn that wrote it as
+its `parent`, was read beside its own earlier versions and never beside
+that turn. What is left over goes first to what the bead replies to and
+belongs under, since a version its source replaced is shown as no longer
+current and a judge ends nothing there. Of one event the latest revision
+comes first, in the order of its chunks. The source said the two are
+related, so the judge is shown them; how they relate is still the judge's
+to say. A source that names an event this way is how a document
 that was replaced, such as a report attached again under the same name,
 meets its earlier version once they are hours apart. That the earlier
 version is replaced no longer waits for the judge: the source said it, and
