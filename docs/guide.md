@@ -785,6 +785,18 @@ curl -s localhost:7600/v1/recall -H "Authorization: Bearer $TOKEN" \
 - **The query is sent to the embedder only if something that would be
   searched has a vector** to compare it with.
 
+It costs one lookup for each chunk that holds a word of the query, to find
+which source sent it, and the words are still looked up in the index of
+the whole store. So a search kept to a small source costs about what the
+same search of everything does, and one that keeps most of a store costs
+up to about twice that. Where measured, in a store of 100,000 chunks of 60
+words each, one in a hundred of them from the source named: a query whose
+words 7 in 100 chunks hold took 70 milliseconds of everything, 50 kept to
+that source and 115 with it left out; a query that nearly every chunk
+holds a word of took 0.7 seconds, 0.8 and 1.4. By meaning, every vector of
+the scopes is read as before and each is looked up the same way; that was
+not measured.
+
 ### Recalling by meaning
 
 Words find a chunk only if the chunk holds them. "What do we charge" does

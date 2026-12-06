@@ -1955,8 +1955,12 @@ An event's source is a column of `events`, so this needs no table, index or
 migration: each chunk considered is taken to its event by the two primary
 keys. The words are still looked up in the index of the whole store, so
 the cost follows what holds the words there and not how much the sources
-named sent. An erased event keeps no source name, and is searched by
-nothing.
+named sent: a search kept to a small source costs about what the search of
+everything does, and one that keeps most of a store costs up to about
+twice that, where measured on 100,000 chunks. A column of the source on
+the chunk's own row would take the lookup away. That is a migration, and
+it waits for a store on which the lookup is what a search waits for. An
+erased event keeps no source name, and is searched by nothing.
 
 It is the engine process that searches, not a function in the database.
 The search by meaning needs the query's vector, which only the engine can

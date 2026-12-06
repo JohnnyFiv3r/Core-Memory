@@ -35,7 +35,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::connect::SearchLimits;
-use crate::embed::{chosen, dimensions, event_of, from_sources, listed, named, vector_schema};
+use crate::embed::{SourceOf, chosen, dimensions, from_sources, listed, named, vector_schema};
 use crate::error::{backend, corrupt};
 use crate::store::{PostgresStore, read_transaction, to_u32, to_u64};
 
@@ -245,6 +245,7 @@ struct Reach {
     chunks: Option<Vec<Uuid>>,
     only: Option<Vec<String>>,
     except: Option<Vec<String>>,
+    sources: Sources,
 }
 
 impl Reach {
@@ -255,7 +256,14 @@ impl Reach {
             chunks: chosen(chunks),
             only,
             except,
+            sources: sources.clone(),
         }
+    }
+
+    /// The condition that an event came from a source searched, for a
+    /// statement whose parameters `only` and `except` are this reach's.
+    fn sourced(&self, of: &SourceOf<'_>, only: u8, except: u8) -> String {
+        from_sources(&self.sources, of, only, except)
     }
 }
 
@@ -279,7 +287,7 @@ fn nearest(
         return Ok(Near::NotInstalled);
     };
     let size = dimensions(&question.vector)?;
-    let searched = from_sources(&event_of("v.chunk_id"), 9, 10);
+    let searched = reach.sourced(&SourceOf::Chunk("v.chunk_id"), 9, 10);
     let sql = format!(
         "SELECT near.chunk_id, near.distance::float4
                    FROM (SELECT v.chunk_id,
@@ -333,8 +341,8 @@ fn compared(
     question: &QuestionVector,
     reach: &Reach,
 ) -> Result<RecallCompared, StoreError> {
-    let vectors = from_sources(&event_of("v.chunk_id"), 6, 7);
-    let beads = from_sources("b.event_id", 6, 7);
+    let vectors = reach.sourced(&SourceOf::Chunk("v.chunk_id"), 6, 7);
+    let beads = reach.sourced(&SourceOf::Event("b.event_id"), 6, 7);
     let row = tx
         .query_one(
             &format!(
@@ -434,7 +442,7 @@ fn worded(
                   GROUP BY b.bead_id, b.time_at, b.seq
                   ORDER BY 2 DESC, b.time_at DESC, b.seq DESC
                   LIMIT $3",
-                searched = from_sources("c.event_id", 5, 6)
+                searched = reach.sourced(&SourceOf::Event("c.event_id"), 5, 6)
             );
             within(tx, limits, |tx| {
                 tx.query(
@@ -484,7 +492,7 @@ fn worded(
             // A chunk of a source that is not searched is left out here,
             // before any word is weighed, so the weights are those of the
             // sources searched.
-            let searched = from_sources(&event_of("t.chunk_id"), 5, 6);
+            let searched = reach.sourced(&SourceOf::Chunk("t.chunk_id"), 5, 6);
             let held = match reach.chunks {
                 None => format!(
                     "SELECT w.stem, h.chunk_id

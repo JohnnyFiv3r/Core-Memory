@@ -275,7 +275,7 @@ impl PostgresStore {
         embedder_rev: &Sha256Digest,
     ) -> Result<MeaningReady, StoreError> {
         let (only, except) = listed(sources);
-        let searched = from_sources(&event_of("c.chunk_id"), 5, 6);
+        let searched = from_sources(sources, &SourceOf::Chunk("c.chunk_id"), 5, 6);
         // One statement, so one snapshot, and the schema version first.
         let row = read_one(
             self.client()?,
@@ -327,26 +327,44 @@ pub(crate) fn listed(sources: &Sources) -> (Option<Vec<String>>, Option<Vec<Stri
     (only.map(<[String]>::to_vec), except.map(<[String]>::to_vec))
 }
 
-/// The event a chunk belongs to, as an expression, for a table that holds
-/// the chunk's ID and not its event's.
-pub(crate) fn event_of(chunk: &str) -> String {
-    format!("(SELECT sc.event_id FROM core_memory.chunks AS sc WHERE sc.chunk_id = {chunk})")
+/// What a statement has to go by to find the event whose source is
+/// checked: the event's ID, or the ID of one of its chunks. Either is an
+/// SQL expression of the statement's own.
+pub(crate) enum SourceOf<'a> {
+    Event(&'a str),
+    Chunk(&'a str),
 }
 
-/// A condition on the event `event`: that it came under a source that is
-/// searched. `only` and `except` number the two parameters of [`listed`].
+/// A condition on an event: that it came from a source that is searched.
+/// `only` and `except` number the two parameters of [`listed`], and
+/// `sources` are the sources they were made from.
 ///
-/// With neither list the condition holds for every event and no row is
-/// read for it. An erased event has no source left and is in no list: its
-/// text is gone, so there is nothing of it to search either way.
-pub(crate) fn from_sources(event: &str, only: u8, except: u8) -> String {
+/// It is a join the planner may run whichever way is cheaper: looked up
+/// row by row where few rows are asked about, hashed once where many are.
+/// Where every source is searched it is no join at all, and no row is read
+/// for it. An erased event has no source left and is in no list: its text
+/// is gone, so there is nothing of it to search either way.
+pub(crate) fn from_sources(sources: &Sources, of: &SourceOf<'_>, only: u8, except: u8) -> String {
+    if matches!(sources, Sources::All) {
+        // Both parameters stay in the statement, so its parameters are the
+        // same whatever is asked.
+        return format!("(${only}::text[] IS NULL AND ${except}::text[] IS NULL)");
+    }
+    let event = match of {
+        SourceOf::Event(event) => {
+            format!("core_memory.events AS se WHERE se.event_id = {event}")
+        }
+        SourceOf::Chunk(chunk) => format!(
+            "core_memory.chunks AS sc
+                        JOIN core_memory.events AS se ON se.event_id = sc.event_id
+                       WHERE sc.chunk_id = {chunk}"
+        ),
+    };
     format!(
-        "((${only}::text[] IS NULL AND ${except}::text[] IS NULL)
-          OR EXISTS (SELECT 1
-                       FROM core_memory.events AS se
-                      WHERE se.event_id = {event}
-                        AND (${only}::text[] IS NULL OR se.source_ns = ANY (${only}))
-                        AND (${except}::text[] IS NULL OR se.source_ns <> ALL (${except}))))"
+        "EXISTS (SELECT 1
+                   FROM {event}
+                    AND (${only}::text[] IS NULL OR se.source_ns = ANY (${only}))
+                    AND (${except}::text[] IS NULL OR se.source_ns <> ALL (${except})))"
     )
 }
 
