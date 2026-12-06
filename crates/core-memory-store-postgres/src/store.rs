@@ -16,7 +16,7 @@ use core_memory_core::store::{
     MeaningReady, Permit, PermitRequest, PermittedChunk, PinKind, PinResult, Purpose, ReadBatch,
     ScopeInfo, ScopeState, Sending, Store, StoredEvent, WorkCounts, WorkItem, WorkNext, WorkUpdate,
 };
-use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, StoreError};
+use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, Sources, StoreError};
 use postgres::types::{Json, ToSql};
 use postgres::{Client, GenericClient, IsolationLevel, Row, SimpleQueryMessage, Transaction};
 use time::OffsetDateTime;
@@ -1189,10 +1189,11 @@ impl Store for PostgresStore {
         &mut self,
         scopes: &ScopeGrants,
         chunks: Option<&[ChunkId]>,
+        sources: &Sources,
         destination: &str,
         embedder_rev: &Sha256Digest,
     ) -> Result<MeaningReady, StoreError> {
-        let ready = self.read_meaning_ready(scopes, chunks, destination, embedder_rev);
+        let ready = self.read_meaning_ready(scopes, chunks, sources, destination, embedder_rev);
         self.settled(ready)
     }
 

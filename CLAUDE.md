@@ -46,7 +46,11 @@ It is never evidence, and what is returned is always the chunk's stored
 text. A search is a recall's search alone, read up to 2,000 matches deep
 and answered with IDs, for a caller that reads the store itself. It may be
 confined to chunks the caller names, and is then the search of those
-chunks alone: nothing outside them is matched, weighed or counted.
+chunks alone: nothing outside them is matched, weighed or counted. A recall
+or a search may be kept to the sources a caller names, or to all but
+those, on the same terms. That confines what is searched and nothing
+after it: what replaced a match answers for it, and arrows are followed,
+whichever source sent them.
 
 PostgreSQL is the only store and the system of record. The engine owns the
 `core_memory` schema. A host such as memoriesQL runs the engine against its
@@ -332,6 +336,7 @@ Tests fail if a function or a store call takes another lock first.
   the embedder without a receipt, and only when a scope that would be
   searched holds vectors of that embedder and allows its destination now.
   A search confined to chunks sends it only when one of those chunks does.
+  One kept to some sources sends it only when a chunk they sent does.
   Asked for the words only, it is sent nowhere. It is never stored or
   logged. Only vectors of scopes that allow the destination now are
   compared, so a scope that takes its consent back is no longer searched

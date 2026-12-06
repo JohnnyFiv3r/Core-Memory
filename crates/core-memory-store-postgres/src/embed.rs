@@ -11,7 +11,7 @@ use core_memory_contract::{ChunkId, Sha256Digest, Timestamp};
 use core_memory_core::store::{
     CallFinished, EmbedBatch, EmbedFinish, LeasedChunk, MeaningReady, Purpose, ScopeState,
 };
-use core_memory_core::{ScopeGrants, StoreError};
+use core_memory_core::{ScopeGrants, Sources, StoreError};
 use postgres::GenericClient;
 use uuid::Uuid;
 
@@ -270,13 +270,17 @@ impl PostgresStore {
         &mut self,
         scopes: &ScopeGrants,
         chunks: Option<&[ChunkId]>,
+        sources: &Sources,
         destination: &str,
         embedder_rev: &Sha256Digest,
     ) -> Result<MeaningReady, StoreError> {
+        let (only, except) = listed(sources);
+        let searched = from_sources(&event_of("c.chunk_id"), 5, 6);
         // One statement, so one snapshot, and the schema version first.
         let row = read_one(
             self.client()?,
-            "SELECT v.version,
+            &format!(
+                "SELECT v.version,
                     EXISTS (SELECT 1
                               FROM pg_catalog.pg_extension AS x
                              WHERE x.extname = 'vector'
@@ -288,14 +292,18 @@ impl PostgresStore {
                                AND d.state = 'granted'
                              WHERE c.embedder_rev = $1
                                AND ($3::text[] IS NULL OR c.scope = ANY ($3))
-                               AND ($4::uuid[] IS NULL OR c.chunk_id = ANY ($4)))
+                               AND ($4::uuid[] IS NULL OR c.chunk_id = ANY ($4))
+                               AND {searched})
                FROM (SELECT max(m.version) AS version
-                       FROM core_memory.schema_migrations AS m) AS v",
+                       FROM core_memory.schema_migrations AS m) AS v"
+            ),
             &[
                 &embedder_rev.as_bytes().as_slice(),
                 &destination,
                 &named(scopes),
                 &chosen(chunks),
+                &only,
+                &except,
             ],
         )?;
         Ok(match (row.get::<_, bool>(1), row.get::<_, bool>(2)) {
@@ -310,6 +318,36 @@ impl PostgresStore {
 /// it is confined to none, which searches every chunk of its scopes.
 pub(crate) fn chosen(chunks: Option<&[ChunkId]>) -> Option<Vec<Uuid>> {
     chunks.map(|chunks| chunks.iter().map(|c| c.0).collect())
+}
+
+/// The sources a search reads, as two query parameters: the only ones, and
+/// the ones left out. Both are `None` where every source is searched.
+pub(crate) fn listed(sources: &Sources) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    let (only, except) = sources.lists();
+    (only.map(<[String]>::to_vec), except.map(<[String]>::to_vec))
+}
+
+/// The event a chunk belongs to, as an expression, for a table that holds
+/// the chunk's ID and not its event's.
+pub(crate) fn event_of(chunk: &str) -> String {
+    format!("(SELECT sc.event_id FROM core_memory.chunks AS sc WHERE sc.chunk_id = {chunk})")
+}
+
+/// A condition on the event `event`: that it came under a source that is
+/// searched. `only` and `except` number the two parameters of [`listed`].
+///
+/// With neither list the condition holds for every event and no row is
+/// read for it. An erased event has no source left and is in no list: its
+/// text is gone, so there is nothing of it to search either way.
+pub(crate) fn from_sources(event: &str, only: u8, except: u8) -> String {
+    format!(
+        "((${only}::text[] IS NULL AND ${except}::text[] IS NULL)
+          OR EXISTS (SELECT 1
+                       FROM core_memory.events AS se
+                      WHERE se.event_id = {event}
+                        AND (${only}::text[] IS NULL OR se.source_ns = ANY (${only}))
+                        AND (${except}::text[] IS NULL OR se.source_ns <> ALL (${except}))))"
+    )
 }
 
 /// The length of a vector as the store counts it.

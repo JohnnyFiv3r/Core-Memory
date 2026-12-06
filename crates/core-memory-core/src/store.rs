@@ -22,7 +22,7 @@ use core_memory_contract::{
 use crate::engine::ScopeGrants;
 use crate::error::StoreError;
 use crate::model::{BudgetConfig, Usage};
-use crate::recall::{RecallQuery, SearchQuery};
+use crate::recall::{RecallQuery, SearchQuery, Sources};
 
 /// Whether a scope takes new events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1163,15 +1163,16 @@ pub trait Store {
     /// [`Store::finish_call`] records it.
     fn finish_embedding(&mut self, finish: &EmbedFinish<'_>) -> Result<CallFinished, StoreError>;
 
-    /// Whether a question asked of `scopes`, and of `chunks` alone if any
-    /// are named, could be compared with vectors of the embedder
-    /// `embedder_rev` at all, before anything is sent to have the question
-    /// embedded. Only vectors of scopes that allow `destination` now are
-    /// compared.
+    /// Whether a question asked of `scopes`, of `chunks` alone if any are
+    /// named and of `sources` alone, could be compared with vectors of the
+    /// embedder `embedder_rev` at all, before anything is sent to have the
+    /// question embedded. Only vectors of scopes that allow `destination`
+    /// now are compared.
     fn meaning_ready(
         &mut self,
         scopes: &ScopeGrants,
         chunks: Option<&[ChunkId]>,
+        sources: &Sources,
         destination: &str,
         embedder_rev: &Sha256Digest,
     ) -> Result<MeaningReady, StoreError>;

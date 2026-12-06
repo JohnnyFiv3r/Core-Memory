@@ -1541,6 +1541,69 @@ fn a_search_answers_with_ids_on_a_recalls_terms() {
         (StatusCode::BAD_REQUEST, "malformed")
     );
 
+    // Kept to a source, or with one left out, it is the search of what
+    // that leaves. A source is named by what its events carry.
+    let reply = search(
+        READER,
+        json!({"query": "launch export", "sources": ["slack/T01"]}),
+    );
+    assert_eq!(
+        (&reply.body["found"], &reply.body["matched"]),
+        (&json!("matched"), &json!(2))
+    );
+    for body in [
+        json!({"query": "launch export", "sources": ["slack"]}),
+        json!({"query": "launch export", "except_sources": ["slack/T01"]}),
+    ] {
+        let reply = search(READER, body);
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(
+            (&reply.body["found"], &reply.body["matched"]),
+            (&json!("no_match"), &json!(0))
+        );
+    }
+    // A recall takes the same two lists.
+    let recall = |body: Value| s.call("POST", "/v1/recall", Some(READER), Some(body));
+    assert_eq!(
+        recall(json!({"query": "launch", "sources": ["slack/T01"]})).body["found"],
+        "matched"
+    );
+    assert_eq!(
+        recall(json!({"query": "launch", "except_sources": ["slack/T01"]})).body["found"],
+        "no_match"
+    );
+    // No names, too many, a name that could not be one, and both lists at
+    // once are refused, for a recall as for a search.
+    let many: Vec<String> = (0..33).map(|n| format!("source/{n}")).collect();
+    for sources in [
+        json!({"sources": []}),
+        json!({"except_sources": []}),
+        json!({"sources": many}),
+        json!({"sources": [""]}),
+        json!({"sources": ["a\nb"]}),
+        json!({"sources": ["x".repeat(513)]}),
+        json!({"sources": ["slack/T01"], "except_sources": ["agent/s1"]}),
+    ] {
+        let mut body = json!({"query": "launch"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(sources.as_object().unwrap().clone());
+        assert_eq!(
+            search(READER, body.clone()).outcome(),
+            (StatusCode::BAD_REQUEST, "bad_sources"),
+            "{sources}"
+        );
+        assert_eq!(
+            recall(body).outcome(),
+            (StatusCode::BAD_REQUEST, "bad_sources"),
+            "{sources}"
+        );
+    }
+    assert_eq!(
+        search(READER, json!({"query": "launch", "sources": "slack/T01"})).outcome(),
+        (StatusCode::BAD_REQUEST, "malformed")
+    );
+
     // What is refused, and for whom, is as for a recall.
     assert_eq!(
         search(READER, json!({"query": "launch", "depth": 2001})).outcome(),
