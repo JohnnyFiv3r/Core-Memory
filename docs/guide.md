@@ -521,8 +521,11 @@ to that many in all, in a list of their own after the others. They never
 take the place of a near memory, and they add little: a dozen memories
 beside 48 or more. The judge is told that shared words are why they are
 shown and no reason to relate them, and a memory shown this way is never
-made one memory with a new one: the two are related by an arrow or not at
-all. The search asks no model and costs nothing but the database's time;
+made one memory with a new one, directly or through memories that are one
+already: the two are related by an arrow or not at all. The exception is a
+long message, whose first piece may be found for its last: pieces of one
+message are one memory however far apart. The search asks no model and
+costs nothing but the database's time;
 on a store so large that it runs past the time
 [a search may take](#recalling), the read goes ahead without it.
 

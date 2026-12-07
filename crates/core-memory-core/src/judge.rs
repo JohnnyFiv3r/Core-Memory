@@ -135,7 +135,8 @@ pub const RUBRIC_REV: u32 = 15;
 /// each memory joined to the one it carries on from. Only two groups that
 /// are already recorded are not joined into one.
 /// Revision 9: `same-memory` between a new memory and one a search found
-/// from further back is refused, unless the two are pieces of one message.
+/// from further back is refused, said outright or through others, unless
+/// the two are pieces of one message.
 pub const JUDGE_VALIDATOR_REV: u32 = 9;
 
 const BINDING_REV_DOMAIN: &str = "core-memory/judge-binding-rev/v1";
@@ -1467,6 +1468,21 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
             continue;
         };
         for other in (0..new).filter(|other| joins.find(*other) == memory) {
+            // A join through other memories makes the two one just as a
+            // join said outright does.
+            if listing.is_found(other) && listing.beads[other].key != listing.beads[new].key {
+                problems.push(
+                    Fault::Group,
+                    format!(
+                        "{} would be one memory with {}, which is in `earlier` and said at another \
+                         time: the same-memory answers join them through memories that are one \
+                         already. Give an arrow in place of same-memory",
+                        listing.handle(new),
+                        listing.handle(other),
+                    ),
+                );
+                continue;
+            }
             let says = Says::Arrow(Arrow::SameMemory, false);
             // The one thing that cannot be said beside it is `unsure`:
             // the arrow has no direction to be given twice.
@@ -5062,5 +5078,36 @@ mod tests {
         );
         let judged = judged(&said, &shown).unwrap();
         assert_eq!(judged.groups.len(), 1);
+    }
+
+    #[test]
+    fn a_found_memory_is_not_joined_through_others_either() {
+        // The found memory and one of the window are one memory already.
+        let mut found = bead(2, 2, "The shop would sell tea.");
+        let mut near = bead(10, 100, "About that shop: it needs a counter.");
+        found.group = Some(id(99));
+        near.group = Some(id(99));
+        let new = || bead(20, 200, "And the shop needs a till.");
+        let joins = |shown: &Shown, to: &str| {
+            reply(
+                shown,
+                vec![json!({"id": "N1", "unsure": [], "related": [
+                    {"to": to, "arrow": "same-memory"}]})],
+            )
+        };
+        let shown = read_with(vec![near.clone()], vec![found.clone()], vec![new()]);
+        let said = joins(&shown, "B1");
+        let refused = validate(&said.to_string(), &shown, Names::MustBeFound).unwrap_err();
+        assert_eq!(refused.faults, [Fault::Group]);
+        let told = problems(&said, &shown);
+        assert!(told.contains("N1 would be one memory with B2"), "{told}");
+
+        // Pieces of the new memory's own message are no bar, however they
+        // were joined.
+        found.key = near.key.clone();
+        let mut last = new();
+        last.key = near.key.clone();
+        let shown = read_with(vec![near], vec![found], vec![last]);
+        assert!(judged(&joins(&shown, "B1"), &shown).is_ok());
     }
 }
