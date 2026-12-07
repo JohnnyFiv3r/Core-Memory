@@ -604,7 +604,10 @@ changes or reports on as well as to what prompted it.
 $0.23 for the smaller runs). Revision 11 asks both reads whether an
 earlier memory can still be true, as it stands, beside the new one, where
 they were asked what a reader should now go by. Opus 5.5 at effort medium,
-one run of all 32 threads with a window of seven days.
+one run of all 32 threads with a window of seven days. This run and the
+next were scored while the endings of J29 and later were right either way
+round, so their scores do not show which of two memories was ended there,
+and their exports are not kept to show it.
 
 | | Revision 10, 28 threads | Revision 11, 32 threads |
 |---|---|---|
