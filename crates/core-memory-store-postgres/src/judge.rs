@@ -402,26 +402,28 @@ fn near<C: GenericClient>(
         }
     }
 
-    // What each new bead's source names: the event it is a revision of,
-    // replies to or belongs under, in its own scope. The source says the
-    // two are related, so they are shown however far apart in time they
-    // are: the latest revision first, each in the order of its chunks, up
-    // to NAMED_PER_BEAD for each new bead. Only beads that may be shown and
+    // What each new bead's source names: the event it replies to, belongs
+    // under or is a revision of, in its own scope. The source says the two
+    // are related, so they are shown however far apart in time they are,
+    // up to NAMED_PER_BEAD for each new bead. Each event named is given a
+    // bead before any is given a second, so a long earlier version does
+    // not take the places of the message its source says it answers. What
+    // is left over goes first to what it replies to and belongs under: a
+    // version its source replaced is shown as no longer current, and a
+    // judge ends nothing there. Of one event the latest revision comes
+    // first, in the order of its chunks. Only beads that may be shown and
     // are not waiting to be judged themselves, as by time.
     for bead in new {
         let structure = &bead.details.structure;
-        let mut taken = 0;
+        let mut named: Vec<Vec<Uuid>> = Vec::new();
         for reference in [
-            &structure.revision_of,
             &structure.reply_to,
             &structure.parent,
+            &structure.revision_of,
         ]
         .into_iter()
         .flatten()
         {
-            if taken >= NAMED_PER_BEAD {
-                break;
-            }
             let source_ns = reference
                 .source_ns
                 .as_deref()
@@ -464,15 +466,31 @@ fn near<C: GenericClient>(
                         &request.destination,
                         &new_ids,
                         &rev,
-                        &i64::try_from(NAMED_PER_BEAD - taken).unwrap_or(i64::MAX),
+                        &i64::try_from(NAMED_PER_BEAD).unwrap_or(i64::MAX),
                     ],
                 )
                 .map_err(backend)?;
-            for row in &rows {
-                let id: Uuid = row.get(0);
-                if !asked.contains(&id) && !wanted.contains(&id) {
-                    wanted.push(id);
+            named.push(
+                rows.iter()
+                    .map(|row| row.get::<_, Uuid>(0))
+                    .filter(|id| !asked.contains(id) && !wanted.contains(id))
+                    .collect(),
+            );
+        }
+        // A bead from each event named in turn, then a second from each,
+        // until the new bead has its number.
+        let mut taken = 0;
+        'turns: for turn in 0..NAMED_PER_BEAD {
+            for of_one in &named {
+                let Some(id) = of_one.get(turn) else {
+                    continue;
+                };
+                if !wanted.contains(id) {
+                    wanted.push(*id);
                     taken += 1;
+                    if taken == NAMED_PER_BEAD {
+                        break 'turns;
+                    }
                 }
             }
         }

@@ -559,7 +559,8 @@ What it says is stored as IDs and fixed words, never as text:
 Code decides nothing here but what the judge is shown, and it goes by time
 and by what a source names: an event's `revision_of`, `reply_to` or
 `parent` brings the beads of the event it names into the judge's view,
-however long ago it was. It never proposes a pair or an edge. What a source
+however long ago it was: up to four for each new memory, and one of each
+event named before a second of any. It never proposes a pair or an edge. What a source
 says it replaced is ended without the judge, as
 [Versions of one thing](#versions-of-one-thing) says; the judge is still
 shown it, and still says how the two relate.
