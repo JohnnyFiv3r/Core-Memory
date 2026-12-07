@@ -354,16 +354,13 @@ class Explore(unittest.TestCase):
         self.assertIn("- s12 repl s2 (a control)", ran.out)
 
     def test_unrelated_material_is_searched_too_and_an_arrow_to_it_is_wrong(self):
-        also = [
-            event("x1", {"text": "Our landlord raised the deposit again."}, "Zed"),
-            event("x2", {"text": "   "}, "Zed"),
-        ]
+        also = [event("x1", {"text": "Our landlord raised the deposit again."}, "Zed")]
         script = {"so that is off": [
             {"searches": [["cause-by", "landlord raised deposit"]]},
             {"answer": [["raised the deposit", "cause-by"]]},
         ]}
         ran = run(script, pairs=PLAN, also=also)
-        self.assertIn("The memory searched held 8 to 8 statements, 2 of them from --also.", ran.out)
+        self.assertIn("The memory searched held 7 to 7 statements, 1 of them from --also.", ran.out)
         first = json.loads(ran.sent("result")[0])[0]
         self.assertEqual((first["said_by"], first["text"]), ("Zed", "Our landlord raised the deposit again."))
         self.assertIn("Arrows written in all: 1. To a statement of its own history: 0. To a control: 0. "
@@ -484,14 +481,34 @@ class Explore(unittest.TestCase):
             ({}, "scope"),
             ({**good, "external_id": 7}, "external_id"),
             ({**good, "content": {}}, "content"),
-            ({**good, "content": {"text": 5}}, "content"),
-            ({**good, "content": {"tool_call": {**call, "output": None}}}, "content"),
+            ({**good, "content": {"text": 5}}, "content.text"),
+            ({**good, "content": {"tool_call": {**call, "output": None}}}, "content.tool_call.output"),
             ({**good, "actor": "Zed"}, "actor"),
+            ({**good, "actor": {"id": "Zed"}}, "actor.kind is missing"),
+            ({**good, "actor": {"id": "Zed", "kind": ""}}, "actor.kind"),
+            ({**good, "occurred_at": {"at": "2026-10-26T12:00:00Z"}}, "occurred_at.precision is missing"),
+            ({**good, "occurred_at": {"precision": "instant"}}, "occurred_at needs"),
+            ({**good, "occurred_at": {"at": "yesterday", "precision": "day"}}, "occurred_at.at"),
+            ({**good, "structure": {"reply_to": {}}}, "structure.reply_to.external_id is missing"),
+            ({**good, "structure": {"mood": "x"}}, "structure has a field"),
+            ({**good, "content": {"json": 9007199254740993}}, "content.json"),
+            ({**good, "content": {"text": "   "}}, "content is empty"),
+            ({**good, "occurred_at": {"at": "0000-01-01T00:00:00+01:00", "precision": "day"}},
+             "occurred_at.at falls outside"),
         ):
             ran = run(pairs=PLAN, also=[good, bad])
             self.assertNotEqual(ran.returncode, 0, bad)
             self.assertIn("extra.jsonl, line 2 is not an event", ran.err, bad)
             self.assertIn(f": {missing}", ran.err, bad)
+
+    def test_json_is_written_as_the_store_writes_it(self):
+        # RFC 8785, as `core-memory ingest` stored these.
+        for given, stored in (("0.00001", "0.00001"), ("1e-7", "1e-7"), ("1.0", "1"), ("-0.0", "0"),
+                              ("123.456", "123.456"), ("5e-324", "5e-324"), ("1.5e-9", "1.5e-9"),
+                              ("100000000000000.5", "100000000000000.5")):
+            self.assertEqual(explore.events.canonical(json.loads(given)), stored, given)
+        self.assertEqual(explore.events.canonical({"b": [True, None], "a": "\u00e9\n"}),
+                         '{"a":"\u00e9\\n","b":[true,null]}')
 
     def test_json_content_and_tool_calls_are_searched_as_the_store_holds_them(self):
         also = [

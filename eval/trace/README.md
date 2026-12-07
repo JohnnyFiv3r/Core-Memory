@@ -182,10 +182,12 @@ it would write:
 What is searched is the export's statements more than a window before the
 new one, with those of every `--also` file: events, as `core-memory ingest`
 takes them, of material that has nothing to do with the export, to stand
-for a store of real size. Text, JSON and tool calls are all searched, and a
-line that lacks a field an event must have stops the run. An arrow to one of
-those events is a wrong arrow, and so is one to a control's earlier
-statement.
+for a store of real size. Text, JSON and tool calls are all searched, as
+the store would hold them, and a line that is not an event as the contract
+has it stops the run. What depends on a config is not checked: that the
+profile exists, which content it takes and how large an event may be. An
+arrow to one of those events is a wrong arrow, and so is one to a control's
+earlier statement.
 
 With an Anthropic API key in `CORE_MEMORY_ANTHROPIC_KEY` and the SDK
 installed (`pip install anthropic`), on the working log with the hard cases
