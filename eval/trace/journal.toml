@@ -9,8 +9,8 @@
 # [[history]] lists statements of one such history in order, each of which
 # changes, settles, carries out or reports on the one before it. `reach`
 # says how far apart its statements lie: `far` is more than 64 statements,
-# further than any one read of a judge is shown together unless its window
-# is set wider; `mid` is 6 to 48; `near` is next to each other.
+# further than a judge's window reaches unless it is set wider; `mid` is 6
+# to 48; `near` is next to each other.
 #
 # Each [[control]] is two statements that share a word, a name, a date or a
 # number and have nothing to do with each other. An arrow between them is a

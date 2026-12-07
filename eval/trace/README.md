@@ -47,8 +47,11 @@ last statement, does every earlier one come back?
 Bringing a statement back is half of a history. The other half is knowing
 that it was undone: a decision dropped, a figure revised, a guess refuted.
 A search returns such a statement like any other, with nothing to say that
-it no longer holds. A judged store can say so: an arrow that ends the
-statement points at it, or a dispute is open on it.
+it no longer holds. A judged store can say so, by the engine's own rule: an
+arrow that ends the statement points at it, even if the statement that arrow
+runs from has since been erased; its source sent a later version; or a
+dispute is open on it, which it is only while both sides are live and
+neither is ended.
 
 Where a history names the statements it undid (`undone`) and those that
 only look undone (`stands`: a rule is still the rule after an exception is
@@ -60,10 +63,11 @@ it has no answer.
 
 [journal.toml](journal.toml) is a log written for this test: the owner of a
 small boat-trip business and her assistant, 152 statements over seven
-sittings in three weeks. It names 17 histories, nine of them further apart
-than one read of a judge shows together, seven statements that a history
-undid and three that only look undone, and eight pairs of lookalikes: a
-shared word, name, date or number and nothing else.
+sittings in three weeks. It names 17 histories (nine of them further apart
+than a judge's window reaches as shipped, and six of three or more
+statements), seven statements that a history undid and three that only look
+undone, and eight pairs of lookalikes: a shared word, name, date or number
+and nothing else.
 
 The hard cases are short threads written to mislead. The log is the other
 kind of material: ordinary work, where what matters is a decision made in
@@ -111,6 +115,11 @@ python3 -I eval/trace/recover.py export.jsonl --pairs pairs.json
 ]
 ```
 
+Where several events of a scope share an `external_id` (two sources, or two
+versions of one record), name each `<source_ns>::<external_id>`, with
+`@<revision>` when it has one. A pair that names the shared ID alone is
+refused, with the names to choose from.
+
 A history of more than two statements can be given whole, in order, with
 what it undid:
 
@@ -134,8 +143,9 @@ search for its text returned, best first.
 
 `--budgets 3,5,10` sets how many statements each way is allowed, and
 `--bands 5,48` where the table by distance is cut. 48 is how many
-statements a judge is shown beside a new one unless set otherwise, so a
-pair further apart than that is one no single read was shown together.
+statements a judge is shown beside a new one for being near it, unless set
+otherwise. A pair further apart is not shown together on that account,
+though a read can still show both, as when a source names one in the other.
 
 ```bash
 python3 -I eval/trace/test_recover.py     # its own checks, on a synthetic export
@@ -188,8 +198,11 @@ Only the export's statements are used, so no judge need have read the
 store. `--cases` and `--pairs` are as for `recover.py`.
 
 The report sets the judge beside one search by the new statement's own
-words, allowed as many statements as the judge saw. It counts the earlier
-statements each brought up and those the judge gave an arrow, by which
+words: in its first 2, its first `--results` and its first `--searches`
+times `--results` statements. The last is the most the judge could be shown,
+not what it was shown, so a judge that searched less saw fewer than that
+row allows. The report counts the earlier statements that this search and
+the judge's searches brought up and those the judge gave an arrow, by which
 arrow; the arrows to controls and to `--also`; the searches made for each
 arrow; what the judge ended of what a history undid; and the calls and
 tokens it took. Only IDs and counts are printed. `--out` keeps each
@@ -314,8 +327,14 @@ By how far apart the two are, at 10 allowed:
 | 6 to 48 | 9 | 9 | 2 | 8 | 9 | 9 |
 | more than 48 | 11 | 11 | 0 | 11 | 1 | 11 |
 
-Whole histories, of 17, at 10 allowed: search 15, the arrows 8 with the
-window at 48 and 16 with it at 200.
+From each history's last statement, at 10 allowed, every earlier one came
+back in 15 of the 17 by search, and by the arrows in 8 with the window at 48
+and 16 with it at 200. Those counts take in the eleven histories of two
+statements, which the script no longer counts as whole. Of the six of three
+or more, search brings back 5. The arrows were not recounted for the six,
+and what no longer stands (below) was counted before the script took a
+dispute with an ended statement as closed: the exports of the two runs are
+not kept in this repository.
 
 What no longer stands:
 
