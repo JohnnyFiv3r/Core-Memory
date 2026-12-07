@@ -17,6 +17,8 @@ import unicodedata
 
 MAX_DEPTH = 64
 MAX_EXACT_INTEGER = 1 << 53
+# The name serde_json uses to mark a raw value inside itself.
+RAW_VALUE = "$serde_json::private::RawValue"
 PRECISIONS = ("instant", "second", "minute", "hour", "day", "month", "year", "interval", "unknown")
 
 
@@ -51,7 +53,9 @@ def parse(line):
 
 
 def check_values(value, inside):
-    """Nesting, and strings that are not Unicode text."""
+    """Nesting, strings that are not Unicode text, and the objects the
+    pinned serde_json refuses (RUSTSEC-2026-0650): any below the event's own
+    whose first key is its mark for a raw value."""
     if isinstance(value, str):
         if any("\ud800" <= c <= "\udfff" for c in value):
             refuse("a string", "holds half of a surrogate pair")
@@ -60,6 +64,8 @@ def check_values(value, inside):
         return
     if inside == MAX_DEPTH:
         raise Refused(f"nested more than {MAX_DEPTH} levels deep")
+    if inside and isinstance(value, dict) and next(iter(value), None) == RAW_VALUE:
+        refuse("an object", "begins with a reserved name of serde_json")
     for item in [*value, *value.values()] if isinstance(value, dict) else value:
         check_values(item, inside + 1)
 

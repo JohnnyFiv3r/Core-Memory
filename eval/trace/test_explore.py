@@ -530,6 +530,30 @@ class Explore(unittest.TestCase):
         ran = run(records=records, pairs=PLAN)
         self.assertEqual(ran.returncode, 0, ran.err)
 
+    def test_an_object_led_by_serde_jsons_own_name_is_refused_as_ingest_refuses_it(self):
+        # Since the pinned serde_json, ingest refuses such an object wherever
+        # it stands below the event's own, and takes the name anywhere else.
+        raw = "$serde_json::private::RawValue"
+        good = event("x", {"text": "Fine."})
+        led = {raw: "0"}
+        record = {"system": "a", "object_type": "b", "object_key": "c", "action": "d", "changed_fields": led}
+        for bad in (
+            {**good, "x_extension": led},
+            {**good, "content": {"json": led}},
+            {**good, "content": {"json": [{"a": {raw: 0, "b": 1}}]}},
+            {**good, "content": {"tool_call": {"tool": "t", "input": led, "output": "o"}}},
+            {**good, "structure": {"record": record}},
+        ):
+            with self.assertRaisesRegex(explore.events.Refused, "reserved name", msg=bad):
+                explore.events.read(json.dumps(bad))
+        for fine in (
+            {raw: "0", **good},
+            {**good, "x_extension": {"a": 1, raw: "0"}},
+            {**good, "content": {"json": {"a": raw}}},
+            {**good, "content": {"text": raw}},
+        ):
+            explore.events.read(json.dumps(fine))
+
     def test_json_is_written_as_the_store_writes_it(self):
         # RFC 8785, as `core-memory ingest` stored these.
         for given, stored in (("0.00001", "0.00001"), ("1e-7", "1e-7"), ("1.0", "1"), ("-0.0", "0"),
