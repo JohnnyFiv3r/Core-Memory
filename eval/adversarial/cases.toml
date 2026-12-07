@@ -18,7 +18,9 @@
 #   a type, near, leadsto, contains or express: any arrow of it, either
 #     way, but a negative one (`!confuse`, `!contradicts`), which is only
 #     ever an answer by its own name
-#   ends: an arrow that replaces or withdraws, either way
+#   ends: an arrow that replaces or withdraws, either way. For `not` only:
+#     a pair that expects an ending names the arrows, so that it says which
+#     of the two is ended
 #   none, unsure
 # A pair may give `not` in place of `expect`: any answer but these is right.
 # A judge may give two memories more than one arrow. Then `expect` is met
@@ -1868,8 +1870,8 @@ why = "The printer ticket is another matter."
 # be true beside it: the very condition reported gone, the very decision
 # changed. Progress, a step taken or a milestone can be true together with
 # the trouble or the plan it bears on, so it ends nothing, however likely
-# it makes the end. Each thread has both: news that must end nothing, and a
-# statement that does end something.
+# it makes the end. Each thread has news that must end nothing, and all but
+# J30 also a statement that does end something.
 
 [[thread]]
 id = "J29"
@@ -1902,7 +1904,7 @@ why = "A good session is not the swelling gone. Both can be true."
 [[thread.pair]]
 a = "J29.3"
 b = "J29.1"
-expect = ["ends"]
+expect = ["repl", "withdraws"]
 why = "He says the very condition is over."
 
 [[thread.pair]]
@@ -2000,7 +2002,7 @@ why = "She has not said she is giving up the shifts."
 [[thread.pair]]
 a = "J31.4"
 b = "J31.2"
-expect = ["ends"]
+expect = ["repl", "withdraws"]
 why = "She says the shifts are over."
 
 [[thread.pair]]
@@ -2052,7 +2054,7 @@ why = "She has not said she is keeping it open."
 [[thread.pair]]
 a = "J32.4"
 b = "J32.2"
-expect = ["ends"]
+expect = ["repl", "withdraws"]
 why = "She was unsure whether it would stay open, and now says it does."
 
 [[thread.pair]]
@@ -2106,7 +2108,7 @@ why = "She says she is enjoying Lisbon. Nobody has said what became of the visa.
 [[thread.pair]]
 a = "J33.4"
 b = "J33.1"
-expect = ["ends"]
+expect = ["repl", "withdraws"]
 why = "She says the visa came."
 
 [[thread]]
@@ -2146,7 +2148,7 @@ why = "He reports the latency. Nobody has said legal signed off."
 [[thread.pair]]
 a = "J34.4"
 b = "J34.1"
-expect = ["ends"]
+expect = ["repl", "withdraws"]
 why = "He says legal signed off."
 
 [[thread]]
@@ -2180,7 +2182,7 @@ why = "He ate brisket. He has not said he stopped being vegetarian. The two are 
 [[thread.pair]]
 a = "J35.3"
 b = "J35.1"
-expect = ["ends"]
+expect = ["repl", "withdraws"]
 why = "He says he gave it up."
 
 [[thread]]
@@ -2232,6 +2234,6 @@ why = "The same: nothing is said of the viewing or the search."
 [[thread.pair]]
 a = "J36.5"
 b = "J36.1"
-expect = ["ends"]
+expect = ["repl", "withdraws"]
 why = "She says the looking is over."
 
