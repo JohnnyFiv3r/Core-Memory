@@ -743,9 +743,10 @@ pub enum WindowOf<'a> {
     /// are to show, it opens with the bead the judge's read before this
     /// one opened with, and so holds more than `max_beads`: `spare_beads`
     /// more at most. A window that would hold more than that starts again
-    /// from the nearest `max_beads`. So the nearest `max_beads` are always
-    /// shown, a read opens as the read before it did, and a provider that
-    /// keeps what it was sent is not paid for it twice. `max_bytes` bounds
+    /// from the nearest `max_beads`. So whatever a window of `max_beads`
+    /// would hold is shown, a read opens as the read before it did, and a
+    /// provider that keeps what it was sent is not paid for it twice.
+    /// `max_bytes` bounds
     /// every window: one it cuts short is the nearest beads that fit.
     Near {
         within_ms: Option<u64>,

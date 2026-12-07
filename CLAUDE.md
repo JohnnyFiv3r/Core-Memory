@@ -198,11 +198,12 @@ are, and the judge decides how they relate.
   long ago they were. A limit in time is a setting and off by default.
   What the store reads to find a window is bounded and does not grow with
   the store.
-- A window keeps its start: it opens where the judge's read before it
-  opened, and holds up to a third more than that number to do so. It never
-  shows fewer of the nearest than the number, and never more bytes than
-  its limit. Only its length is chosen this way: which beads are near is
-  still time's to say.
+- A window keeps its start: where the new beads are the latest, it opens
+  where the judge's read before it opened, and holds up to a third more
+  than that number to do so, or else starts again. It leaves out nothing a
+  window of that number would show, and never passes its limit in bytes.
+  Only its length is chosen this way: which beads are near is still time's
+  to say.
 - A group is one memory, and `same-memory` joins: beads joined by it,
   directly or through one another, are one group, with the group any of
   them already belongs to. Two groups already recorded are never made one.

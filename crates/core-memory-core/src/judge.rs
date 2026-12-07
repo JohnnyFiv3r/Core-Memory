@@ -302,13 +302,16 @@ Answer with JSON only. Give one item for every memory other than the new one, an
 pub struct JudgeConfig {
     /// The binding that judges. Configuring it turns judging on.
     pub binding: String,
-    /// How far in time a bead may lie from a new bead and still be shown
-    /// with it, before or after. Not set, there is no such limit: the
-    /// nearest beads are shown however long ago they were, and
-    /// `max_window_beads` alone says how many.
+    /// How far in time a bead chosen by time may lie from a new bead and
+    /// still be shown with it, before or after. The beads of open disputes
+    /// and of events a source names are not held to it. Not set, there is
+    /// no such limit: the nearest beads are shown however long ago they
+    /// were, as far as `max_window_beads` and `max_window_bytes` allow.
     #[serde(default)]
     pub window_ms: Option<u64>,
-    /// Most beads shown beside the new ones in one read.
+    /// How many beads are shown beside the new ones in one read, where
+    /// there are as many and `max_window_bytes` leaves room. A window may
+    /// hold up to a third more, to open where the read before it did.
     #[serde(default = "default_max_window_beads")]
     pub max_window_beads: u32,
     /// Most bytes of content shown beside the new ones in one read.
@@ -538,11 +541,11 @@ fn names_event(reference: &ObjectRef, from: &EventKey, target: &EventKey) -> boo
 ///
 /// With the text come the places it may be cut ([`ModelRequest::stable_cuts`]):
 /// after every [`STABLE_STEP`] beads of the window that stand before the
-/// first new bead. A window keeps its start from one read to the next, and
-/// a bead is written the same way each time it is shown, so the next read
-/// of the workspace opens with the same bytes and a provider that keeps
-/// prompts is not paid for them twice. Counted from the start, the cuts of
-/// one read are cuts of the next.
+/// first new bead. A window keeps its start from one read to the next, so
+/// the next read of the workspace usually opens with the same bytes and a
+/// provider that keeps prompts is not paid for them twice. Not always: how
+/// a bead is written depends on what else is shown and recorded. Counted
+/// from the start, the cuts of one read are cuts of the next.
 fn user_message(shown: &Shown) -> (String, Vec<usize>) {
     let listing = Listing::of(shown);
     let beads = &listing.beads;
