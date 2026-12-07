@@ -827,6 +827,49 @@ mod tests {
         );
     }
 
+    /// serde_json marks a raw value, inside itself, as an object whose one
+    /// key is this name, and a `Value` read from text takes a string under
+    /// that key as JSON. Through 1.0.156 it read strings inside strings that
+    /// way with a fresh limit on nesting each time, so an event well inside
+    /// the size a service accepts ran its parser out of stack
+    /// (RUSTSEC-2026-0650). The limit here counts what the text nests, and a
+    /// string is not nesting. On a lockfile that goes back, this ends the
+    /// test run.
+    #[test]
+    fn json_hidden_in_strings_is_refused_without_a_deep_stack() {
+        const MARKER: &str = "$serde_json::private::RawValue";
+        // Each layer is a string that holds the layer before it.
+        let hidden = |layers: usize| {
+            let mut json = String::from("1");
+            for _ in 0..layers {
+                let text = format!("{}{json}{}", "[".repeat(60), "]".repeat(60))
+                    .replace('\\', "\\u005c")
+                    .replace('"', "\\u0022");
+                json = format!(r#"{{"{MARKER}":"{text}"}}"#);
+            }
+            json
+        };
+        let scope = r#""scope": "acme","#;
+        // As a field's own value, and one object further in.
+        for field in [hidden(400), format!(r#"{{"further_in": {}}}"#, hidden(400))] {
+            let event =
+                event_json().replacen(scope, &format!(r#"{scope} "x_hidden": {field},"#), 1);
+            // The stack a thread has by default, as one that reads a
+            // request does.
+            let read = std::thread::Builder::new()
+                .stack_size(2 << 20)
+                .spawn(move || {
+                    serde_json::from_str::<SourceEvent>(&event)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            assert!(read.is_err(), "{read:?}");
+        }
+    }
+
     #[test]
     fn input_that_could_be_read_two_ways_is_refused() {
         let with = |extra: &str| {
