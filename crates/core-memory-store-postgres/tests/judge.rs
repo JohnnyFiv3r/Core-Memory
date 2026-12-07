@@ -8,6 +8,7 @@
 mod common;
 
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use common::{CONFIG, World, behind_a_migration, kind_of};
 use core_memory_contract::{BeadId, EventId, ObjectRef, SourceEvent};
@@ -21,7 +22,7 @@ use core_memory_core::store::{
     WindowOf, Withheld,
 };
 use core_memory_core::{Clock, JudgeReport, JudgeRound};
-use core_memory_store_postgres::testing::unique_name;
+use core_memory_store_postgres::testing::{STANDING_AFTER_SQL, unique_name};
 use core_memory_store_postgres::{ConnectConfig, PostgresStore, QueuedReads};
 use serde_json::{Value, json};
 
@@ -2071,6 +2072,7 @@ fn a_call_that_fails_is_recorded_and_a_bead_the_judge_declines_alone_is_set_asid
         nothing(&ModelRequest {
             system: String::new(),
             user: r#"{"memories":[{"id":"N1"}],"new":["N1"]}"#.into(),
+            stable_cuts: Vec::new(),
             response_schema: Value::Null,
             enforce_schema: true,
             max_output_tokens: 0,
@@ -2407,13 +2409,16 @@ fn the_window_is_the_nearest_beads_up_to_its_limits_and_open_disputes_come_first
         );
         handled(round(&mut w, &transport));
     }
-    // The last of them was shown three beads: both sides of the open
-    // contradiction, and of the rest only the nearest.
+    // The last of them was shown both sides of the open contradiction,
+    // and of the rest the nearest and the one before it. Three is the
+    // limit, and a window keeps its start: the read before this one opened
+    // with that one, so this one does too, one bead over.
     assert_eq!(
         listed(&requests),
         [
             "The launch is on Friday.",
             "Saturday, says ops.",
+            "Other business 2.",
             "Other business 3."
         ]
     );
@@ -2456,6 +2461,345 @@ fn the_window_is_the_nearest_beads_up_to_its_limits_and_open_disputes_come_first
         w.count("SELECT bytes_sent FROM core_memory.outbound_calls ORDER BY seq DESC LIMIT 1"),
         ("Other business 4.".len() + "One more.".len() + "And another.".len()) as i64
     );
+}
+
+/// What the reads since `from` were shown beside their new bead: the
+/// number of the first statement and how many.
+fn windows(requests: &Mutex<Vec<ModelRequest>>, from: usize) -> Vec<(u32, usize)> {
+    requests.lock().unwrap()[from..]
+        .iter()
+        .map(|request| {
+            let (listed, _) = shown(request);
+            let first = listed[0]["text"].as_str().unwrap();
+            let first = first.trim_start_matches("Statement ").trim_end_matches('.');
+            (first.parse().unwrap(), listed.len())
+        })
+        .collect()
+}
+
+#[test]
+fn a_window_keeps_its_start_where_the_source_says_only_the_day() {
+    // Every statement has the one time of its day, so only the order they
+    // arrived in says which are the latest.
+    let mut w = judging("max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0");
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    for n in 0..14 {
+        let text = format!("Statement {n}.");
+        let mut event = serde_json::to_value(said(&format!("m{n}"), n, &text)).unwrap();
+        event["occurred_at"]["precision"] = json!("day");
+        bead(&mut w, &serde_json::from_value(event).unwrap());
+        handled(round(&mut w, &transport));
+    }
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT count(DISTINCT time_at)::text FROM core_memory.beads"
+        ),
+        [["1"]]
+    );
+    assert_eq!(
+        windows(&requests, 5),
+        [
+            (0, 6),
+            (0, 7),
+            (0, 8),
+            (3, 6),
+            (3, 7),
+            (3, 8),
+            (6, 6),
+            (6, 7)
+        ]
+    );
+}
+
+#[test]
+fn a_window_keeps_its_start_for_new_beads_of_two_times() {
+    // Two beads are new at once, a minute apart, and every stored bead has
+    // the time of the first. As many of those as a window may hold, then
+    // more: the window opens where the read before it opened.
+    for (stored, kept) in [(8, 0), (11, 3)] {
+        let mut w = judging("max_new_beads = 2\nmax_window_beads = 6\nmax_conflict_beads = 0");
+        let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+        let transport = FnTransport(|request: &ModelRequest| {
+            requests.lock().unwrap().push(request.clone());
+            nothing(request)
+        });
+        let say = |w: &mut World, n: u32, minutes: u32| {
+            bead(
+                w,
+                &said(&format!("m{n}"), minutes, &format!("Statement {n}.")),
+            );
+        };
+        for n in 0..stored {
+            say(&mut w, n, 10);
+            handled(round(&mut w, &transport));
+        }
+        let before = requests.lock().unwrap().len();
+        say(&mut w, stored, 10);
+        say(&mut w, stored + 1, 11);
+        handled(round(&mut w, &transport));
+        assert_eq!(windows(&requests, before), [(kept, 8)], "{stored} stored");
+    }
+}
+
+#[test]
+fn a_window_the_bytes_keep_from_its_start_holds_the_nearest() {
+    let mut w = judging(
+        "max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0\nmax_window_bytes = 7",
+    );
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    // One byte each.
+    for n in 0..9u32 {
+        bead(&mut w, &said(&format!("m{n}"), 10 + n, &n.to_string()));
+        handled(round(&mut w, &transport));
+    }
+    // From the first, the last read would pass seven bytes: the nearest
+    // six, not the seven that fit.
+    assert_eq!(windows(&requests, 5), [(0, 6), (0, 7), (2, 6)]);
+}
+
+#[test]
+fn a_late_arrival_keeps_no_start_where_what_is_later_lies_beyond_window_ms() {
+    // Two later statements are judged first, further off than `window_ms`
+    // from what arrives after them. The last of those arrivals names the
+    // later of the two, which is then shown with it.
+    for (names, window) in [(false, (1, 6)), (true, (2, 6))] {
+        let mut w = judging(
+            "max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0\nwindow_ms = 1200000",
+        );
+        let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+        let transport = FnTransport(|request: &ModelRequest| {
+            requests.lock().unwrap().push(request.clone());
+            nothing(request)
+        });
+        for (id, at) in [("neighbor", "13:59"), ("anchor", "14:00")] {
+            let at = format!("2026-07-14T{at}:00Z");
+            bead(&mut w, &said_at(id, &at, "Statement 99."));
+            handled(round(&mut w, &transport));
+        }
+        for n in 0..8u32 {
+            let at = format!("2026-07-14T12:0{n}:00Z");
+            let mut event = said_at(&format!("m{n}"), &at, &format!("Statement {n}."));
+            if names && n == 7 {
+                event = naming(event, "reply_to", "anchor");
+            }
+            bead(&mut w, &event);
+            handled(round(&mut w, &transport));
+        }
+        let last = requests.lock().unwrap().len() - 1;
+        assert_eq!(windows(&requests, last), [window], "names: {names}");
+    }
+}
+
+#[test]
+fn a_window_keeps_no_start_where_more_is_queued_than_is_read_to_find_what_is_later() {
+    // Later statements wait to be judged between the one being read and
+    // two that already were. Enough of them, and the bounded lookup never
+    // reaches those two: it cannot say the new one is the latest. With a
+    // few waiting and nothing judged after them, it can.
+    for (judged_later, queued, names, window) in [
+        (true, 299, false, (1, 6)),
+        (true, 300, false, (1, 6)),
+        (true, 300, true, (2, 6)),
+        (false, 3, false, (0, 7)),
+    ] {
+        let mut w = judging(
+            "max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0\nwindow_ms = 1200000",
+        );
+        let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+        let transport = FnTransport(|request: &ModelRequest| {
+            requests.lock().unwrap().push(request.clone());
+            nothing(request)
+        });
+        if judged_later {
+            for (id, at) in [("neighbor", "13:59"), ("anchor", "14:00")] {
+                let at = format!("2026-07-14T{at}:00Z");
+                bead(&mut w, &said_at(id, &at, "Statement 99."));
+                handled(round(&mut w, &transport));
+            }
+        }
+        for n in 0..7u32 {
+            let at = format!("2026-07-14T12:0{n}:00Z");
+            let event = said_at(&format!("m{n}"), &at, &format!("Statement {n}."));
+            bead(&mut w, &event);
+            handled(round(&mut w, &transport));
+        }
+        let mut seventh = said_at("m7", "2026-07-14T12:07:00Z", "Statement 7.");
+        if names {
+            seventh = naming(seventh, "reply_to", "anchor");
+        }
+        bead(&mut w, &seventh);
+        for n in 0..queued {
+            let id = format!("queued{n}");
+            bead(
+                &mut w,
+                &said_at(&id, "2026-07-14T13:00:00Z", "Statement 500."),
+            );
+        }
+        let before = requests.lock().unwrap().len();
+        handled(round(&mut w, &transport));
+        assert_eq!(
+            windows(&requests, before),
+            [window],
+            "{queued} queued, names: {names}"
+        );
+    }
+}
+
+#[test]
+fn what_is_later_is_looked_for_from_the_new_bead_and_no_further_than_asked() {
+    // Counted no further than a number is not the same as read no further:
+    // a walk of the table passes over every older bead on its way.
+    let mut w = World::new();
+    for n in 0..1000u32 {
+        bead(&mut w, &said(&format!("m{n}"), n / 60, "Statement."));
+    }
+    let mut client = w.db.connect();
+    for place in [500i64, 999] {
+        let row = client
+            .query_one(
+                "SELECT time_at, seq FROM core_memory.beads
+                  ORDER BY time_at, seq OFFSET $1 LIMIT 1",
+                &[&place],
+            )
+            .unwrap();
+        let (at, seq): (SystemTime, i64) = (row.get(0), row.get(1));
+        client.batch_execute("SET ROLE core_memory_engine").unwrap();
+        let plan: Vec<String> = client
+            .query(
+                &format!("EXPLAIN (COSTS OFF) {STANDING_AFTER_SQL}"),
+                &[&"w1", &at, &seq, &301i64],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        client.batch_execute("RESET ROLE").unwrap();
+        let plan = plan.join("\n");
+        // In the index's order, from the new bead on: nothing is read to
+        // be passed over or sorted.
+        assert!(
+            plan.contains("Index Only Scan using beads_window_idx")
+                && !plan.contains("Sort")
+                && !plan.contains("Seq Scan"),
+            "bead {place}:\n{plan}"
+        );
+    }
+}
+
+#[test]
+fn a_window_starts_again_when_the_bead_the_last_one_opened_with_has_no_room() {
+    let mut w = judging("max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0");
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    // The eleventh replies to the first, which is shown with it, far back.
+    for n in 0..12u32 {
+        let mut event = said(&format!("m{n}"), 10 + n, &format!("Statement {n}."));
+        if n == 10 {
+            event = naming(event, "reply_to", "m0");
+        }
+        bead(&mut w, &event);
+        handled(round(&mut w, &transport));
+    }
+    // The twelfth names nothing. A window from the first would pass eight,
+    // so it starts again from the nearest six.
+    assert_eq!(windows(&requests, 9), [(0, 8), (5, 6)]);
+}
+
+#[test]
+fn a_window_keeps_its_start_until_it_has_grown_by_a_third_and_then_starts_again() {
+    // One new bead to a read and the six nearest shown: eight at most,
+    // while the window opens where the read before it opened.
+    let mut w = judging("max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0");
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    let windows = |from: usize| windows(&requests, from);
+    let say = |w: &mut World, n: u32, minutes: u32| {
+        bead(
+            w,
+            &said(&format!("m{n}"), minutes, &format!("Statement {n}.")),
+        );
+        handled(round(w, &transport));
+    };
+    for n in 0..14 {
+        say(&mut w, n, 10 + n);
+    }
+    assert_eq!(
+        windows(0),
+        [
+            // All there is, until there are six.
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (0, 4),
+            (0, 5),
+            (0, 6),
+            // Then two more, opening as before.
+            (0, 7),
+            (0, 8),
+            // A ninth has no room: the nearest six, and on from there.
+            (3, 6),
+            (3, 7),
+            (3, 8),
+            (6, 6),
+            (6, 7),
+        ]
+    );
+    // What a read says can be kept of its text opens the next read as it
+    // stood, while the window keeps its start, and not when it starts again.
+    {
+        let requests = requests.lock().unwrap();
+        let opens_the_next = |read: usize| {
+            let kept = *requests[read].stable_cuts.last().unwrap();
+            requests[read + 1]
+                .user
+                .starts_with(&requests[read].user[..kept])
+        };
+        assert!(requests[2].stable_cuts.is_empty());
+        for read in [3, 4, 5, 6, 8, 9, 11] {
+            assert!(opens_the_next(read), "read {read}");
+        }
+        for read in [7, 10] {
+            assert!(!opens_the_next(read), "read {read}");
+        }
+    }
+
+    // A statement written before them all, arriving late, is read with
+    // the six after it: there is no read it runs on from.
+    say(&mut w, 100, 0);
+    assert_eq!(windows(13), [(0, 6)]);
+    // The next one at the end starts again from the nearest six.
+    say(&mut w, 14, 24);
+    assert_eq!(windows(14), [(8, 6)]);
+    say(&mut w, 15, 25);
+    assert_eq!(windows(15), [(8, 7)]);
+
+    // A limit in bytes is never passed: a window it cuts short is the
+    // nearest beads that fit, read after read.
+    w.engine = common::engine_with(
+        &judge_config(
+            "second_read = false\nmax_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0\nmax_window_bytes = 40",
+            "",
+        ),
+        &w.clock,
+    );
+    say(&mut w, 16, 26);
+    say(&mut w, 17, 27);
+    assert_eq!(windows(16), [(13, 3), (14, 3)]);
 }
 
 /// `event` with its source naming the event `of` as what it is a revision
@@ -2872,6 +3216,7 @@ fn permit_request<'a>(
         window: WindowOf::Near {
             within_ms: Some(3_600_000),
             max_beads: 10,
+            spare_beads: 0,
             max_bytes: 10_000,
             conflict_beads: 0,
         },

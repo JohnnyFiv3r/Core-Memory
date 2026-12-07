@@ -710,6 +710,23 @@ permitted, no receipt is written, and the work is set aside.
    read from and written to the cache (`cache_read_tokens`,
    `cache_write_tokens`), which are part of `input_tokens`. Caching changes
    nothing a model says, and is not part of a binding's revision.
+
+   A judge's read says as well where its list of memories can be cut so
+   that the start of it is kept: after every fourth bead of the window, as
+   far as the first new bead. The Anthropic adapter sends the list in
+   those pieces, the same text as before, and marks the last cut. While
+   [the window keeps its start](#a-judge-read), the next read usually
+   opens with the same pieces and reads them from the cache. Not always:
+   how a bead is written depends on what else is shown and on what has been
+   recorded since. A thread is named once two of its beads are shown, and a
+   bead may have been ended or joined to a group. The cache then serves no
+   further than the change. Everything after the last cut is sent at the
+   full price: the few beads that did not make up another four, the first
+   new bead and all that follows it, which for a statement that arrives
+   late can be most of the window. A read with fewer than four beads before
+   its first new one is not cut at all. A read with no other within five
+   minutes pays the quarter more for what it marked and gets nothing for it.
+   Other adapters send the list whole.
 3. **Validate** the reply against the closed shape above. The engine checks
    every reply itself. It asks the provider to hold the judge's and the
    tool reader's replies to their shape, and not the chunk reader's: held
@@ -1102,18 +1119,21 @@ reply comes at last.
 **What it is shown beside them.** The window is chosen inside the permit,
 under the workspace's lock, by time and by what the sources name: the live
 beads of source content whose time lies between the new beads, and those
-before the earliest or after the latest, nearest first, up to
-`max_window_beads` beads (48) and `max_window_bytes` of content. How many
-are shown is the only limit on how long ago they were: a memory written
+before the earliest or after the latest, nearest first. The window holds
+`max_window_beads` beads (48), up to a third more where it keeps its start
+(below), and at most `max_window_bytes` of content: it ends at the first
+bead that would pass either its length or the bytes. Those two are the only
+limits on how long ago a bead chosen by time was written: a memory written
 months before is shown when nothing lies between. `window_ms` sets a limit
-in time as well, for a host that wants one.
+in time as well, before and after, for a host that wants one. It holds the
+beads chosen by time, not those of open disputes or of named events.
 
 The window had such a limit, of seven days, until engine version 2.6. A
 stream busy enough to fill the window within seven days never met it. A
 slower one lost what a judge most needs to be shown: in a conversation
 taken up once a week, no memory of one week stood beside the next, so no
 plan was ever read with what became of it. The store reads no further than
-fifty beads for each bead the window may hold, nearest first, to find the
+fifty beads for each of `max_window_beads`, nearest first, to find the
 ones it may show. Where they may be shown the first few are enough, and
 the read stops there. Where most may not, as with tool calls no model has
 read or the beads of a paused scope, the window comes up short and the
@@ -1136,6 +1156,29 @@ the two arrived first. So is a bead this judge has already read with every
 new bead: that happens when beads stored before there was a judge are
 queued after later ones were read beside them. A pair the limits kept out
 of every window was never shown, and nothing is recorded for it.
+
+A window keeps its start. One of exactly 48 beads would open with a
+different bead at every read, and no read would send what the read before
+it sent. So where no bead that may be shown stands after the first new one,
+in time and then in order of arrival, the window reaches back to the bead
+that the judge's last read opened with, passing over those of disputes and
+named events, which are shown wherever they lie. To do so it holds more
+than `max_window_beads`: a third more at most, 64. Where that bead has no
+room, or may no longer be shown, the window starts again at
+`max_window_beads`. Whatever a window of `max_window_beads` would hold is
+shown at every read, as it was. What is new is that many reads open with
+the text the read before them opened with, which a provider that keeps what
+it was sent [can charge less for](#the-four-steps-of-a-call), though not
+every such read does. `max_window_bytes` is never passed: where the bytes
+do not reach back to that bead, the window holds the nearest that fit. The
+read a window runs on from is looked for among the workspace's last eight
+judge reads. A statement that arrives late, written before beads already
+judged, has none, however much later those were written and whether or not
+`window_ms` leaves them out: its window is the nearest on both sides of it.
+Finding that no such bead stands after it reads no further than the window's
+own search does, fifty beads for each of `max_window_beads`. Where more
+than that stand after the first new one, as when that many are queued to be
+judged, the window does not grow.
 
 Each bead is decided on its own: it is shown only while its scope is active
 and has granted the judge's destination. The permit locks the workspace,

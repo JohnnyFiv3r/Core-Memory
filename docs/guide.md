@@ -473,29 +473,51 @@ relationship does more harm than a wrong type.
 ```toml
 [judge]
 binding = "small"
-# max_window_beads = 48      # most memories shown beside the new ones, in all
-# window_ms = 604800000      # not set by default: also leave out any written further off than this
+# max_window_beads = 48      # memories shown beside the new ones; up to a third more, see below
+# window_ms = 604800000      # not set by default: how far off a memory chosen by time may be
 # max_window_bytes = 64000   # most bytes of their text, in all
 # max_conflict_beads = 6     # most memories of open disputes, taken first
 # max_new_beads = 8          # new memories in one read
 # second_read = true         # check a replacement or a contradiction before it is written
 ```
 
-The list stops at `max_window_beads` or `max_window_bytes`, whichever is
-reached first. The memories of open disputes and those a source names are
-taken first, then the others nearest in time first, so the ones farthest in
-time are the first to be left out. The judge sees the chosen ones in time
-order. Raising `max_window_beads` adds text only if there are more memories to
-show and `max_window_bytes` leaves room.
+The list is filled in this order: the memories of open disputes, up to
+`max_conflict_beads`; then those of the events a new memory's source names;
+then the others nearest in time, written before or after it. The judge sees
+the chosen ones in time order. The list ends at the first memory that would
+pass its length or `max_window_bytes`, so fewer than `max_window_beads` may
+be shown. Raising `max_window_beads` adds text only if there are more
+memories to show and `max_window_bytes` leaves room.
 
-How many are shown is the only limit on how old they may be. A new memory
-is read beside the 48 before it whether they were written this morning or
-last spring, so a plan made in one month is still shown beside what became
-of it in the next. In a store that fills fast, 48 memories reach back
-hours. In a slow one they reach back as far as it takes, and every new
-memory is then worth a judge's call, where one with nothing near it in
-time used to be settled without one. Set `window_ms` to leave out what is
-older than that, as every version before 2.6 did at seven days.
+The list's length is `max_window_beads`, and up to a third more, 64 where
+it is 48, so that it can keep its start. A list of exactly 48 would begin
+with a different memory at every read. Instead, where no memory that may
+be shown was written after the new ones, however long after, it begins
+where the read before it began and grows, and where that would take more
+than 64 it starts again at 48. It does not grow either where more
+memories follow the new ones than the engine reads to look for one, fifty
+for each of `max_window_beads`, as with a long queue still to be judged.
+Where it does keep its start, a read often begins with the same text as
+the one before, and a provider that keeps what it was sent charges a
+fraction of the price for that part: Anthropic a tenth or less when the
+next read comes within five minutes, where the engine marks the part to
+keep, and OpenAI by itself. The text can differ all the same, as where a
+memory in it has since been ended, or its thread is now named because
+another memory of the thread is shown. A provider that keeps nothing is
+sent up to a third more memories for the same result, and how much more
+text that is depends on how long they are. `max_window_bytes` is a hard
+limit all the same, and a list it cuts short may not keep its start.
+
+The memories chosen by time are the nearest, however long ago they were
+written, so a plan made in one month is still shown beside what became of
+it in the next. In a store that fills fast, 48 memories reach back hours.
+In a slow one they reach back as far as it takes, and a new memory then
+nearly always has others to be read beside, which makes it worth a judge's
+call. A single new memory with nothing that may be shown beside it is
+settled without one. Set `window_ms` to leave out the memories chosen by
+time that lie further off than that, before or after. It does not leave out
+those of open disputes or of events a source names. Every version before
+2.6 set this limit, at seven days.
 
 The judge needs each scope's consent to its destination, as a reader does,
 and `core-memory read run`, `read status`, `read queue` and `serve` work for

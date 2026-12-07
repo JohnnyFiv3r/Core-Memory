@@ -19,6 +19,10 @@ use crate::store::PostgresStore;
 /// databases on, as a URL ending in a database name.
 pub const TEST_DATABASE_URL: &str = "CORE_MEMORY_TEST_DATABASE_URL";
 
+/// The lookup a judge's window makes for what stands after its new beads,
+/// so that a test can ask how PostgreSQL runs it.
+pub const STANDING_AFTER_SQL: &str = crate::judge::STANDING_AFTER;
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 static ADMIN_APPLICATION: OnceLock<String> = OnceLock::new();
 static TEMPLATE: OnceLock<String> = OnceLock::new();
