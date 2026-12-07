@@ -40,7 +40,9 @@ word ranking. Each statement is shown under an ID that says nothing of
 where it came from.
 
 The report sets the judge's searches beside one search by the new
-statement's own words, allowed as many statements as the judge saw. Only
+statement's own words: in its first 2, its first --results and its first
+--searches times --results statements. The last is the most the judge could
+be shown, not what it was shown: one that searched less saw fewer. Only
 IDs and counts are printed, never text. --out keeps, for each statement,
 the searches the judge made and its reply. Those repeat words of the
 source, so keep that file where the export is kept.
@@ -131,6 +133,8 @@ TOOL = {
 NOT_SEARCHED = ("You have not searched, and an arrow can only be written to a statement a search returned. "
                 "Go through the six arrows and search for each one this statement could carry. Then answer.")
 NO_SEARCHES_LEFT = "No searches are left. Give your answer now."
+NO_STATEMENT = ("Write out the earlier statement you are looking for, in earlier_statement. This search was not "
+                "made.")
 NOT_AN_ARROW = "Name the arrow this search is for, one of: " + ", ".join(ARROWS) + ". This search was not made."
 
 
@@ -248,9 +252,11 @@ def explore(driver, memory, shown_text, speaker, user, searches, results):
             answers = []
             for s in reply["searches"]:
                 given = s.get("input") if isinstance(s.get("input"), dict) else {}
-                arrow, query = given.get("arrow"), str(given.get("earlier_statement") or "")
-                if arrow not in ARROWS:
+                arrow, query = given.get("arrow"), given.get("earlier_statement")
+                if not isinstance(arrow, str) or arrow not in ARROWS:
                     content = NOT_AN_ARROW
+                elif not isinstance(query, str) or not query.strip():
+                    content = NO_STATEMENT
                 elif made >= searches:
                     content = NO_SEARCHES_LEFT
                 else:
@@ -277,9 +283,10 @@ def explore(driver, memory, shown_text, speaker, user, searches, results):
     except (ValueError, AttributeError):
         said = []
     for entry in said if isinstance(said, list) else []:
-        to = memory.by_handle.get(entry.get("to")) if isinstance(entry, dict) else None
-        arrow = entry.get("arrow") if isinstance(entry, dict) else None
-        if to in seen and arrow in ARROWS and made:
+        entry = entry if isinstance(entry, dict) else {}
+        to, arrow = entry.get("to"), entry.get("arrow")
+        to = memory.by_handle.get(to) if isinstance(to, str) else None
+        if to in seen and isinstance(arrow, str) and arrow in ARROWS and made:
             if (to, arrow) not in wrote:
                 wrote.append((to, arrow))
         else:
@@ -290,17 +297,26 @@ def explore(driver, memory, shown_text, speaker, user, searches, results):
 
 def also_statements(paths):
     """The text and speaker of every event of the --also files, by a name
-    of its file and ID."""
+    of its file and ID, numbered where several events would share one."""
     text, who = {}, {}
     for path in paths:
         with open(path, encoding="utf-8") as f:
-            for line in f:
+            for number, line in enumerate(f, 1):
                 if not line.strip():
                     continue
-                event = json.loads(line)
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    event = None
+                if not isinstance(event, dict):
+                    sys.exit(f"explore.py: {path}, line {number} is not an event, as `core-memory ingest` takes them")
                 said = ((event.get("content") or {}).get("text") or "").strip()
                 if said:
-                    key = f"also:{Path(path).name}:{event.get('external_id')}"
+                    name = key = f"also:{Path(path).name}:{event.get('external_id')}"
+                    copy = 1
+                    while key in text:
+                        copy += 1
+                        key = f"{name}#{copy}"
                     text[key] = said
                     who[key] = (event.get("actor") or {}).get("id") or "someone"
     return text, who
@@ -309,18 +325,13 @@ def also_statements(paths):
 def run(records, scope, entries, driver, args, also_text, also_who, out):
     store = recover.Store(records, scope)
     pos = store.pos
-    events = {r["event_id"]: r for r in records if r["record_kind"] == "event" and r["key"]["scope"] == scope}
-    parts = collections.defaultdict(list)
-    for r in records:
-        if r["record_kind"] == "chunk" and r["event_id"] in events:
-            parts[events[r["event_id"]]["key"]["external_id"]].append((r["ordinal"], r.get("text", "")))
-    text = {x: " ".join(t for _, t in sorted(parts[x])) for x in store.ids}
-    text.update(also_text)
-    who = {r["key"]["external_id"]: (r.get("actor") or {}).get("id") or "someone" for r in events.values()}
+    text = {**store.text, **also_text}
+    who = {x: (r.get("actor") or {}).get("id") or "someone" for x, r in store.events.items()}
     who.update(also_who)
     also = {k: recover.words(t) for k, t in also_text.items()}
 
     pairs, whole = recover.spread(entries)
+    store.refuse_shared(recover.named_in(pairs, whole))
     far = []
     for p in pairs:
         if p["earlier"] not in pos or p["later"] not in pos:
@@ -471,15 +482,7 @@ def main():
         sys.exit("explore.py: give --model, the model that judges")
     if args.searches < 1 or args.results < 1 or args.window < 0:
         sys.exit("explore.py: --searches and --results are 1 or more, and --window 0 or more")
-    records = []
-    with open(args.export, encoding="utf-8") as f:
-        for line in f:
-            try:
-                value = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(value, dict) and "record_kind" in value:
-                records.append(value)
+    records = recover.read_export(args.export)
     if args.cases:
         entries = recover.cases_pairs(args.cases)
     elif args.journal:

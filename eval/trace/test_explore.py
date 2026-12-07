@@ -132,7 +132,7 @@ class Ran:
 
 
 def run(script=FOUND, pairs=PAIRS, records=None, extra=("--window", "5"), also=None, journal=None,
-        driver=DRIVER, model=True):
+        driver=DRIVER, model=True, more=None):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         records = export() if records is None else records
@@ -151,6 +151,11 @@ def run(script=FOUND, pairs=PAIRS, records=None, extra=("--window", "5"), also=N
         if also is not None:
             (tmp / "extra.jsonl").write_text("".join(json.dumps(e) + "\n" for e in also), encoding="utf-8")
             args += ["--also", str(tmp / "extra.jsonl")]
+        if more is not None:
+            # A second file of the same name, in a directory of its own.
+            (tmp / "more").mkdir()
+            (tmp / "more" / "extra.jsonl").write_text("".join(json.dumps(e) + "\n" for e in more), encoding="utf-8")
+            args.append(str(tmp / "more" / "extra.jsonl"))
         done = subprocess.run(args, capture_output=True, text=True, check=False)
         log = tmp / "script.json.log"
         kept = tmp / "kept.jsonl"
@@ -401,6 +406,67 @@ class Explore(unittest.TestCase):
         self.assertEqual(ran.returncode, 0, ran.err)
         self.assertEqual(ran.sent("result")[0], explore.NOT_AN_ARROW)
         self.assertIn("Searches made: none.", ran.out)
+
+    def test_a_search_with_no_earlier_statement_is_not_made(self):
+        for statement in (None, "  ", ["rent", "hall"], 7):
+            given = {"arrow": "withdraws"} if statement is None else {"arrow": "withdraws",
+                                                                    "earlier_statement": statement}
+            driver = DRIVER.replace('"input": {"arrow": arrow, "earlier_statement": query}', f'"input": {given!r}')
+            ran = run(pairs=PLAN, driver=driver)
+            self.assertEqual(ran.returncode, 0, ran.err)
+            self.assertEqual(ran.sent("result")[0], explore.NO_STATEMENT, statement)
+            self.assertIn("Searches made: none.", ran.out)
+            self.assertIn("Never searched: 1.", ran.out)
+
+    def test_an_arrow_of_the_wrong_shape_is_not_taken(self):
+        reply = {"arrows": [{"to": [], "arrow": "withdraws"}, {"to": {}, "arrow": "withdraws"},
+                            {"to": explore.handle("s1"), "arrow": ["withdraws"]}, "s1"]}
+        script = {"so that is off": [{"searches": [["withdraws", "rent hall concert"]]}, {"text": json.dumps(reply)}]}
+        ran = run(script, pairs=PLAN)
+        self.assertEqual(ran.returncode, 0, ran.err)
+        self.assertIn("or not one of the six: 4.", ran.out)
+        # Nor does a search whose arrow is a list stop the run.
+        driver = DRIVER.replace('"input": {"arrow": arrow,', '"input": {"arrow": [arrow],')
+        ran = run(pairs=PLAN, driver=driver)
+        self.assertEqual(ran.returncode, 0, ran.err)
+        self.assertEqual(ran.sent("result")[0], explore.NOT_AN_ARROW)
+
+    def test_two_files_of_one_name_are_both_searched(self):
+        def event(source, text):
+            return [{"source_ns": source, "external_id": "x", "content": {"text": text}}]
+
+        script = {"so that is off": [{"searches": [["cause-by", "landlord deposit"]]}, {"answer": []}]}
+        ran = run(script, pairs=PLAN, also=event("a", "The landlord moved."), more=event("b", "A deposit was paid."))
+        self.assertEqual(ran.returncode, 0, ran.err)
+        self.assertIn("2 of them from --also.", ran.out)
+        self.assertEqual(sorted(hit["text"] for hit in json.loads(ran.sent("result")[0]))[:2],
+                         ["A deposit was paid.", "Nobody could afford the deposit that the landlord wanted last year."])
+
+    def test_events_that_share_an_external_id_are_not_merged(self):
+        records = export()
+        for record in records:
+            if record["record_kind"] == "event":
+                record["key"]["source_ns"] = "slack/T01"
+            if record["record_kind"] == "event" and record["event_id"] == "e-s12":
+                record["key"] = {"scope": "demo", "source_ns": "slack/T02", "external_id": "s7"}
+            if record["record_kind"] == "chunk" and record["event_id"] == "e-s12":
+                record["text"] = "FUTURE_ONLY"
+        ran = run({}, records=records, pairs=[{"id": "p", "earlier": "s1", "later": "s10"}])
+        self.assertEqual(ran.returncode, 0, ran.err)
+        user = ran.sent("user")[0]
+        self.assertIn("Filler number 7 about gardening.", user)
+        self.assertNotIn("FUTURE_ONLY", user)
+        ran = run({}, records=records, pairs=[{"id": "p", "earlier": "s1", "later": "s7"}])
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("2 events of scope demo have the external_id s7", ran.err)
+
+    def test_a_damaged_export_or_also_file_stops_it(self):
+        ran = run(records=[])
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("holds no events", ran.err)
+        ran = run(pairs=PLAN, also=["not an event"])
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("line 1 is not an event", ran.err)
 
     def test_a_history_that_undoes_nothing_gives_no_count_of_it(self):
         self.assertNotIn("Undone statements", run().out)

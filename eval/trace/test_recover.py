@@ -221,10 +221,10 @@ not = ["ends"]
         out = run(export(arrows=[("s12", "s6")]), pairs=plan).stdout
         self.assertEqual(table(out, "### Whole histories")[0][4], "0 (1)")
 
-    def test_a_history_of_two_given_whole_keeps_its_name_as_a_pair(self):
+    def test_a_history_of_two_is_a_pair_and_is_not_counted_whole(self):
         out = run(export(arrows=[("s12", "s1")]), pairs=[{"id": "plan", "statements": ["s12", "s1"]}]).stdout
         self.assertIn("- plan: s1 and s12, 11 apart, arrows 1", out)
-        self.assertEqual(table(out, "### Whole histories")[0][4], "1 (1)")
+        self.assertNotIn("Whole histories", out)
 
     def test_pairs_alone_give_no_table_of_whole_histories(self):
         self.assertNotIn("Whole histories", run(export(arrows=[("s12", "s1")]), pairs=PLAN).stdout)
@@ -247,6 +247,77 @@ not = ["ends"]
         self.assertIn("- Undone, and the store does not say: s1.", out)
         self.assertIn("- Still stands, and the store says otherwise: 1 of 1: s6 (in dispute).", out)
         self.assertIn("- Marked by the store and named in neither list: s11 (in dispute), s12 (ended).", out)
+
+    def test_a_dispute_is_closed_once_either_side_is_ended(self):
+        plan = [{"id": "plan", "statements": ["s1", "s6", "s12"], "undone": ["s6"], "stands": ["s1"]}]
+        out = run(export(arrows=[("s6", "s1", "!contradicts"), ("s12", "s6")]), pairs=plan).stdout
+        self.assertIn("- Undone, and the store says so: 1 of 1: s6 (ended).", out)
+        self.assertIn("- Still stands, and the store says otherwise: 0 of 1.", out)
+
+    def test_what_an_erased_statement_ended_stays_ended(self):
+        # The export keeps the arrow of an erased statement, and not its text.
+        plan = [{"id": "plan", "statements": ["s1", "s12"], "undone": ["s1"]}]
+        out = run(export(arrows=[("gone", "s1")]), pairs=plan).stdout
+        self.assertIn("- Undone, and the store says so: 1 of 1: s1 (ended).", out)
+        # A dispute with an erased statement is not open: it is not current.
+        out = run(export(arrows=[("gone", "s1", "!contradicts")]), pairs=plan).stdout
+        self.assertIn("- Undone, and the store says so: 0 of 1.", out)
+
+    def test_what_its_source_revised_no_longer_stands(self):
+        records = export(arrows=[("s6", "s1", "!contradicts")])
+        records.append({"record_kind": "revision", "event_id": "e-s12", "revises": "e-s1"})
+        plan = [{"id": "plan", "statements": ["s1", "s6", "s12"], "undone": ["s1"], "stands": ["s6"]}]
+        out = run(records, pairs=plan).stdout
+        self.assertIn("- Undone, and the store says so: 1 of 1: s1 (ended).", out)
+        self.assertIn("- Still stands, and the store says otherwise: 0 of 1.", out)
+
+    def test_statements_are_ordered_by_the_instant_and_not_by_its_spelling(self):
+        records = export()[:6]
+        for record, at in zip(records[::2], ("12:00:00Z", "12:00:00.1Z", "12:00:01Z")):
+            record["time_at"] = f"2026-10-26T{at}"
+        done = run(records, pairs=[{"id": "ac", "earlier": "s1", "later": "s3"}], extra=["--budgets", "1"])
+        self.assertIn("- ac: s1 and s3, 2 apart", done.stdout)
+        self.assertEqual(table(done.stdout, "Looking back")[0][2], "0")
+
+    def test_an_external_id_two_events_share_must_be_named_in_full(self):
+        records = export(arrows=[("s12", "s1")])
+        for record in records:
+            if record["record_kind"] == "event":
+                record["key"]["source_ns"] = "slack/T01"
+                if record["event_id"] == "e-s2":
+                    record["key"] = {"scope": "demo", "source_ns": "slack/T02", "external_id": "s1"}
+        done = run(records, pairs=PLAN)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("2 events of scope demo have the external_id s1", done.stderr)
+        self.assertIn("slack/T01::s1, slack/T02::s1", done.stderr)
+        done = run(records, pairs=[{"id": "plan", "earlier": "slack/T01::s1", "later": "s12"}])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("- plan: slack/T01::s1 and s12, 11 apart, arrows 1", done.stdout)
+        # A search's results name statements too.
+        done = run(records, pairs=[{"id": "other", "earlier": "s3", "later": "s12"}], hits={"s12": ["s1"]})
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("have the external_id s1", done.stderr)
+
+    def test_an_allowance_is_a_whole_number_of_one_or_more(self):
+        for extra in (["--budgets=-1"], ["--budgets", "0"], ["--budgets", "three"], ["--bands", ""]):
+            done = run(export(), pairs=PLAN, extra=extra)
+            self.assertNotEqual(done.returncode, 0, extra)
+            self.assertIn("whole numbers of 1 or more", done.stderr, extra)
+            self.assertEqual(done.stdout, "", extra)
+
+    def test_a_damaged_export_is_not_scored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "pairs.json").write_text(json.dumps(PLAN), encoding="utf-8")
+            whole = "".join(json.dumps(r) + "\n" for r in export())
+            for text, said in ((whole + '{"truncated":', "line 25 is not a record"), ("[1]\n", "line 1 is not a record"),
+                               ("", "holds no events")):
+                (tmp / "export.jsonl").write_text(text, encoding="utf-8")
+                done = subprocess.run([sys.executable, "-I", str(RECOVER), str(tmp / "export.jsonl"), "--pairs",
+                                       str(tmp / "pairs.json")], capture_output=True, text=True, check=False)
+                self.assertNotEqual(done.returncode, 0, text[-20:])
+                self.assertIn(said, done.stderr)
+                self.assertNotIn("truncated", done.stderr)
 
     def test_a_history_that_undoes_nothing_gives_no_count_of_it(self):
         plan = [{"id": "plan", "statements": ["s1", "s6", "s12"]}]
@@ -330,12 +401,16 @@ class Journal(unittest.TestCase):
         pairs = sum(len(h["statements"]) - 1 for h in self.journal["history"])
         self.assertIn(f"{len(events)} statements, 0 arrows between them. {pairs} pairs and "
                       f"{len(self.journal['control'])} controls; 0 name a statement", done.stdout)
-        self.assertIn(f"was brought back, of {len(self.journal['history'])}.", done.stdout)
+        long = [h for h in self.journal["history"] if len(h["statements"]) > 2]
+        self.assertEqual(len(long), 6)
+        self.assertIn("was brought back, of 6. In brackets, the earlier statements brought back, of 12:", done.stdout)
+        # What the README says search brings back of them.
+        self.assertEqual(table(done.stdout, "### Whole histories")[2][1], "5 (11)")
         # With no judge the arrows bring back nothing, and no control is joined.
         self.assertEqual(table(done.stdout, "### Whole histories")[2][4], "0 (0)")
         self.assertIn(f"**Controls an arrow joins:** 0 of {len(self.journal['control'])}.", done.stdout)
         reach = {row[0]: row[1] for row in table(done.stdout, "By how far a history reaches")}
-        self.assertEqual(reach, {"far": "9", "mid": "5", "near": "3"})
+        self.assertEqual(reach, {r: str(sum(h["reach"] == r for h in long)) for r in {h["reach"] for h in long}})
         # And it knows of nothing that no longer stands.
         self.assertIn("- Undone, and the store says so: 0 of 7.", done.stdout)
         self.assertIn("- Still stands, and the store says otherwise: 0 of 3.", done.stdout)

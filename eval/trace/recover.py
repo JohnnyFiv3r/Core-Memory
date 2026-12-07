@@ -27,7 +27,10 @@ allowance on the wrong side.
 
 The export is `core-memory export` of a store a judge has read. Statements
 are named by the `external_id` their source gave them, and only IDs and
-counts are printed, never text.
+counts are printed, never text. Where several events of a scope share an
+`external_id`, each is named `<source_ns>::<external_id>`, with
+`@<revision>` when it has one, and a pair that names the shared ID alone is
+refused.
 
 --cases takes the hard cases' pairs: those a case expects to be related are
 the histories, and those it expects not to be are the controls.
@@ -54,6 +57,7 @@ ranking (BM25, with light stemming) over the export's own text.
 
 import argparse
 import collections
+import datetime
 import json
 import math
 import re
@@ -109,10 +113,25 @@ class Store:
 
     def __init__(self, records, scope):
         events = [r for r in records if r["record_kind"] == "event" and r["key"]["scope"] == scope]
-        events.sort(key=lambda r: (r.get("time_at") or "", r["seq"]))
-        self.ids = [r["key"]["external_id"] for r in events]
+        # By the instant: as strings, "12:00:00.1Z" sorts before "12:00:00Z".
+        events.sort(key=lambda r: (datetime.datetime.fromisoformat(r["time_at"]), r["seq"]))
+        sharing = collections.Counter(r["key"]["external_id"] for r in events)
+        # An external_id several events have, and the name each goes by.
+        self.shared = collections.defaultdict(list)
+        self.ids = []
+        for r in events:
+            name = external = r["key"]["external_id"]
+            if sharing[external] > 1:
+                revision = r["key"].get("revision")
+                name = f"{r['key'].get('source_ns')}::{external}" + (f"@{revision}" if revision else "")
+                self.shared[external].append(name)
+            self.ids.append(name)
+        if len(set(self.ids)) != len(self.ids):
+            sys.exit(f"two events of scope {scope} would go by one name, so neither can be scored")
+        self.scope = scope
         self.pos = {x: i for i, x in enumerate(self.ids)}
-        by_event = {r["event_id"]: r["key"]["external_id"] for r in events}
+        self.events = dict(zip(self.ids, events))
+        by_event = {r["event_id"]: x for x, r in self.events.items()}
         # A chunk's bead has the chunk's ID; a tool call's has its event's.
         bead = dict(by_event)
         text = collections.defaultdict(list)
@@ -120,12 +139,13 @@ class Store:
             if r["record_kind"] == "chunk" and r["event_id"] in by_event:
                 bead[r["chunk_id"]] = by_event[r["event_id"]]
                 text[by_event[r["event_id"]]].append((r["ordinal"], r.get("text", "")))
-        self.docs = {x: words(" ".join(t for _, t in sorted(text[x]))) for x in self.ids}
+        self.text = {x: " ".join(t for _, t in sorted(text[x])) for x in self.ids}
+        self.docs = {x: words(t) for x, t in self.text.items()}
         groups = {r["bead_id"] for r in records if r["record_kind"] == "bead" and r.get("bead_kind") == "group"}
         self.next = collections.defaultdict(set)
         self.arrows = 0
         # What the store says of a statement's standing: "ended" or "in dispute".
-        self.marked = {}
+        self.marked = standing(records, bead)
         for r in records:
             if r["record_kind"] != "edge":
                 continue
@@ -133,16 +153,18 @@ class Store:
             if None in ends or ends[0] == ends[1]:
                 continue
             self.arrows += 1
-            if r.get("arrow") in ENDS and isinstance(ends[1], str):
-                self.marked[ends[1]] = "ended"
-            elif r.get("arrow") in DISPUTES:
-                for x in ends:
-                    if isinstance(x, str):
-                        self.marked.setdefault(x, "in dispute")
             self.next[ends[0]].add(ends[1])
             self.next[ends[1]].add(ends[0])
         self.df = collections.Counter(w for d in self.docs.values() for w in set(d))
         self.mean = sum(len(d) for d in self.docs.values()) / max(len(self.docs), 1)
+
+    def refuse_shared(self, named):
+        """Stops the run if any of `named` is an external_id several events
+        have: it does not say which of them is meant."""
+        for x in named:
+            if x in self.shared:
+                sys.exit(f"{len(self.shared[x])} events of scope {self.scope} have the external_id {x}, so it does "
+                         f"not say which is meant. Name one of: {', '.join(sorted(self.shared[x]))}")
 
     def reached(self, start):
         """The statements one step from `start` along arrows, then those two
@@ -160,6 +182,52 @@ class Store:
         score = scores(self.docs[start], self.docs, self.df, self.mean)
         score.pop(start, None)
         return sorted(score, key=lambda x: (-score[x], self.pos[x]))
+
+
+def standing(records, bead):
+    """What the store says no longer stands, by the engine's own rule, for
+    the statements `bead` maps bead IDs to. A bead is ended by an arrow that
+    ends it, whatever has become of the bead the arrow runs from, or by its
+    source sending a later version. A dispute is open only while both of its
+    beads are live and neither is ended."""
+    # An export holds the text of live beads only. A chunk's bead has the
+    # chunk's ID, and a tool call's has its event's.
+    live = {r["chunk_id"] for r in records if r["record_kind"] == "chunk"}
+    live |= {r["event_id"] for r in records if r["record_kind"] == "event"}
+    revised = {r["revises"] for r in records if r["record_kind"] == "revision"}
+    ended = set(revised)
+    ended |= {r["chunk_id"] for r in records if r["record_kind"] == "chunk" and r["event_id"] in revised}
+    edges = [r for r in records if r["record_kind"] == "edge"]
+    ended |= {r["to_bead"] for r in edges if r.get("arrow") in ENDS}
+    marked = {bead[b]: "ended" for b in ended if b in bead}
+    for r in edges:
+        two = (r["from_bead"], r["to_bead"])
+        if r.get("arrow") in DISPUTES and all(b in live and b not in ended for b in two):
+            for b in two:
+                if b in bead:
+                    marked.setdefault(bead[b], "in dispute")
+    return marked
+
+
+def read_export(path):
+    """The records of an export. A file that is not wholly an export is not
+    scored: what is missing from it would count against the judge."""
+    records = []
+    with open(path, encoding="utf-8") as f:
+        for number, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError:
+                value = None
+            if not isinstance(value, dict) or "record_kind" not in value:
+                sys.exit(f"{path}, line {number} is not a record of an export. Export the scope again: a file cut "
+                         "short or mixed with other output is not scored.")
+            records.append(value)
+    if not any(r["record_kind"] == "event" for r in records):
+        sys.exit(f"{path} holds no events, so there is nothing to score")
+    return records
 
 
 def cases_pairs(path):
@@ -210,6 +278,12 @@ def spread(entries):
     return pairs, whole
 
 
+def named_in(pairs, whole):
+    """Every statement the pairs and histories name."""
+    named = [p[side] for p in pairs for side in ("earlier", "later")]
+    return named + [x for h in whole for part in ("statements", "undone", "stands") for x in h[part]]
+
+
 def in_turn(first, second, count):
     """The first `count` of two lists taken in turn, each statement once."""
     got, seen = [], set()
@@ -229,6 +303,8 @@ HEAD = "Search | Near in time | Search and near | Arrows | Arrows, then search a
 
 def report(store, pairs, whole, hits, budgets, bands, scope):
     w = [f"## {scope}\n"]
+    searched = [x for start, found in (hits or {}).items() for x in (start, *found)]
+    store.refuse_shared(named_in(pairs, whole) + searched)
     known = [p for p in pairs if p["earlier"] in store.pos and p["later"] in store.pos]
     for p in known:
         if store.pos[p["earlier"]] > store.pos[p["later"]]:
@@ -286,7 +362,8 @@ def report(store, pairs, whole, hits, budgets, bands, scope):
     # one come back, each way allowed the same number as before.
     told = []
     for h in whole:
-        if all(x in store.pos for x in h["statements"]) and len(h["statements"]) > 1:
+        # Of two statements, whole says no more than the pair does.
+        if all(x in store.pos for x in h["statements"]) and len(h["statements"]) > 2:
             told.append({**h, "statements": sorted(h["statements"], key=store.pos.get)})
     if told:
         counts = []
@@ -339,7 +416,8 @@ def report(store, pairs, whole, hits, budgets, bands, scope):
         w.append("### What no longer stands\n")
         w.append(
             "A statement its own history undid: replaced, corrected, withdrawn or refuted. A search brings it "
-            "back like any other. The store says so where an arrow ended it or a dispute is open on it.\n"
+            "back like any other. The store says so where an arrow ended it, its source sent a later version, or "
+            "a dispute is open on it.\n"
         )
         w.append(f"- Undone, and the store says so: {len(said)} of {len(undone)}"
                  + (f": {named(said)}" if said else "") + ".")
@@ -369,6 +447,13 @@ def report(store, pairs, whole, hits, budgets, bands, scope):
     return "\n".join(w)
 
 
+def allowances(given):
+    values = [v.strip() for v in given.split(",")]
+    if not all(v.isdecimal() and int(v) > 0 for v in values):
+        sys.exit("recover.py: --budgets and --bands are whole numbers of 1 or more, separated by commas")
+    return sorted(int(v) for v in values)
+
+
 def main():
     ap = argparse.ArgumentParser(usage=__doc__)
     ap.add_argument("export")
@@ -381,15 +466,8 @@ def main():
     args = ap.parse_args()
     if sum(map(bool, (args.cases, args.pairs, args.journal))) != 1:
         sys.exit("recover.py: give --cases, --journal or --pairs, one of them")
-    records = []
-    with open(args.export, encoding="utf-8") as f:
-        for line in f:
-            try:
-                value = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(value, dict) and "record_kind" in value:
-                records.append(value)
+    budgets, bands = allowances(args.budgets), allowances(args.bands)
+    records = read_export(args.export)
     if args.cases:
         entries = cases_pairs(args.cases)
     elif args.journal:
@@ -402,8 +480,6 @@ def main():
     if args.hits:
         with open(args.hits, encoding="utf-8") as f:
             hits = collections.defaultdict(list, json.load(f))
-    budgets = sorted(int(b) for b in args.budgets.split(","))
-    bands = sorted(int(b) for b in args.bands.split(","))
     scopes = sorted({r["key"]["scope"] for r in records if r["record_kind"] == "event"})
     print("# Recovering a history\n")
     print("Search: " + ("the ranking given with --hits." if hits is not None else "a word ranking computed from the export's text.") + "\n")
