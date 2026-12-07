@@ -1183,13 +1183,15 @@ tool call. It is the search by words of [recall](#recall), where a bead
 matches if it holds any of the words and the rarer the words it holds the
 better it ranks, confined to the scopes the judge may be shown and to the
 beads older than the `max_window_beads` nearest before the new ones, and
-no further back than `window_ms` where that is set. The best two for each
-new bead are offered, the best of each first, up to `max_found_beads`. The
-setting is nought by default, and then no search is made. The search holds
-no lock on the workspace
-and writes nothing, and each runs under the time one search of a recall
-may take. On a store grown so large that a search runs past it, the
-looking ends there and the read goes ahead with what was found so far.
+no further back than `window_ms` where that is set. A window can reach back
+further than that: one that has kept its start, or one that passed over
+beads it could not show. So each new bead is offered its best matches, as
+many as a window can hold and two more. `max_found_beads` is nought by
+default, and then no search is made. The search holds no lock on the
+workspace and writes nothing. Reading what to search by runs under the
+time one search of a recall may take, and so does each search. On a store
+grown so large that one runs past it, the looking ends there and the read
+goes ahead with what was found so far.
 
 What is offered is not yet shown. The permit decides, under the lock, as
 it does for the window: a found bead is shown only while its scope is
@@ -1197,7 +1199,9 @@ active and has granted the destination, is not waiting to be judged
 itself, has not been read by this judge with every new bead, and is from
 before the new beads. It is taken after the window is chosen and never in
 the place of a bead of it: the window is what it would be with no search,
-and found beads fill only what `max_window_bytes` leaves.
+and found beads fill only what `max_window_bytes` leaves. For each new
+bead the best two of its offer that can be shown are taken, the best of
+each first, up to `max_found_beads`.
 
 The judge is shown them in a list of their own, `earlier`, after the
 others, under the handles that follow the window's, and is told why they
@@ -1218,8 +1222,10 @@ eight links a judge made to found beads were `same-memory`, up to a
 hundred statements apart, where an arrow was meant. So the instructions
 say it, and the validator refuses `same-memory` between a new bead and a
 found one as it refuses any reply that breaks a rule of groups, and the
-repair is told to give the arrow instead. Chunks of one event are the one
-exception: a long document's first piece may be found for its last.
+repair is told to give the arrow instead. A join through other beads is
+refused the same way: where a found bead and a bead of the window are one
+memory already, a new bead is not joined to either. Chunks of one event are
+the one exception: a long document's first piece may be found for its last.
 
 A read's row names the two apart: `window_beads` are the beads chosen by
 time, which the next read's window opens from, and `found_beads` those a

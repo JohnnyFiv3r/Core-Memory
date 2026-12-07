@@ -212,7 +212,7 @@ fn limit_statements(tx: &mut Transaction<'_>, ms: u128) -> Result<(), StoreError
 /// limit ends that search and not the recall. It runs inside a savepoint,
 /// the other search still answers, and the caller is told, where a failed
 /// recall would be asked for again and run as long again.
-fn within<T>(
+pub(crate) fn within<T>(
     tx: &mut Transaction<'_>,
     limits: SearchLimits,
     search: impl FnOnce(&mut Transaction<'_>) -> Result<T, postgres::Error>,

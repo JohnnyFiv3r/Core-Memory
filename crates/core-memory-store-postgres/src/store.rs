@@ -1243,7 +1243,7 @@ impl Store for PostgresStore {
         self.settled(claimed)
     }
 
-    fn find_for_judgment(&mut self, find: &JudgeFind<'_>) -> Result<Vec<BeadId>, StoreError> {
+    fn find_for_judgment(&mut self, find: &JudgeFind<'_>) -> Result<Vec<Vec<BeadId>>, StoreError> {
         let found = self.read_find_for_judgment(find);
         self.settled(found)
     }

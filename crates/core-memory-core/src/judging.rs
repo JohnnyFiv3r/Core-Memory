@@ -436,8 +436,13 @@ impl Engine {
                     destination: &judge.destination,
                     beyond: settings.max_window_beads,
                     within_ms: settings.window_ms,
-                    per_bead: FOUND_PER_NEW,
-                    limit: settings.max_found_beads,
+                    // A window can reach back past where the search
+                    // starts, and hold any of what is found there. So
+                    // each new bead is offered as many more as a window
+                    // can hold.
+                    per_bead: FOUND_PER_NEW
+                        + settings.max_window_beads
+                        + settings.max_window_beads / SPARE_PART,
                 };
                 // It writes nothing, so it may be asked again.
                 asked_again(|| store.find_for_judgment(&find))?
@@ -456,6 +461,7 @@ impl Engine {
                 max_bytes: settings.max_window_bytes,
                 conflict_beads: settings.max_conflict_beads,
                 found: &found,
+                found_per_bead: FOUND_PER_NEW,
                 max_found: settings.max_found_beads,
             },
         };

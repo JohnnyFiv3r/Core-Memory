@@ -214,7 +214,7 @@ impl Store for PoolStore<'_> {
         self.checkout()?.claim_judgment(claim)
     }
 
-    fn find_for_judgment(&mut self, find: &JudgeFind<'_>) -> Result<Vec<BeadId>, StoreError> {
+    fn find_for_judgment(&mut self, find: &JudgeFind<'_>) -> Result<Vec<Vec<BeadId>>, StoreError> {
         self.checkout()?.find_for_judgment(find)
     }
 

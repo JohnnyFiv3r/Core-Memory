@@ -765,21 +765,24 @@ pub enum WindowOf<'a> {
     /// keeps what it was sent is not paid for it twice. `max_bytes` bounds
     /// every window: one it cuts short is the nearest beads that fit.
     ///
-    /// `found` are beads a search found for the new ones
+    /// `found` are what a search offers for each new bead
     /// ([`Store::find_for_judgment`]), best first. After the window is
-    /// chosen by time, up to `max_found` of them are shown with it: those
-    /// that are not in it already, are older than the new beads, no further
-    /// back than `within_ms` where that is set, may be shown, are not
-    /// waiting to be judged themselves, have not been read with every new
-    /// bead, and fit in what `max_bytes` leaves. A bead that is near is
-    /// never left out to make room for one that was found.
+    /// chosen by time, the best `found_per_bead` of each offer that can be
+    /// shown are taken, the best of each first, up to `max_found` in all.
+    /// A bead can be shown if it is not in the window already, is older
+    /// than the new beads, no further back than `within_ms` where that is
+    /// set, may be shown, is not waiting to be judged itself, has not been
+    /// read with every new bead, and fits in what `max_bytes` leaves. A
+    /// bead that is near is never left out to make room for one that was
+    /// found.
     Near {
         within_ms: Option<u64>,
         max_beads: u32,
         spare_beads: u32,
         max_bytes: u64,
         conflict_beads: u32,
-        found: &'a [BeadId],
+        found: &'a [Vec<BeadId>],
+        found_per_bead: u32,
         max_found: u32,
     },
     /// Exactly these: the same beads again, for a repair, in the order
@@ -855,10 +858,8 @@ pub struct JudgeFind<'a> {
     pub beyond: u32,
     /// No further back than this from the new beads, where it is set.
     pub within_ms: Option<u64>,
-    /// How many to find for each new bead.
+    /// How many to offer for each new bead.
     pub per_bead: u32,
-    /// How many in all.
-    pub limit: u32,
 }
 
 /// Why a bead was not shown to a judge.
@@ -1261,13 +1262,13 @@ pub trait Store {
     fn claim_judgment(&mut self, claim: &JudgeClaim) -> Result<Option<JudgeBatch>, StoreError>;
 
     /// Searches the workspace for beads that hold the words of the new
-    /// ones and lie further back than a window reaches: for each new
-    /// bead, the best `per_bead`, the best of each first. It writes
-    /// nothing, holds no lock on the workspace, and gives up on a search
-    /// that runs past its time: a read goes ahead without what was not
-    /// found. What it returns is a list of candidates.
-    /// [`Store::permit_judgment`] decides which may be shown.
-    fn find_for_judgment(&mut self, find: &JudgeFind<'_>) -> Result<Vec<BeadId>, StoreError>;
+    /// ones and lie before the `beyond` nearest: for each new bead that
+    /// anything is found for, the best `per_bead`, the new beads in the
+    /// order of their times. It writes nothing, holds no lock on the
+    /// workspace, and gives up on a search that runs past its time: a read
+    /// goes ahead without what was not found. What it returns is
+    /// candidates. [`Store::permit_judgment`] decides which are shown.
+    fn find_for_judgment(&mut self, find: &JudgeFind<'_>) -> Result<Vec<Vec<BeadId>>, StoreError>;
 
     /// Decides which beads may be shown to a judge, and if any new bead
     /// may, writes the call's receipt and reads what is shown, in one
