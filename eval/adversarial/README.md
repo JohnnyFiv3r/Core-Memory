@@ -187,13 +187,18 @@ every run. Each repeat costs what one run does.
   `withdraws` means the first withdraws the second, `cause-by` that the
   first was caused by the second. A case may give an arrow, a type (any
   arrow of it, either way), `ends` (a replacement or withdrawal, either
-  way), `none` or `unsure`. A pair with no verdict, because the judge was
+  way), `none` or `unsure`. `ends` is for ruling endings out: a pair that
+  expects one names the arrows, so that ending the wrong one of the two is
+  wrong. A pair with no verdict, because the judge was
   never shown it or every reply about it was rejected, counts apart, never
   as a no. What the check answered, and an arrow that waited for it and
   was written, are shown beside it. `score.md` also has a table of the
   checks: how many arrows were held, how many their check gave again, and
   every memory a check would have ended or put in dispute that no read
-  had.
+  had. What is scored is what the first read proposed. Which memory was
+  ended is what was written: "written after a check" in the report of one
+  run, from the ending memory to the ended, and the arrow after `→` in the
+  report of several, named as the pair's verdict is.
   Runs before rubric revision 4 were scored with the codes and labels of
   their time (`supersedes:retract` and so on); their findings below keep
   those words.
