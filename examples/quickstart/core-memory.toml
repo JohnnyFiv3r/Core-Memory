@@ -36,14 +36,20 @@ types = [
 # binding = "small"
 # max_window_beads = 48      # memories shown beside the new ones, nearest in time first
 # max_window_bytes = 64000   # and at most this much of their text
+# max_found_beads = 0        # earlier memories a search finds for the new ones; 0 searches nothing
 # max_new_beads = 8          # new memories judged in one call
 # second_read = true         # check a replacement or a contradiction before it is written
 #
 # Each line above shows the default. max_window_beads sets how far the
 # judge looks: the 48 nearest memories are shown however long ago they
-# were written. Raising it widens the reach and costs tokens in
+# were written. Raising it widens that reach and costs tokens in
 # proportion. To leave out memories older than some time as well, add
 # window_ms, in milliseconds: 604800000 is seven days.
+#
+# A search can reach further still. With max_found_beads set, to 12 say,
+# the engine looks through earlier memories for the words of each new one
+# and shows the judge the best of them beside the others, up to that many.
+# It finds an earlier memory only where the new one uses its words.
 #
 # To have recall find memories by what they mean as well as by their words,
 # add an embedder: a model that gives each chunk a vector. It speaks the

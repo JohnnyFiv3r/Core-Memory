@@ -1213,9 +1213,11 @@ to relate the two, and most have nothing to do with it. What was found
 changes from one read to the next, so nothing of it may change how a bead
 of the window is written: the text of the window is the same bytes with
 found beads as without, and a provider that kept it finds it again.
-Handles for a thread, a session or an author that only found beads have
-are numbered after the others, and a bead of the window is not told that
-it replies to a found one.
+Handles for a message, a thread, a session or an author that are shared
+only with found beads are numbered after the others. A found bead and a
+new one are told what they share, so the judge can see when the two are
+pieces of one message. A bead of the window is not told, and is not told
+that it replies to a found one.
 
 A found bead is never made one memory with a new one. One memory is one
 telling, and a found bead was said long before: a statement that says it

@@ -345,11 +345,13 @@ pub struct JudgeConfig {
     pub binding: String,
     /// How far in time a bead may lie from a new bead and still be shown
     /// with it, before or after. Not set, there is no such limit: the
-    /// nearest beads are shown however long ago they were, and
-    /// `max_window_beads` alone says how many.
+    /// nearest beads are shown however long ago they were. Where set, it
+    /// holds for what a search finds as well.
     #[serde(default)]
     pub window_ms: Option<u64>,
-    /// Most beads shown beside the new ones in one read.
+    /// How many of the nearest beads are shown beside the new ones in one
+    /// read. A window that keeps its start holds up to a third more, and
+    /// what a search finds (`max_found_beads`) comes on top.
     #[serde(default = "default_max_window_beads")]
     pub max_window_beads: u32,
     /// Most bytes of content shown beside the new ones in one read.
@@ -545,8 +547,8 @@ impl<'a> Listing<'a> {
 struct Handles<K> {
     prefix: char,
     numbers: BTreeMap<K, usize>,
-    /// The keys that only beads a search found have, numbered after the
-    /// others.
+    /// The keys that are shared only with beads a search found, numbered
+    /// after the others.
     found: BTreeMap<K, usize>,
 }
 
@@ -554,21 +556,25 @@ impl<K: Ord + Clone> Handles<K> {
     /// Numbers the keys in the order they first appear. A key seen fewer
     /// than `at_least` times gets no handle.
     ///
-    /// The keys of the beads a search found are numbered apart, after the
-    /// others, and never give a handle to a bead that is not one of them:
-    /// what was found changes from one read to the next, and a bead of the
-    /// window has to be written as it was the read before.
+    /// What a bead a search found adds to these is numbered apart, after
+    /// the others, and never gives a handle to a bead of the window: what
+    /// was found changes from one read to the next, and a bead of the
+    /// window has to be written as it was the read before. A new bead is
+    /// written for the first time, and is told what it shares with a found
+    /// one: whether the two are pieces of one message decides what may be
+    /// said of them.
     fn assign<'b>(
         prefix: char,
         listing: &Listing<'b>,
         key: impl Fn(&'b ShownBead) -> Option<K>,
         at_least: usize,
     ) -> Self {
-        let keys = |found: bool| {
+        let keys = |of: fn(&Listing<'_>, usize) -> bool| {
+            let key = &key;
             let beads = listing.beads.iter().enumerate();
             beads
-                .filter(move |(index, _)| listing.is_found(*index) == found)
-                .filter_map(|(_, bead)| key(bead))
+                .filter(move |(index, _)| of(listing, *index))
+                .filter_map(move |(_, bead)| key(bead))
         };
         let numbered = |keys: &mut dyn Iterator<Item = K>, taken: &BTreeMap<K, usize>| {
             let keys: Vec<K> = keys.filter(|key| !taken.contains_key(key)).collect();
@@ -584,8 +590,14 @@ impl<K: Ord + Clone> Handles<K> {
             }
             numbers
         };
-        let numbers = numbered(&mut keys(false), &BTreeMap::new());
-        let found = numbered(&mut keys(true), &numbers);
+        let numbers = numbered(
+            &mut keys(|listing, index| !listing.is_found(index)),
+            &BTreeMap::new(),
+        );
+        let found = numbered(
+            &mut keys(|listing, index| listing.is_found(index) || listing.is_new(index)),
+            &numbers,
+        );
         Self {
             prefix,
             numbers,
@@ -596,10 +608,10 @@ impl<K: Ord + Clone> Handles<K> {
     /// The handle of a key, as the bead at `index` of the listing may be
     /// told it.
     fn get(&self, listing: &Listing<'_>, index: usize, key: &K) -> Option<String> {
-        let number = self
-            .numbers
-            .get(key)
-            .or_else(|| self.found.get(key).filter(|_| listing.is_found(index)))?;
+        let number = self.numbers.get(key).or_else(|| {
+            let told = listing.is_found(index) || listing.is_new(index);
+            self.found.get(key).filter(|_| told)
+        })?;
         Some(format!("{}{number}", self.prefix))
     }
 }
@@ -4973,6 +4985,37 @@ mod tests {
             .find(|line| line.starts_with("{\"id\":\"N1\""))
             .unwrap();
         assert!(new_line.contains("\"reply_to\":[\"B11\"]"), "{new_line}");
+    }
+
+    #[test]
+    fn a_new_bead_is_told_what_it_shares_with_a_found_one() {
+        // The first and the last piece of one message in one thread: the
+        // first found, the last new. Only for such a two may the last be
+        // joined to the first, so the judge has to see that they are one.
+        let piece = |n: u8, part: u32| {
+            let mut bead = bead(n, i64::from(n), &format!("Part {part} of the minutes."));
+            bead.key.external_id = "C042/minutes".into();
+            bead.part = Some((part, 2));
+            bead.details.structure.thread = Some("C042/100".into());
+            bead
+        };
+        let window = vec![bead(10, 10, "Lunch is at noon.")];
+        let without = render(&read_of(window.clone(), vec![piece(20, 2)]), 2000);
+        let with = render(
+            &read_with(window, vec![piece(2, 1)], vec![piece(20, 2)]),
+            2000,
+        );
+        let (memories, earlier, _) = lists(&with.user);
+        let line = |text: &str, id: &str| {
+            let start = format!("{{\"id\":\"{id}\"");
+            let line = text.lines().find(|line| line.starts_with(&start));
+            line.unwrap().trim_end_matches(',').to_string()
+        };
+        for shared in ["\"message\":\"M1\"", "\"thread\":\"T1\""] {
+            assert!(line(memories, "N1").contains(shared), "{memories}");
+            assert!(line(earlier.unwrap(), "B2").contains(shared), "{earlier:?}");
+        }
+        assert_eq!(line(memories, "B1"), line(lists(&without.user).0, "B1"));
     }
 
     #[test]
