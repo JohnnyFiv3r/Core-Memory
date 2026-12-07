@@ -566,6 +566,12 @@ says it replaced is ended without the judge, as
 [Versions of one thing](#versions-of-one-thing) says; the judge is still
 shown it, and still says how the two relate.
 
+The judge is told to end a memory only with a statement that memory can no
+longer be true beside, and one that says what became of it. Good news about
+a trouble, a milestone on the way to a goal, or a later remark that takes
+the matter as settled may make an end likely, and is to end nothing. A
+source that revises its own event is not held to this.
+
 A replacement or a withdrawal changes what a reader takes as current, so it
 is not written on one reading. Neither is a contradiction: it is shown to
 every later reading while it is open, and an edge is never deleted. Each
@@ -576,12 +582,12 @@ is asked of each one whether it still stands: `stands`, `replaced`,
 said. What is written is what both readings support. A memory both end is
 ended. One that both find at odds with the later statement, where either
 of them leaves it unsettled, is put in dispute with it and stays current.
-One the check says stands is left as it was. A memory is ended only by a
-statement it can no longer be true beside, and one that says what became
-of it: good news about a trouble, a milestone on the way to a goal, or a
-later remark that takes the matter as settled makes an end likely and
-ends nothing.
-
+One the check says stands is left as it was. Either way both verdicts are
+kept, and the check's verdict of a memory that stands is `none`: that says
+the later statement neither ends it nor disputes it, not that the two are
+unrelated. Arrows that share a statement are settled in the order they were
+given, so a chain given in one reading is written from its oldest statement
+on. Turn this off with `second_read = false`.
 
 A check is not made at once. A statement that seems to change something
 is often explained, or undone, by what is said next, so the check waits a
@@ -599,13 +605,7 @@ core-memory read run                       # and make them
 ```
 
 `check_after_ms = 0` makes each check as soon as its arrow is held, as
-the engine did before. Either way both verdicts are
-kept, and the check's verdict of a
-memory that stands is `none`: that says the later statement neither ends
-it nor disputes it, not that the two are unrelated. Arrows that share a
-statement are settled in the order they were given, so a chain given in
-one reading is written from its oldest statement on. Turn this off with
-`second_read = false`.
+the engine did before.
 
 A memory with no other near it to be compared with is not sent: there is
 no pair to read. Its pairs are read when memories near it arrive.

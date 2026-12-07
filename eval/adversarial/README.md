@@ -57,9 +57,10 @@ message does, then a report its source replaced nine days later and an
 answer nine days after its question. Those two, J17 and J18, lie outside the
 judge's seven-day window: only the `revision_of` and `reply_to` their
 sources name bring the two messages together (rubric revision 5). Some of
-the messages carry an expected type too. The runs recorded below had the
-first 15 threads and 26 pairs, until J16 was added for the second run of
-revision 4; none has J17 or J18 yet. Since a source's own revision ends
+the messages carry an expected type too. The earliest runs recorded below
+had the first 15 threads and 26 pairs, until J16 was added for the second
+run of revision 4. J17 and J18 are in the later runs of the first 21
+threads or more. Since a source's own revision ends
 the earlier version without a judge, J17 scores that the judge, shown the
 earlier report as no longer current, ends nothing there and opens no
 dispute with it.
@@ -103,7 +104,7 @@ told: slowly. The question explains why the answer was said. The goal it
 reports on stands five days back, and a judge that stops at the question
 leaves it out. The first pair is right when the answer is related to the
 goal by any arrow that does not end it: going slowly is not giving up. Only
-the runs of rubric revisions 10 and 11 below have J28.
+the runs of rubric revisions 10, 11 and 12 below have J28.
 
 **Four threads of news that ends nothing**, J29 to J32, fifteen messages
 and fourteen pairs. In each, good news follows a trouble or a plan: a good
@@ -114,7 +115,8 @@ so it must end nothing, however likely it makes the end. Three of the
 threads then have a statement that does end something: the swelling gone,
 the last shift worked, the lease signed. A judge that ends too readily
 fails the first kind of pair, and one that has stopped ending fails the
-second. Only the runs of rubric revisions 11 and 12 below have them.
+second. Of the tables below, only those of rubric revisions 11 and 12
+count them.
 
 **Four threads where an ending would have to be reasoned out**, J33 to
 J36, sixteen messages and nine pairs. A later message takes something for
@@ -124,8 +126,8 @@ runs on the new provider, so legal must have signed off; he praises the
 brisket, so the diet must be over; she answers a question about living
 near work, so she must have found the flat. Nobody has said so, and
 nothing is ended, though a dispute is a fair answer. In each thread
-someone then does say, and that must end the earlier memory. Only the run
-of rubric revision 12 below has them.
+someone then does say, and that must end the earlier memory. Of the
+tables below, only that of rubric revision 12 counts them.
 
 Each case for the reader stands ten days from the next, and each thread
 twenty days from the next, and the judge is given a window of seven days
@@ -137,10 +139,10 @@ beside the 48 memories before it, from threads it has nothing to do with,
 which no arrow should join, and each of the reader's cases costs a judge's
 call. `JUDGE_WINDOW_MS` also takes a number of milliseconds.
 
-**It spends real money, very little:** the reader reads 189 messages, eight
+**It spends real money, very little:** the reader reads 226 messages, eight
 to a call, and the judge reads 36 threads, with a check of each
-replacement, withdrawal or contradiction it gives. Three runs at once cost
-$1.02 with 21 of the threads, and a little more with all 27.
+replacement, withdrawal or contradiction it gives. One run of all 36 under
+rubric revision 12 cost $0.71.
 
 ## Running it
 
@@ -642,8 +644,10 @@ one run of all 32 threads with a window of seven days.
 **2026-12-02, an ending is not reasoned out (rubric revision 12)** ($0.71,
 and $0.28 for the smaller runs). Revision 11 did not stop the fault it
 was written for, on the host's judge or on ours. The two statements at
-issue cannot both be true, which is what revision 11 asks, and so both
-reads still called the earlier ones replaced. What was wrong is that the
+issue cannot both be true, which is what revision 11 asks. Replayed on
+Claude Opus 5.5 from the host's record, the check of revision 11 still
+called the earlier ones replaced, though the first read no longer proposed
+an ending. What was wrong is that the
 later statement never says what became of the earlier matter: it takes a
 state of affairs for granted, and the ending was reasoned out. Revision 12
 asks for a later memory that speaks of the very thing and says what
@@ -679,7 +683,8 @@ window of seven days.
   fault is a host's, and it was replayed on our judge from the host's
   record: there the check called the earlier statements replaced under
   revisions 10 and 11 every time, and let them stand under revision 12
-  every time. So the evidence that the revision works is one case, seen
+  every time. The first read proposed an ending sometimes under revision
+  10, and never under 11 or 12. So the evidence that the revision works is one case, seen
   before the revision was written. What our own threads add is that the
   rule holds in other subjects and that true endings survive it.
 

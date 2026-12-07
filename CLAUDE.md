@@ -197,13 +197,15 @@ are, and the judge decides how they relate.
   arrow and the later bead as `proposed`; the answer's arrows are written
   edges only. A caller is told of a proposed change only by beads in
   scopes it may read.
-- A bead is ended only by a statement it can no longer be true beside,
-  and one that speaks of the very thing it states and says what became of
-  it. An ending is never reasoned out from what a later statement takes
-  for granted: then the two are related or put in dispute, and both stay
-  current. News of progress, in either direction, ends nothing, and where
-  careful readers could disagree whether an earlier statement is over, it
-  stands.
+- A judge is told to end a bead only with a statement the bead can no
+  longer be true beside, and one that speaks of the very thing it states
+  and says what became of it. It is not to reason an ending out from what
+  a later statement takes for granted: then the two are related or put in
+  dispute, and both stay current. News of progress, in either direction,
+  ends nothing, and where careful readers could disagree whether an
+  earlier statement is over, it stands. This is the rubric's rule for a
+  judge. No code checks it, and a source's own revision ends the earlier
+  version whatever the two say.
 - A check is asked a question of its own and has to answer it: of every
   bead shown beside the new one, whether it still stands. A reply that
   leaves one out is rejected. A read that is asked what a bead is related
