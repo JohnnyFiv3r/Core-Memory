@@ -530,6 +530,11 @@ each one it applies and refuses a database whose history differs.
 and 2.6.0 released migrations 6 and 7. 2.6.1 and 2.6.2 added none. A database
 created by a build from before 2.0.0 must be recreated, not migrated.
 
+Migration 8, not yet released, adds one column, `judge_reads.found_beads`:
+the beads a search found for a read, kept beside the beads its window
+chose by time (see [A judge read](#a-judge-read)). Rows written before it
+found none and say so. Nothing else a host sees changes.
+
 Migration 7 lets a contradiction wait for its check. It changes the
 primary key and two checks of `pending_chains`, which now holds a row for
 each kind of arrow a statement waits with, and the check that ties a
@@ -710,6 +715,16 @@ permitted, no receipt is written, and the work is set aside.
    read from and written to the cache (`cache_read_tokens`,
    `cache_write_tokens`), which are part of `input_tokens`. Caching changes
    nothing a model says, and is not part of a binding's revision.
+
+   A judge's read says as well where its list of memories can be cut so
+   that the start of it is kept: after every fourth bead of the window, as
+   far as the first new bead. The Anthropic adapter sends the list in
+   those pieces, the same text as before, and marks the last cut. While
+   [the window keeps its start](#a-judge-read), the next read opens with
+   the same pieces and reads them from the cache. The last beads of the
+   window, fewer than four, and the new beads are sent at the full price.
+   A read with no other within five minutes pays the quarter more for the
+   window and gets nothing for it. Other adapters send the list whole.
 3. **Validate** the reply against the closed shape above. The engine checks
    every reply itself. It asks the provider to hold the judge's and the
    tool reader's replies to their shape, and not the chunk reader's: held
@@ -1108,6 +1123,22 @@ are shown is the only limit on how long ago they were: a memory written
 months before is shown when nothing lies between. `window_ms` sets a limit
 in time as well, for a host that wants one.
 
+A window keeps its start. One that took the 48 nearest beads at every read
+would open with a different bead each time, and no read would send what
+the read before it sent. So where the new beads are the latest there are
+to show, the window opens with the bead that the judge's read before this
+one opened with, and holds more than `max_window_beads`: a third more at
+most, 64. A read that would need more than that starts again from the
+nearest `max_window_beads`. The nearest `max_window_beads` are shown at
+every read, as they were. What is new is that most reads open with the
+text the read before them opened with, and a provider that keeps what it
+was sent [does not charge the full price for it twice](#the-four-steps-of-a-call).
+`max_window_bytes` is never passed: a window it cuts short is the nearest
+beads that fit, and opens differently at every read. The read a window
+runs on from is looked for among the workspace's last eight judge reads.
+A statement that arrives late, written before beads already judged, has
+none: its window is the nearest on both sides of it.
+
 The window had such a limit, of seven days, until engine version 2.6. A
 stream busy enough to fill the window within seven days never met it. A
 slower one lost what a judge most needs to be shown: in a conversation
@@ -1137,6 +1168,79 @@ new bead: that happens when beads stored before there was a judge are
 queued after later ones were read beside them. A pair the limits kept out
 of every window was never shown, and nothing is recorded for it.
 
+**What a search finds.** The beads nearest in time are not always the ones
+a new bead is about. A statement that changes a decision made months
+before, or reports on a plan from another session, is read without it once
+more than a window's worth of beads lie between: the two are never
+related, and the earlier one is never marked as ended. A search finds such
+a bead for nothing, since the later statement mostly uses its words. What
+a search cannot say is that the earlier one no longer stands. So a read is
+shown both: the window, and a few beads a search finds outside it.
+
+Before the permit, the engine searches the workspace for each new bead's
+words: the first 2,000 characters of a chunk, or what a model wrote of a
+tool call. It is the search by words of [recall](#recall), where a bead
+matches if it holds any of the words and the rarer the words it holds the
+better it ranks, confined to the scopes the judge may be shown and to the
+beads before the first new one, and no further back than `window_ms` where
+that is set. The window may hold any of those, and which it holds is
+decided only at the permit: beads of disputes, beads a source names and
+beads later than the new ones all take places that beads just before them
+would have had. So the search passes over none of them. Each new bead is
+offered its best matches, as many as a window can hold and two more, and
+the permit passes over those the window holds. `max_found_beads` is nought by
+default, and then no search is made. The search holds no lock on the
+workspace and writes nothing. Reading what to search by runs under the
+time one search of a recall may take, and so does each search. On a store
+grown so large that one runs past it, the looking ends there and the read
+goes ahead with what was found so far.
+
+What is offered is not yet shown. The permit decides, under the lock, as
+it does for the window: a found bead is shown only while its scope is
+active and has granted the destination, is not waiting to be judged
+itself, has not been read by this judge with every new bead, and is from
+before the new beads. It is taken after the window is chosen and never in
+the place of a bead of it: the window is what it would be with no search,
+and found beads fill only what `max_window_bytes` leaves. For each new
+bead the best two of its offer that can be shown are taken, the best of
+each first, up to `max_found_beads`. One too long for the bytes that are
+left cannot be shown, and the next of the offer takes its place.
+
+The judge is shown them in a list of their own, `earlier`, after the
+others, under the handles that follow the window's, and is told why they
+are there: a search found a new bead's words in them, which is no reason
+to relate the two, and most have nothing to do with it. What was found
+changes from one read to the next, so nothing of it may change how a bead
+of the window is written: the text of the window is the same bytes with
+found beads as without, and a provider that kept it finds it again.
+Handles for a message, a thread, a session or an author that are shared
+only with found beads are numbered after the others. A found bead and a
+new one are told what they share, so the judge can see when the two are
+pieces of one message. A bead of the window is not told, and is not told
+that it replies to a found one.
+
+A found bead is never made one memory with a new one. One memory is one
+telling, and a found bead is there for the words it shares: a statement
+that says it again, or comes back to it, is another memory, related to the first by the
+arrow that says how. On conversations no one here had read, six of the
+eight links a judge made to found beads were `same-memory`, up to a
+hundred statements apart, where an arrow was meant. So the instructions
+say it, and the validator refuses `same-memory` between a new bead and a
+found one as it refuses any reply that breaks a rule of groups, and the
+repair is told to give the arrow instead. A join through other beads is
+refused the same way: where a found bead and a bead of the window are one
+memory already, a new bead is not joined to either. Chunks of one event are
+the one exception: a long document's first piece may be found for its last.
+
+A read's row names the two apart: `window_beads` are the beads chosen by
+time, which the next read's window opens from, and `found_beads` those a
+search found. Every bead shown beside a new one makes a pair with it and
+gets a verdict, a found bead as any other, and an arrow to a found bead is
+written or held as any other. The round's log line counts them
+(`found_beads`, part of `window_beads`). A repair shows the found beads its first
+call showed. A check is shown those of them that lay between its two
+statements, as it is the window's.
+
 Each bead is decided on its own: it is shown only while its scope is active
 and has granted the judge's destination. The permit locks the workspace,
 reads the text and writes the receipt, as it does for any other model call
@@ -1150,7 +1254,8 @@ arrows' source, each decided on its own: one that may no longer be shown
 is left out.
 
 **How a bead is shown.** Each bead has a handle: `B1`, `B2`, ... for the
-window and `N1`, `N2`, ... for the new beads. The beads are written as one
+window and what a search found, and `N1`, `N2`, ... for the new beads. The
+beads of the window and the new ones are written as one
 list in the order of their times, the new ones among the others, so that
 the judge reads what happened in the order it happened: a new bead that
 arrived late stands where its time puts it, before the stored beads that
@@ -1354,7 +1459,7 @@ verdict is kept and noted: `not_current`, or `chain_taken`.
 
 An arrow that ends currency changes what a reader takes as current, so it
 is not written by the read that gives it. It is held, its verdict is noted
-`awaits_second_read`, and a check is made. A contradiction is held the same
+`awaits_second_read`, and a check is owed. A contradiction is held the same
 way. It ends nothing, but it is shown first to every later read while both
 statements are current, an answer reports it, and an edge is never deleted:
 one that should not have been written stays for good.
@@ -1368,6 +1473,72 @@ has to answer for each: `stands`, `replaced`, `withdrawn`, `disputed` or
 `unsure`. It is not told what the first read said, nor which of the
 memories an arrow is held for. Its instructions are its own, and about a
 third as long as a read's.
+
+**When a check is made.** Not at once. The read that holds an arrow has
+seen the statement and what came before it. Whether the statement ended
+anything is often settled by what is said next: the change is confirmed,
+explained, or quietly contradicted by someone who goes on as if nothing
+had changed. So a check waits, a day by default (`check_after_ms`), and is
+shown, beside the beads the arrows are about and those between, up to
+twenty-four beads that follow the statement in time
+(`max_check_later_beads`), nearest first. A check is rare, so it can be
+shown a good deal. Each of those is decided on its own, as a bead between is.
+The check answers for them as for any bead it is shown, and nothing comes
+of that answer: only a held arrow is settled by a check.
+
+Until its check, a held arrow ends nothing. The earlier bead is current,
+and the verdict noted `awaits_second_read` is what tells a reader of the
+store that a change has been proposed. An answer to recall says so too:
+the earlier bead lists the arrow and the later bead as `proposed`, and the
+later bead is in the answer as a bead one step away, as it would be along
+a written arrow. So a correction is in front of the caller from the moment
+its first read is made, marked as not yet confirmed, and no arrow is
+given for it, since none is written. A maintenance pass that has decided it is time,
+a host's own or an operator's, does not wait for the clock:
+`core-memory read checks` makes every waiting check due, in one workspace
+or in all, and the judge then makes them. A check that has been tried and
+is waiting to be tried again is left to its own time. The engine needs no
+host for any of this: with nothing else asking, each check is made when
+its wait is over. `check_after_ms = 0` makes each check as soon as its
+arrow is held, which is what the engine did before.
+
+Deciding later is slower and safer. An ending is never undone, and the
+one read that sees a statement arrive is the worst placed to know what
+became of the matter.
+
+**What ends a memory.** A memory is ended only by a statement it can no
+longer be true beside: a different value for the same fact, the very
+decision reversed or given up, the very problem reported over. That is the
+question both reads are asked since rubric revision 11: whether what the
+earlier memory states can still be true, as it stands, now that the new
+one has been said. Until then both were asked what a reader should now go
+by, and the newest news on a matter is always that. On a conversation no
+one had read, a judge took a report of progress for the end of the
+conditions it bore on, and its check agreed. Good news, a step
+taken or a milestone reached makes an end likely and does not say it: the
+trouble may be there still, and a plan that is going well is still the
+plan. Such news takes the arrow for what it reports, and the earlier
+memory stays current beside it, where a reader sees for themselves how far
+things have moved. Where careful readers could disagree whether an earlier
+memory is over, it stands. The cost is on the other side: a judge will
+leave some memories current that a bolder one would have ended. An ending
+is never undone, and a memory left standing can still be ended by a later
+statement that says so.
+
+An ending is not reasoned out either (rubric revision 12). The later
+memory has to speak of the very thing the earlier one states, by name or
+by pointing back at it in few words, and say what has become of it.
+Revision 11 was not enough for this, on the judge that had shown the
+fault or on ours. Someone who had twice said they were still looking for
+premises was later asked what they liked about running the business, and
+answered. Both reads took the earlier statements as replaced, and
+reasonably: the two cannot both be true. But nobody had said how the
+looking came out. The answer took a state of affairs for granted, and
+the end of the search was the judge's own conclusion. Where a judge gets
+from a memory to the end of another only by reasoning to something the
+memory does not mention, nothing is ended. The two are related for what
+was said, or put in dispute if they cannot both hold, and both stay
+current.
 
 Until rubric revision 8 the second read was a first read made again on
 those beads: asked what the new memory is related to. A judge then gave
@@ -1871,8 +2042,10 @@ answer.
 Each bead comes with its kind, its event's ID and key, who the source said
 produced the event, its time, how it came into the answer (`match`,
 `successor` or `linked`), for a match which search found it and how near
-it is, whether it is current and disputed, the type the latest read of its
-chunk gave, and its text verbatim, chunk by chunk: one chunk for a
+it is, whether it is current and disputed, what waits for its check
+(`proposed`: an ending or a dispute a first read gave and no check has
+confirmed, with the later bead it came from), the type the latest read of
+its chunk gave, and its text verbatim, chunk by chunk: one chunk for a
 message's bead, every chunk of a tool call. Nothing a model wrote stands in
 for the text. An answer carries
 at most 1 MiB of text, given to the beads in the answer's order; a bead

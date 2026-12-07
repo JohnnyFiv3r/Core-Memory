@@ -41,6 +41,8 @@ binding = "golden"
 binding = "golden"
 debounce_ms = 0
 window_ms = 86400000
+check_after_ms = 0
+max_check_later_beads = 0
 
 [[binding]]
 id = "golden"

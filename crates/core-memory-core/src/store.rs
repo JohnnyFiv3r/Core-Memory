@@ -633,9 +633,15 @@ impl ShownContent {
 /// Everything one judge call shows: the window, in the order of the beads'
 /// times, and the new beads in the same order. A judge is shown the two as
 /// one list in the order of their times (`judge::render`).
+///
+/// The last `found` beads of the window are not there by time. A search
+/// for a new bead's words found them, before the new beads and not among
+/// those chosen by time, though not always older than those. They are in the order of their own times, after the beads
+/// chosen by time, and a judge is shown them as a list of their own.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Shown {
     pub window: Vec<ShownBead>,
+    pub found: usize,
     pub new: Vec<ShownBead>,
 }
 
@@ -644,6 +650,13 @@ impl Shown {
     /// beads.
     pub fn listed(&self) -> impl Iterator<Item = &ShownBead> {
         self.window.iter().chain(&self.new)
+    }
+
+    /// The beads of the window that are there by time, and those a search
+    /// found.
+    pub fn by_time_and_found(&self) -> (&[ShownBead], &[ShownBead]) {
+        self.window
+            .split_at(self.window.len().saturating_sub(self.found))
     }
 }
 
@@ -720,6 +733,10 @@ pub struct JudgeClaim {
     /// it is judged without that. `None` when no reader is configured, and
     /// there is nothing to wait for.
     pub wait_for_reads_ms: Option<u64>,
+    /// How long a held arrow waits, from when it was held, before its
+    /// check may be made. A check that is found to be owed and has no work
+    /// of its own is queued for that time.
+    pub check_after_ms: u64,
 }
 
 /// Which beads a judge is shown beside the new ones.
@@ -738,31 +755,63 @@ pub enum WindowOf<'a> {
     /// bead. Up to `conflict_beads` beads of open disputes come first,
     /// whatever their time: two beads that contradict each other, or of
     /// which one says the other is wrong, while both are current.
+    ///
+    /// A window keeps its start. Where the new beads are the latest there
+    /// are to show, it opens with the bead the judge's read before this
+    /// one opened with, and so holds more than `max_beads`: `spare_beads`
+    /// more at most. A window that would hold more than that starts again
+    /// from the nearest `max_beads`. So the nearest `max_beads` are always
+    /// shown, a read opens as the read before it did, and a provider that
+    /// keeps what it was sent is not paid for it twice. `max_bytes` bounds
+    /// every window: one it cuts short is the nearest beads that fit.
+    ///
+    /// `found` are what a search offers for each new bead
+    /// ([`Store::find_for_judgment`]), best first. After the window is
+    /// chosen by time, the best `found_per_bead` of each offer that can be
+    /// shown are taken, the best of each first, up to `max_found` in all.
+    /// A bead can be shown if it is not in the window already, is older
+    /// than the new beads, no further back than `within_ms` where that is
+    /// set, may be shown, is not waiting to be judged itself, has not been
+    /// read with every new bead, and fits in what `max_bytes` leaves. A
+    /// bead that is near is never left out to make room for one that was
+    /// found.
     Near {
         within_ms: Option<u64>,
         max_beads: u32,
+        spare_beads: u32,
         max_bytes: u64,
         conflict_beads: u32,
+        found: &'a [Vec<BeadId>],
+        found_per_bead: u32,
+        max_found: u32,
     },
-    /// Exactly these: the same beads again, for a repair. Every one of them
-    /// is shown, or nothing is: if one may not be shown, the answer is
-    /// [`JudgePermit::NothingToJudge`] and names it.
-    These(&'a [BeadId]),
+    /// Exactly these: the same beads again, for a repair, in the order
+    /// they were shown, of which the last `found` were found by a search.
+    /// Every one of them is shown, or nothing is: if one may not be shown,
+    /// the answer is [`JudgePermit::NothingToJudge`] and names it.
+    These { beads: &'a [BeadId], found: usize },
     /// For the check of held arrows: the beads they are about, and with
     /// them the beads their first read showed that lie between those and
     /// the arrows' source in time. A change of mind is often said in
     /// words that only the message between the two explains, and a read of
     /// the two alone cannot give the arrow again. What the first read
-    /// showed from before the earliest of them, or after the latest, is
-    /// left out: it is a check of those arrows, not a read of the window.
-    /// They come in the order of their times, so that nothing in the order
+    /// showed from before the earliest of them is left out: it is a check
+    /// of those arrows, not a read of the window.
+    ///
+    /// With them come up to `later` beads of the workspace that follow the
+    /// source in time, nearest first. A check is made some time after its
+    /// arrows were held, and what was said meanwhile may show what became
+    /// of the matter: a statement that a later one still treats as open
+    /// was not ended.
+    ///
+    /// All come in the order of their times, so that nothing in the order
     /// says which of them an arrow is held for.
     ///
     /// The beads the arrows are about are shown, every one, or nothing is,
     /// as with [`WindowOf::These`]: the read is about them. Each of the
     /// others is decided on its own, and one that may no longer be shown is
     /// left out.
-    Held(&'a [BeadId]),
+    Held { about: &'a [BeadId], later: u32 },
 }
 
 /// Asks to show beads of one workspace to a judge.
@@ -794,6 +843,21 @@ impl std::fmt::Debug for JudgePermitRequest<'_> {
             .field("attempt", &self.attempt)
             .finish_non_exhaustive()
     }
+}
+
+/// A search for what the new beads of a read may be about, among what
+/// came before the first of them. The window is chosen later, by the
+/// permit, which passes over what it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JudgeFind<'a> {
+    pub workspace: &'a str,
+    pub new: &'a [BeadId],
+    /// Only scopes that have granted it are searched.
+    pub destination: &'a str,
+    /// No further back than this from the new beads, where it is set.
+    pub within_ms: Option<u64>,
+    /// How many to offer for each new bead.
+    pub per_bead: u32,
 }
 
 /// Why a bead was not shown to a judge.
@@ -925,7 +989,10 @@ pub struct JudgmentWrite {
     pub read_no: u8,
     pub rubric_rev: u32,
     pub new_beads: Vec<BeadId>,
+    /// The beads shown beside the new ones by time.
     pub window_beads: Vec<BeadId>,
+    /// The beads shown because a search found them.
+    pub found_beads: Vec<BeadId>,
     pub verdicts: Vec<VerdictWrite>,
     pub edges: Vec<EdgeWrite>,
     pub chains: Vec<ChainWrite>,
@@ -965,6 +1032,8 @@ pub struct JudgmentFinish<'a> {
     /// What to do with the work of beads that were not judged.
     pub work: &'a [WorkUpdate],
     pub at: Timestamp,
+    /// When the check of an arrow this call holds may first be made.
+    pub check_not_before: Timestamp,
 }
 
 /// What [`Store::finish_judgment`] stored.
@@ -1189,6 +1258,15 @@ pub trait Store {
     /// every workspace that has work. One judge reads in a workspace at a
     /// time.
     fn claim_judgment(&mut self, claim: &JudgeClaim) -> Result<Option<JudgeBatch>, StoreError>;
+
+    /// Searches the workspace for beads that hold the words of the new
+    /// ones and lie before the `beyond` nearest: for each new bead that
+    /// anything is found for, the best `per_bead`, the new beads in the
+    /// order of their times. It writes nothing, holds no lock on the
+    /// workspace, and gives up on a search that runs past its time: a read
+    /// goes ahead without what was not found. What it returns is
+    /// candidates. [`Store::permit_judgment`] decides which are shown.
+    fn find_for_judgment(&mut self, find: &JudgeFind<'_>) -> Result<Vec<Vec<BeadId>>, StoreError>;
 
     /// Decides which beads may be shown to a judge, and if any new bead
     /// may, writes the call's receipt and reads what is shown, in one

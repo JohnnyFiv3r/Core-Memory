@@ -221,6 +221,7 @@ pub fn render(
             "chunks": chunks_json,
         })
         .to_string(),
+        stable_cuts: Vec::new(),
         response_schema: reply_schema(&keys),
         enforce_schema: false,
         max_output_tokens,

@@ -82,7 +82,38 @@ use crate::store::{
 /// out the decision it changed, and related a report of progress to the
 /// question it answered and left out the goal. The instructions now ask
 /// for both, and say that a report of slow progress ends nothing.
-pub const RUBRIC_REV: u32 = 10;
+/// Revision 11: a memory is ended only by one it can no longer be true
+/// beside. Both reads had asked what a reader should now go by, and the
+/// newest news on a matter is always that: on a conversation no one had
+/// read, a judge took a report of progress for the end of the conditions
+/// it bore on, and its check agreed. Both reads now ask whether the earlier memory
+/// can still be true as it stands, say that news of progress in either
+/// direction ends nothing, and leave standing what careful readers could
+/// disagree about.
+/// Revision 12: an ending needs the later memory to speak of the very
+/// thing the earlier one states. Revision 11 was not enough, on the judge
+/// that showed the fault or on ours: someone who had said they were still
+/// looking for premises was later asked what they liked about running
+/// the business, and answered. Both reads took the earlier statements as
+/// replaced, since the two cannot both be true. But nobody had said how
+/// the looking came out, and the conclusion was the judge's own. Where an
+/// ending is reached only by reasoning from what a memory says to
+/// something it does not mention, nothing is ended: the two are related
+/// for what was said, or put in dispute if they cannot both hold.
+/// Revision 13: a check is made some time after its arrows were held, and
+/// is shown what was said meanwhile. Its instructions say what those
+/// later memories are for: one that still treats an earlier memory as
+/// open shows that the new memory did not end it.
+/// Revision 14: a read may be shown memories from outside its window,
+/// which a search found for the new ones. They come as a list of
+/// their own, "earlier", and the instructions say what they are: shown
+/// for the words they share, which is no reason to relate them.
+/// Revision 15: the instructions say that a memory in "earlier" is never
+/// one memory with a new one. On real
+/// conversations a judge had joined a statement to one from a hundred
+/// statements before as parts of one memory, where it meant that the
+/// later one came back to the earlier.
+pub const RUBRIC_REV: u32 = 15;
 /// Revision of the reply validator. Part of every binding revision.
 /// Revision 3 reads arrows, whatever their case.
 /// Revision 4: a name is found loosely as a reader's quote is (reader
@@ -103,7 +134,10 @@ pub const RUBRIC_REV: u32 = 10;
 /// new memories of a group, and refused an account told as one is told,
 /// each memory joined to the one it carries on from. Only two groups that
 /// are already recorded are not joined into one.
-pub const JUDGE_VALIDATOR_REV: u32 = 8;
+/// Revision 9: `same-memory` between a new memory and one a search found
+/// is refused, said outright or through others, unless
+/// the two are pieces of one message.
+pub const JUDGE_VALIDATOR_REV: u32 = 9;
 
 const BINDING_REV_DOMAIN: &str = "core-memory/judge-binding-rev/v1";
 const MAX_REPORTED_ERRORS: usize = 20;
@@ -151,6 +185,8 @@ const SYSTEM_PROMPT: &str = r#"You read memories kept for one person or one team
 
 You are given "memories", in the order of their times, and "new", the ids of the ones that have just arrived. A memory whose id begins with N is new. One whose id begins with B was stored and read before. You say what each new memory is related to, among all the memories shown. Say nothing of how two B memories relate to each other: that was read when they arrived.
 
+You may also be given "earlier": stored memories that are not among the others, none later than the new ones, shown because a search found a new memory's words in them. They need not be older than the others: read each by its time. Shared words are why they are shown and no reason to relate them: most have nothing to do with a new memory. Where one is what a new memory takes up, changes, settles, carries out or reports on, relate the two as you would any others. A memory in "earlier" is never "same-memory" with a new one unless the two are pieces of one message: where a new memory says it again or comes back to it, give the arrow that says how the two relate.
+
 What a memory shows:
 - "at": when it was written or took place. "at_precision" is "approximate" when the source gave only a date or a coarser time, and "arrival" when the time is only when the memory was stored. Memories do not always arrive in the order things happened, so a new memory may stand before stored ones.
 - "from": the connection it came through. "source": the kind of source. "by": who wrote it, and "role": their part in a conversation, where the source says.
@@ -178,11 +214,12 @@ For each development that a new memory is part of, find the other memory and che
 - Who says it. What one person says of another's plans, views or actions is the speaker's statement, not the other person's.
 - Whether it happened. A plan, an offer, a wish, a promise or a "maybe" is not the thing done, and agreeing to do something is not doing it. An arrow that says something was done, or came about, needs a memory that says so.
 - Whether it is one particular thing: the same person, project, purchase, event or decision, and not only the same subject.
-- Whether it still stands. A plan or a goal that is going slowly, or has not been started, is still the plan: a report of that says more of it and ends nothing. Only giving it up or changing it does.
+- Whether it still stands. A report of how a plan, a goal or a problem is going, well or badly, says more of it and ends nothing: a plan that is going well is still the plan, and a trouble that is easing is not a trouble gone. An earlier memory is ended only by one it can no longer be true beside: the plan changed or given up, the problem itself reported over.
+- Whether the later one speaks of it. An arrow that ends a memory needs the later memory to speak of the very thing the earlier one states, by name or by pointing back at it in few words ("it", "that", "in that case"), and to say what has become of it. If you get from the later memory to the end of the earlier one only by reasoning ("she is writing from Lisbon, so the visa must have come through"), the conclusion is yours and not the memory's: nobody has said how the earlier matter came out. Then nothing is ended. Relate the two for what the later one does say, and if they cannot both be true, give "!contradicts".
 Then give the two every arrow that says what they establish, and none that says more. Named from the later memory's side, an arrow is usually:
 - The later one takes the earlier up as its reason: "cause-by". As what had to be so first: "enabled-by". As where its fact came from: "source". It only refers back to it: "see".
 - It carries the earlier plan or request out: "implem". Says more of the plan, or reports how it is going: "pt-of" or "attr-of". Changes it: "repl". Drops it: "withdraws". Answers a question that waited: "answers".
-- It proposes a way out of the earlier problem: "issolution". Reports what an action or a fix led to: "result-of". Reports the problem over: "repl".
+- It proposes a way out of the earlier problem: "issolution". Reports what an action or a fix led to, or a step forward: "result-of". Reports the problem itself over: "repl".
 - It changes the earlier fact: "repl". Says more of the same thing: "attr-of" or "isnotefor". Carries on its author's account: "same-memory". Cannot both hold with it: "!contradicts".
 
 The arrows
@@ -194,7 +231,7 @@ LEADS TO: what one describes follows from what the other describes, and came aft
 - "result": the new memory results in the other. "result-of": it was a result of the other. What came of an action, a fix, a tool call or a test, as a memory reports it.
 - "enables": the new memory enables the other. "enabled-by": it is enabled by the other. One had to be in place for the other to happen.
 - "implem": the new memory implements the other. "implorg": it was implemented by the other. A step that carries out a decision, a plan or a request, reported as taken. Saying that it will be done, agreeing to do it or saying how carries nothing out: more about a plan is a part or an attribute of it.
-- "repl": the new memory replaces the other. "repl-by": it is replaced by the other. A later statement on the very matter the other states, which a reader should now go by instead: a changed date, a new owner, a corrected figure, a reversed decision, a move to a new address, a fault reported gone. The one replaced is no longer current.
+- "repl": the new memory replaces the other. "repl-by": it is replaced by the other. A later statement on the very matter the other states, beside which the other can no longer be true as it stands: a changed date, a new owner, a corrected figure, a reversed decision, a move to a new address, a fault reported gone. The one replaced is no longer current, and a reader is no longer shown it as what holds. Good news, a step taken or a milestone reached replaces nothing: the earlier memory can still be true beside it, however likely it makes the end, and it takes the arrow for what it reports.
 - "withdraws": the new memory withdraws the other. "withdrawn-by": it is withdrawn by the other. A later statement that takes back what the other states and puts nothing in its place: a goal given up, an offer taken back. The one withdrawn is no longer current.
 That one mentions the other, or replies to it, is not LEADS TO. A question and its answer are not LEADS TO: the answer tells what already was, and the question did not bring it about.
 
@@ -256,7 +293,7 @@ Answer with JSON only. Give one entry for every new memory. Under "related", lis
 /// asked one thing of each of them, and must answer for each: a read that
 /// is asked what a memory is related to may leave a relationship out, and
 /// leaving one out is not saying it is not there.
-const CHECK_PROMPT: &str = r#"You check whether memories still stand. A memory system stores every message, document, record and tool call exactly as it was written, in pieces called memories. When a later memory changes or takes back what an earlier one states, the earlier one is marked as no longer current, and a reader is given the later one in its place. When two cannot both hold and nothing settles which does, they are marked as in dispute. Neither mark is ever undone. So each is made only when the memories themselves establish it, and a mark that says more than they establish does more harm than a missing one.
+const CHECK_PROMPT: &str = r#"You check whether memories still stand. A memory system stores every message, document, record and tool call exactly as it was written, in pieces called memories. When a later memory changes or takes back what an earlier one states, the earlier one is marked as no longer current, and a reader is given the later one in its place. When two cannot both hold and nothing settles which does, they are marked as in dispute. Neither mark is ever undone. So each is made only when the memories themselves establish it, and a mark that says more than they establish does more harm than a missing one. A memory left standing is still read beside the new one, and a reader sees for themselves how far things have moved on.
 
 You are given "memories", in the order of their times, and "new", which names one of them. For every other memory shown, say whether what it states still stands now that the new memory has been said.
 
@@ -270,20 +307,24 @@ What a memory shows:
 
 How to read
 
-Read all the memories through in order, as one account of what was said and done, and keep track of who is speaking. A change is often said in few words, which only the memories before it explain: read those to see what was changed, and to what. Then take each memory other than the new one in turn, and ask what someone who has both it and the new memory should now go by.
+Read all the memories through in order, as one account of what was said and done, and keep track of who is speaking. A change is often said in few words, which only the memories before it explain: read those to see what was changed, and to what. Then take each memory other than the new one in turn, and ask whether what it states can still be true, as it stands, now that the new memory has been said.
+
+Some of the memories may have been written after the new one. They are there to show what was said next. If one of them still treats an earlier memory as holding, or as a matter still open, the new memory did not end that earlier one: it stands. A memory written after the new one stands unless the new one speaks of it.
 
 The answers:
-- "stands": what the memory states is still what a reader should go by. The new memory may answer it, agree with it, add to it, follow from it, or have nothing to do with it. Most memories stand.
-- "replaced": the new memory states, on the very matter the other states, what a reader should now go by instead: a changed date, a new owner, a corrected figure, a reversed decision, a changed plan, a move to a new address, a fault reported gone.
-- "withdrawn": the new memory takes back what the other states and puts nothing in its place: a goal given up, an offer taken back.
-- "disputed": the two cannot both hold, and the new memory does not settle which does: two accounts that differ, or one that says the other is wrong while either could still be right.
+- "stands": it can. The new memory may answer it, agree with it, add to it, follow from it, report how it is going, or have nothing to do with it. Most memories stand.
+- "replaced": it cannot, because the new memory states something else on that very matter, and that is what holds now: a changed date, a new owner, a corrected figure, a reversed decision, a changed plan, a move to a new address, a fault reported gone.
+- "withdrawn": it cannot, because the new memory takes it back and puts nothing in its place: a goal given up, an offer taken back.
+- "disputed": the two cannot both be true, and the new memory does not settle which is: two accounts that differ, or one that says the other is wrong while either could still be right.
 - "unsure": you cannot tell which of these it is.
 
 Before you give any answer but "stands", check:
 - Who says it. A plan, a decision or a wish is changed or taken back by the person whose it is, or by someone who decides it for them. What another person says against it changes nothing. A fact is corrected by anyone who reports that it has changed or was wrong. Where either could still be right, the two are "disputed".
 - Whether it is one particular thing: the same plan, decision, fact, date or fault, and not only the same subject. More said of a thing, or the same said of another thing, changes nothing.
-- Whether both can hold. A statement that adds to another, qualifies it, or weighs the same facts differently does not contradict it. "disputed" is for two statements of which one must be wrong.
+- Whether both can be true. Set the two side by side. If someone could say the earlier one and then the new one without taking anything back, the earlier one stands. Good news, a step taken, a first success or a milestone reached makes it likely that an earlier trouble, worry or state is over, and likely is not enough: the trouble may be there still, and a plan that is going well is still the plan. A statement that adds to another, qualifies it, or weighs the same facts differently changes nothing either.
 - Whether it has been said. A change that is only proposed, asked for or wished for has not been made, and what it would change still stands.
+- Whether the new memory speaks of it. To end an earlier memory, the new one has to speak of the very thing the earlier one states, by name or by pointing back at it in few words ("it", "that", "in that case"), and say what has become of it. If you get from the new memory to the end of the earlier one only by reasoning ("she is writing from Lisbon, so the visa must have come through"), the conclusion is yours and not the memory's, and nothing is ended: nobody has said how the earlier matter came out. If the two then cannot both be true, they are "disputed". Otherwise the earlier one stands.
+Where careful readers could disagree whether the earlier memory is over, it is not over: it stands.
 
 A memory with "current": false stands or not as any other does: answer for what it states.
 
@@ -304,16 +345,24 @@ pub struct JudgeConfig {
     pub binding: String,
     /// How far in time a bead may lie from a new bead and still be shown
     /// with it, before or after. Not set, there is no such limit: the
-    /// nearest beads are shown however long ago they were, and
-    /// `max_window_beads` alone says how many.
+    /// nearest beads are shown however long ago they were. Where set, it
+    /// holds for what a search finds as well.
     #[serde(default)]
     pub window_ms: Option<u64>,
-    /// Most beads shown beside the new ones in one read.
+    /// How many of the nearest beads are shown beside the new ones in one
+    /// read. A window that keeps its start holds up to a third more, and
+    /// what a search finds (`max_found_beads`) comes on top.
     #[serde(default = "default_max_window_beads")]
     pub max_window_beads: u32,
     /// Most bytes of content shown beside the new ones in one read.
     #[serde(default = "default_max_window_bytes")]
     pub max_window_bytes: u64,
+    /// Most beads a search adds to a read: ones before the new beads, not
+    /// in the window, that hold their words. Up to two for each new bead,
+    /// and no more than this in all. Zero, the default, shows none and
+    /// makes no search.
+    #[serde(default = "default_max_found_beads")]
+    pub max_found_beads: u32,
     /// Most beads of open conflicts shown first, whatever their time.
     #[serde(default = "default_max_conflict_beads")]
     pub max_conflict_beads: u32,
@@ -334,6 +383,19 @@ pub struct JudgeConfig {
     /// again.
     #[serde(default = "default_second_read")]
     pub second_read: bool,
+    /// How long a held arrow waits for its check. A check is not made the
+    /// moment an arrow is held: what is said in the hours after may show
+    /// what became of the matter, and the check is shown it. A maintenance
+    /// pass may ask for the checks sooner (`core-memory read checks`).
+    /// Zero makes each check as soon as its arrow is held.
+    #[serde(default = "default_check_after_ms")]
+    pub check_after_ms: u64,
+    /// Most beads that follow the new one in time that a check is shown,
+    /// beside those the arrows are about and those between them. A check
+    /// is rare, and what follows a statement is where its answer most
+    /// often is, so this is generous.
+    #[serde(default = "default_max_check_later_beads")]
+    pub max_check_later_beads: u32,
     /// Times a bead is handed to the judge before it is set aside as
     /// failed, for an operator to look at.
     #[serde(default = "default_max_attempts")]
@@ -353,6 +415,9 @@ fn default_max_window_beads() -> u32 {
 fn default_max_window_bytes() -> u64 {
     64_000
 }
+fn default_max_found_beads() -> u32 {
+    0
+}
 fn default_max_conflict_beads() -> u32 {
     6
 }
@@ -367,6 +432,12 @@ fn default_max_wait_for_reads_ms() -> u64 {
 }
 fn default_second_read() -> bool {
     true
+}
+fn default_check_after_ms() -> u64 {
+    86_400_000
+}
+fn default_max_check_later_beads() -> u32 {
+    24
 }
 fn default_max_attempts() -> u32 {
     5
@@ -404,6 +475,8 @@ struct Listing<'a> {
     beads: Vec<&'a ShownBead>,
     /// How many of them are window beads.
     window: usize,
+    /// How many of the window beads, its last, a search found.
+    found: usize,
 }
 
 impl<'a> Listing<'a> {
@@ -411,7 +484,14 @@ impl<'a> Listing<'a> {
         Self {
             beads: shown.listed().collect(),
             window: shown.window.len(),
+            found: shown.found.min(shown.window.len()),
         }
+    }
+
+    /// Whether a search found the bead: it is shown for its words and not
+    /// for its time.
+    fn is_found(&self, index: usize) -> bool {
+        (self.window - self.found..self.window).contains(&index)
     }
 
     fn is_new(&self, index: usize) -> bool {
@@ -467,30 +547,72 @@ impl<'a> Listing<'a> {
 struct Handles<K> {
     prefix: char,
     numbers: BTreeMap<K, usize>,
+    /// The keys that are shared only with beads a search found, numbered
+    /// after the others.
+    found: BTreeMap<K, usize>,
 }
 
 impl<K: Ord + Clone> Handles<K> {
     /// Numbers the keys in the order they first appear. A key seen fewer
     /// than `at_least` times gets no handle.
-    fn assign(prefix: char, keys: impl Iterator<Item = K> + Clone, at_least: usize) -> Self {
-        let mut seen: BTreeMap<K, usize> = BTreeMap::new();
-        for key in keys.clone() {
-            *seen.entry(key).or_default() += 1;
-        }
-        let mut numbers = BTreeMap::new();
-        for key in keys {
-            if seen.get(&key).copied().unwrap_or(0) >= at_least && !numbers.contains_key(&key) {
-                let next = numbers.len() + 1;
-                numbers.insert(key, next);
+    ///
+    /// What a bead a search found adds to these is numbered apart, after
+    /// the others, and never gives a handle to a bead of the window: what
+    /// was found changes from one read to the next, and a bead of the
+    /// window has to be written as it was the read before. A new bead is
+    /// written for the first time, and is told what it shares with a found
+    /// one: whether the two are pieces of one message decides what may be
+    /// said of them.
+    fn assign<'b>(
+        prefix: char,
+        listing: &Listing<'b>,
+        key: impl Fn(&'b ShownBead) -> Option<K>,
+        at_least: usize,
+    ) -> Self {
+        let keys = |of: fn(&Listing<'_>, usize) -> bool| {
+            let key = &key;
+            let beads = listing.beads.iter().enumerate();
+            beads
+                .filter(move |(index, _)| of(listing, *index))
+                .filter_map(move |(_, bead)| key(bead))
+        };
+        let numbered = |keys: &mut dyn Iterator<Item = K>, taken: &BTreeMap<K, usize>| {
+            let keys: Vec<K> = keys.filter(|key| !taken.contains_key(key)).collect();
+            let mut seen: BTreeMap<&K, usize> = BTreeMap::new();
+            for key in &keys {
+                *seen.entry(key).or_default() += 1;
             }
+            let mut numbers: BTreeMap<K, usize> = BTreeMap::new();
+            for key in &keys {
+                if seen[key] >= at_least && !numbers.contains_key(key) {
+                    numbers.insert(key.clone(), taken.len() + numbers.len() + 1);
+                }
+            }
+            numbers
+        };
+        let numbers = numbered(
+            &mut keys(|listing, index| !listing.is_found(index)),
+            &BTreeMap::new(),
+        );
+        let found = numbered(
+            &mut keys(|listing, index| listing.is_found(index) || listing.is_new(index)),
+            &numbers,
+        );
+        Self {
+            prefix,
+            numbers,
+            found,
         }
-        Self { prefix, numbers }
     }
 
-    fn get(&self, key: &K) -> Option<String> {
-        self.numbers
-            .get(key)
-            .map(|number| format!("{}{number}", self.prefix))
+    /// The handle of a key, as the bead at `index` of the listing may be
+    /// told it.
+    fn get(&self, listing: &Listing<'_>, index: usize, key: &K) -> Option<String> {
+        let number = self.numbers.get(key).or_else(|| {
+            let told = listing.is_found(index) || listing.is_new(index);
+            self.found.get(key).filter(|_| told)
+        })?;
+        Some(format!("{}{number}", self.prefix))
     }
 }
 
@@ -535,24 +657,32 @@ fn names_event(reference: &ObjectRef, from: &EventKey, target: &EventKey) -> boo
 /// it, before the stored beads that came after it. The handles say which
 /// are new, and the list after it names them again, as the ones the reply
 /// must have an entry for.
-fn user_message(shown: &Shown) -> String {
+///
+/// With the text come the places it may be cut ([`ModelRequest::stable_cuts`]):
+/// after every [`STABLE_STEP`] beads of the window that stand before the
+/// first new bead. A window keeps its start from one read to the next, and
+/// a bead is written the same way each time it is shown, so the next read
+/// of the workspace opens with the same bytes and a provider that keeps
+/// prompts is not paid for them twice. Counted from the start, the cuts of
+/// one read are cuts of the next.
+fn user_message(shown: &Shown) -> (String, Vec<usize>) {
     let listing = Listing::of(shown);
     let beads = &listing.beads;
-    let scopes = Handles::assign('S', beads.iter().map(|b| b.scope.as_str()), 1);
-    let actor = |bead: &'_ ShownBead| -> Option<(String, String)> {
+    let scopes = Handles::assign('S', &listing, |b| Some(b.scope.as_str()), 1);
+    let actor = |bead: &ShownBead| -> Option<(String, String)> {
         let actor = bead.details.actor.as_ref()?;
         Some((bead.scope.clone(), actor.id.clone()))
     };
-    let actors = Handles::assign('A', beads.iter().filter_map(|b| actor(b)), 1);
-    let messages = Handles::assign('M', beads.iter().map(|b| &b.key), 2);
+    let actors = Handles::assign('A', &listing, actor, 1);
+    let messages = Handles::assign('M', &listing, |b| Some(&b.key), 2);
     let shared = |value: fn(&ShownBead) -> Option<&String>| {
-        move |bead: &&ShownBead| value(bead).map(|v| (bead.scope.clone(), v.clone()))
+        move |bead: &ShownBead| value(bead).map(|v| (bead.scope.clone(), v.clone()))
     };
     let thread: fn(&ShownBead) -> Option<&String> = |b| b.details.structure.thread.as_ref();
     let session: fn(&ShownBead) -> Option<&String> = |b| b.details.structure.session.as_ref();
-    let threads = Handles::assign('T', beads.iter().filter_map(shared(thread)), 2);
-    let sessions = Handles::assign('W', beads.iter().filter_map(shared(session)), 2);
-    let groups = Handles::assign('G', beads.iter().filter_map(|b| b.group), 1);
+    let threads = Handles::assign('T', &listing, shared(thread), 2);
+    let sessions = Handles::assign('W', &listing, shared(session), 2);
+    let groups = Handles::assign('G', &listing, |b| b.group, 1);
 
     let mut memories = Vec::with_capacity(beads.len());
     for (index, bead) in beads.iter().enumerate() {
@@ -564,17 +694,17 @@ fn user_message(shown: &Shown) -> String {
             TimeBasis::SourceBucket => fields.put("at_precision", json!("approximate")),
             TimeBasis::Captured => fields.put("at_precision", json!("arrival")),
         }
-        if let Some(scope) = scopes.get(&bead.scope.as_str()) {
+        if let Some(scope) = scopes.get(&listing, index, &bead.scope.as_str()) {
             fields.put("from", json!(scope));
         }
         fields.put("source", json!(bead.details.source_type));
-        if let Some(by) = actor(bead).and_then(|key| actors.get(&key)) {
+        if let Some(by) = actor(bead).and_then(|key| actors.get(&listing, index, &key)) {
             fields.put("by", json!(by));
         }
         if let Some(role) = bead.details.actor.as_ref().and_then(|a| a.role.as_ref()) {
             fields.put("role", json!(role));
         }
-        if let Some(message) = messages.get(&&bead.key) {
+        if let Some(message) = messages.get(&listing, index, &&bead.key) {
             fields.put("message", json!(message));
         }
         if let Some((part, of)) = bead.part {
@@ -584,7 +714,8 @@ fn user_message(shown: &Shown) -> String {
             ("thread", thread(bead), &threads),
             ("session", session(bead), &sessions),
         ] {
-            let handle = value.and_then(|v| handles.get(&(bead.scope.clone(), v.clone())));
+            let handle =
+                value.and_then(|v| handles.get(&listing, index, &(bead.scope.clone(), v.clone())));
             if let Some(handle) = handle {
                 fields.put(name, json!(handle));
             }
@@ -596,9 +727,14 @@ fn user_message(shown: &Shown) -> String {
             ("revision_of", &structure.revision_of),
         ] {
             let Some(reference) = reference else { continue };
+            // A bead of the window names no bead a search found, to be
+            // written as it was the read before.
+            let stored = !listing.is_new(index) && !listing.is_found(index);
             let named: Vec<String> = (0..beads.len())
                 .filter(|other| {
-                    *other != index && names_event(reference, &bead.key, &beads[*other].key)
+                    *other != index
+                        && !(stored && listing.is_found(*other))
+                        && names_event(reference, &bead.key, &beads[*other].key)
                 })
                 .map(|other| listing.handle(other))
                 .collect();
@@ -615,7 +751,7 @@ fn user_message(shown: &Shown) -> String {
         if let Some(arrow) = bead.chain {
             fields.put("chain", json!(arrow.as_str()));
         }
-        if let Some(group) = bead.group.and_then(|g| groups.get(&g)) {
+        if let Some(group) = bead.group.and_then(|g| groups.get(&listing, index, &g)) {
             fields.put("group", json!(group));
         }
         match &bead.content {
@@ -634,25 +770,63 @@ fn user_message(shown: &Shown) -> String {
         }
         memories.push(((bead.time_at, bead.seq, index), fields.end()));
     }
+    // What a search found is a list of its own, after the others: it is
+    // there for its words and not its time, and it changes from one read to the next, where
+    // the window before it comes again as it was.
+    let (earlier, mut memories): (Vec<_>, Vec<_>) = memories
+        .into_iter()
+        .partition(|((_, _, index), _)| listing.is_found(*index));
     // The window and the new beads each come in the order of their times.
     // Sorted together, a bead keeps its place among those of its own time.
     memories.sort_by_key(|(order, _)| *order);
-    let memories: Vec<String> = memories.into_iter().map(|(_, memory)| memory).collect();
     let new: Vec<String> = (listing.window..beads.len())
         .map(|index| listing.handle(index))
         .collect();
-    format!(
-        "{{\"memories\":[\n{}\n],\n\"new\":{}}}",
-        memories.join(",\n"),
-        json!(new)
-    )
+    let mut text = String::from("{\"memories\":[\n");
+    let mut cuts = Vec::new();
+    // Whether every bead written so far is one of the window.
+    let mut stored_only = true;
+    for (place, ((_, _, index), memory)) in memories.iter().enumerate() {
+        if place > 0 {
+            text.push_str(",\n");
+            if stored_only && place % STABLE_STEP == 0 {
+                cuts.push(text.len());
+            }
+        }
+        stored_only &= !listing.is_new(*index);
+        text.push_str(memory);
+    }
+    text.push_str("\n],\n");
+    if !earlier.is_empty() {
+        text.push_str("\"earlier\":[\n");
+        for (place, (_, memory)) in earlier.iter().enumerate() {
+            if place > 0 {
+                text.push_str(",\n");
+            }
+            text.push_str(memory);
+        }
+        text.push_str("\n],\n");
+    }
+    // Writing to a String cannot fail.
+    let _ = write!(text, "\"new\":{}}}", json!(new));
+    (text, cuts)
 }
+
+/// How many beads of the window stand between one place a read's text may
+/// be cut and the next. A provider finds what it kept only at a cut, so the
+/// last beads of a window, fewer than this, are sent as new each time. And
+/// it looks back a bounded number of cuts for what it kept, twenty at the
+/// one that says, so a window may grow by twenty times this between two
+/// reads and still be found.
+const STABLE_STEP: usize = 4;
 
 /// Builds the request for one read: what each new bead is related to.
 pub fn render(shown: &Shown, max_output_tokens: u32) -> ModelRequest {
+    let (user, stable_cuts) = user_message(shown);
     ModelRequest {
         system: SYSTEM_PROMPT.to_string(),
-        user: user_message(shown),
+        user,
+        stable_cuts,
         response_schema: reply_schema(),
         enforce_schema: true,
         max_output_tokens,
@@ -664,9 +838,11 @@ pub fn render(shown: &Shown, max_output_tokens: u32) -> ModelRequest {
 /// instructions and the reply are the check's own: it is asked one thing
 /// of every bead, and has to answer it.
 pub fn render_check(shown: &Shown, max_output_tokens: u32) -> ModelRequest {
+    // A check shows a few beads, once: nothing of it comes again.
     ModelRequest {
         system: CHECK_PROMPT.to_string(),
-        user: user_message(shown),
+        user: user_message(shown).0,
+        stable_cuts: Vec::new(),
         response_schema: check_schema(),
         enforce_schema: true,
         max_output_tokens,
@@ -1174,6 +1350,25 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
                         );
                         continue;
                     };
+                    // One memory is one telling. A bead a search found
+                    // is there for its words, and a new bead that says
+                    // the same is not part of it for that: only pieces
+                    // of one message are, and a message can be long.
+                    if arrow.0 == Arrow::SameMemory
+                        && listing.is_found(other)
+                        && listing.beads[other].key != listing.beads[index].key
+                    {
+                        problems.push(
+                            Fault::Group,
+                            format!(
+                                "{at}: {} is in `earlier` and is not a piece of the same message as \
+                                 {name}, so the two are not one memory: give the arrow that says \
+                                 how they relate, or leave it out",
+                                listing.handle(other)
+                            ),
+                        );
+                        continue;
+                    }
                     take(
                         &mut answers,
                         &mut early,
@@ -1285,6 +1480,21 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
             continue;
         };
         for other in (0..new).filter(|other| joins.find(*other) == memory) {
+            // A join through other memories makes the two one just as a
+            // join said outright does.
+            if listing.is_found(other) && listing.beads[other].key != listing.beads[new].key {
+                problems.push(
+                    Fault::Group,
+                    format!(
+                        "{} would be one memory with {}, which is in `earlier` and said at another \
+                         time: the same-memory answers join them through memories that are one \
+                         already. Give an arrow in place of same-memory",
+                        listing.handle(new),
+                        listing.handle(other),
+                    ),
+                );
+                continue;
+            }
             let says = Says::Arrow(Arrow::SameMemory, false);
             // The one thing that cannot be said beside it is `unsure`:
             // the arrow has no direction to be given twice.
@@ -1890,6 +2100,7 @@ pub struct Recording<'a> {
 /// groups and the name links.
 pub fn judgment(shown: &Shown, judged: &Judged, recording: Recording<'_>) -> JudgmentWrite {
     let listing = Listing::of(shown);
+    let (by_time, found) = shown.by_time_and_found();
     let id = |index: usize| listing.beads[index].bead_id;
     let mut edges = Vec::new();
     let mut disputes = Vec::new();
@@ -1985,7 +2196,8 @@ pub fn judgment(shown: &Shown, judged: &Judged, recording: Recording<'_>) -> Jud
         read_no: 1,
         rubric_rev: RUBRIC_REV,
         new_beads: shown.new.iter().map(|bead| bead.bead_id).collect(),
-        window_beads: shown.window.iter().map(|bead| bead.bead_id).collect(),
+        window_beads: by_time.iter().map(|bead| bead.bead_id).collect(),
+        found_beads: found.iter().map(|bead| bead.bead_id).collect(),
         // A held contradiction says so on its verdict. What became of an
         // arrow that ends currency, the store decides and notes.
         verdicts: verdicts(&listing, &judged.pairs, |pair| {
@@ -2134,6 +2346,8 @@ pub fn second_judgment(shown: &Shown, checked: &Checked, held: &HeldArrows) -> J
         rubric_rev: RUBRIC_REV,
         new_beads,
         window_beads,
+        // A check is shown no bead for its words.
+        found_beads: Vec::new(),
         verdicts,
         edges,
         chains,
@@ -2263,7 +2477,11 @@ mod tests {
     }
 
     fn read_of(window: Vec<ShownBead>, new: Vec<ShownBead>) -> Shown {
-        Shown { window, new }
+        Shown {
+            window,
+            found: 0,
+            new,
+        }
     }
 
     /// Two listed beads and two new ones, with nothing special about them.
@@ -2674,6 +2892,7 @@ mod tests {
         // A read of one bead and nothing else has no pair to answer for.
         let alone = Shown {
             window: vec![],
+            found: 0,
             new: vec![bead(1, 0, "On its own.")],
         };
         let none = judged_alone(&alone);
@@ -3589,6 +3808,7 @@ mod tests {
         // of the source to point into.
         let with_tool = Shown {
             window: vec![tool(1, 0)],
+            found: 0,
             new: vec![bead(2, 1, "Priya ran the tests.")],
         };
         let mut said = reply(&with_tool, vec![]);
@@ -3597,6 +3817,7 @@ mod tests {
         // More links than are kept.
         let many = Shown {
             window: vec![bead(1, 0, &("a".repeat(40) + " b"))],
+            found: 0,
             new: vec![bead(2, 1, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN")],
         };
         let links: Vec<Value> = (0..40)
@@ -3619,6 +3840,7 @@ mod tests {
     fn a_name_is_its_words_and_two_names_must_differ_in_them() {
         let shown = Shown {
             window: vec![bead(1, 0, "Ask Priya  Raman about it.")],
+            found: 0,
             new: vec![bead(2, 1, "Priya Raman says yes. PR agrees.")],
         };
         let named = |names: Value, policy| {
@@ -3701,6 +3923,7 @@ mod tests {
         let new: Vec<ShownBead> = (41..=72).map(|n| bead(n, i64::from(n), "y")).collect();
         let mut shown = Shown {
             window: window.clone(),
+            found: 0,
             new,
         };
         let entries: Vec<Value> = (1..=32)
@@ -4538,7 +4761,7 @@ mod tests {
         // revision it belongs to.
         assert_eq!(
             rev.to_string(),
-            "e0bb26157da3822427a8512b013894add2c1240b6bfe4777c472a725fefd5aa7"
+            "39e1d84b59b94c061c1be22269d3716bd93553507844bac78193a9ded4927903"
         );
         // A judge and a reader on one binding are different readers.
         assert_ne!(rev, crate::read::binding_rev(&binding).unwrap());
@@ -4570,5 +4793,388 @@ mod tests {
         }
         // Every arrow but a group bead's own is one a judge may give.
         assert_eq!(judged_arrows().count(), Arrow::ALL.len() - 1);
+    }
+
+    /// `count` beads a minute apart, the first numbered `from`.
+    fn run(from: u8, count: u8) -> Vec<ShownBead> {
+        (from..from + count)
+            .map(|n| bead(n, i64::from(n), &format!("Statement {n}.")))
+            .collect()
+    }
+
+    #[test]
+    fn a_read_says_where_its_window_can_be_cut_and_the_next_read_opens_the_same() {
+        // Ten beads stored and one new: cut after the fourth and the
+        // eighth, each at the start of a line.
+        let first = render(&read_of(run(1, 10), run(11, 1)), 2000);
+        assert_eq!(first.stable_cuts.len(), 2);
+        for cut in &first.stable_cuts {
+            assert!(first.user[..*cut].ends_with(",\n"));
+            assert!(first.user[*cut..].starts_with("{\"id\":\"B"));
+        }
+        assert_eq!(
+            first.user[..first.stable_cuts[0]].matches("\"id\"").count(),
+            4
+        );
+        assert_eq!(
+            first.user[..first.stable_cuts[1]].matches("\"id\"").count(),
+            8
+        );
+
+        // The next read shows the same ten and the one that was new, and
+        // one more. All that stood before the last cut opens it unchanged,
+        // and it is cut in the same places and once more.
+        let next = render(&read_of(run(1, 11), run(12, 2)), 2000);
+        let kept = *first.stable_cuts.last().unwrap();
+        assert!(next.user.starts_with(&first.user[..kept]));
+        assert_eq!(next.stable_cuts[..2], first.stable_cuts[..]);
+        assert_eq!(next.stable_cuts.len(), 2);
+        let grown = render(&read_of(run(1, 13), run(14, 1)), 2000);
+        assert_eq!(grown.stable_cuts.len(), 3);
+        assert!(grown.user.starts_with(&next.user[..kept]));
+
+        // A window that opens with another bead has nothing in common
+        // with it: every bead's handle counts from the first.
+        let moved = render(&read_of(run(2, 10), run(12, 1)), 2000);
+        assert!(!moved.user.starts_with(&first.user[..first.stable_cuts[0]]));
+    }
+
+    #[test]
+    fn nothing_is_cut_after_a_new_bead_or_in_a_short_window_or_a_check() {
+        // A new bead written before the stored ones stands first in the
+        // list: nothing after it comes again.
+        let early = render(&read_of(run(2, 10), run(1, 1)), 2000);
+        assert!(early.stable_cuts.is_empty());
+        // One written among them ends the part that does.
+        let mut window = run(1, 5);
+        window.extend(run(7, 5));
+        let among = render(&read_of(window, run(6, 1)), 2000);
+        assert_eq!(among.stable_cuts.len(), 1);
+        // Fewer beads than one step: sent whole.
+        assert!(
+            render(&read_of(run(1, 3), run(4, 1)), 2000)
+                .stable_cuts
+                .is_empty()
+        );
+        // A window that ends at a step is cut at its end.
+        assert_eq!(
+            render(&read_of(run(1, 4), run(5, 1)), 2000)
+                .stable_cuts
+                .len(),
+            1
+        );
+        // A check shows a few beads once.
+        assert!(
+            render_check(&read_of(run(1, 10), run(11, 1)), 2000)
+                .stable_cuts
+                .is_empty()
+        );
+    }
+
+    /// A read of `window` and `new` with `found` shown beside them.
+    fn read_with(window: Vec<ShownBead>, found: Vec<ShownBead>, new: Vec<ShownBead>) -> Shown {
+        let count = found.len();
+        let mut window = window;
+        window.extend(found);
+        Shown {
+            window,
+            found: count,
+            new,
+        }
+    }
+
+    /// The lists of a read's text: the memories, what a search found if
+    /// anything was, and the names of the new ones.
+    fn lists(user: &str) -> (&str, Option<&str>, &str) {
+        let (rest, new) = user.rsplit_once("\"new\":").unwrap();
+        match rest.split_once("\"earlier\":[\n") {
+            Some((memories, earlier)) => (memories, Some(earlier), new),
+            None => (rest, None, new),
+        }
+    }
+
+    #[test]
+    fn what_a_search_found_is_a_list_of_its_own_and_the_others_are_written_as_without_it() {
+        let window = || run(10, 10);
+        let without = render(&read_of(window(), run(20, 1)), 2000);
+        assert_eq!(lists(&without.user).1, None);
+
+        let found = vec![
+            bead(3, 3, "The exporter is to write one file a day."),
+            bead(5, 5, "Priya asked for the file to be signed."),
+        ];
+        let with = render(&read_with(window(), found, run(20, 1)), 2000);
+        let (memories, earlier, new) = lists(&with.user);
+        // The memories and the new bead are written as without them, and
+        // the text is cut where it was: a provider that kept the window
+        // finds it again whatever the search found this time.
+        assert_eq!(memories, lists(&without.user).0);
+        assert_eq!(with.stable_cuts, without.stable_cuts);
+        assert_eq!(new, "[\"N1\"]}");
+        // What was found comes after, in the order of its times, under
+        // the handles after the window's.
+        let earlier = earlier.unwrap();
+        let ids: Vec<&str> = earlier
+            .lines()
+            .filter_map(|line| line.strip_prefix("{\"id\":\""))
+            .map(|line| line.split('"').next().unwrap())
+            .collect();
+        assert_eq!(ids, ["B11", "B12"]);
+        assert!(earlier.contains("one file a day"));
+        assert!(!memories.contains("one file a day"));
+        assert!(SYSTEM_PROMPT.contains("\"earlier\""));
+        serde_json::from_str::<Value>(&with.user).unwrap();
+    }
+
+    #[test]
+    fn a_found_bead_changes_no_line_of_the_window() {
+        // The first bead of the window is the last of a thread, the only
+        // one of it in the window, and replies to a message from before.
+        let mut last_of_thread = bead(10, 10, "Agreed, as said above.");
+        last_of_thread.details.structure.thread = Some("C042/100".into());
+        last_of_thread.details.structure.reply_to = Some(ObjectRef {
+            source_ns: None,
+            external_id: "C042/3".into(),
+            revision: None,
+        });
+        let mut window = vec![last_of_thread];
+        window.extend(run(11, 9).into_iter().map(|mut bead| {
+            bead.details.structure.thread = Some("C042/200".into());
+            bead
+        }));
+        let mut new = bead(20, 20, "As asked in the first thread.");
+        new.details.structure.reply_to = Some(ObjectRef {
+            source_ns: None,
+            external_id: "C042/3".into(),
+            revision: None,
+        });
+        let without = render(&read_of(window.clone(), vec![new.clone()]), 2000);
+
+        // The search finds two beads of the first thread, one of them the
+        // message replied to.
+        let found: Vec<ShownBead> = [3, 4]
+            .into_iter()
+            .map(|n| {
+                let mut bead = bead(n, i64::from(n), &format!("Statement {n}."));
+                bead.details.structure.thread = Some("C042/100".into());
+                bead
+            })
+            .collect();
+        let with = render(&read_with(window, found, vec![new]), 2000);
+        let (memories, earlier, _) = lists(&with.user);
+        let (before, _, _) = lists(&without.user);
+        // Every line of the window is as it was: its first bead is told
+        // of no thread it shares and names no bead it replies to.
+        let stored = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| line.starts_with("{\"id\":\"B"))
+                .map(|line| line.trim_end_matches(',').to_string())
+                .collect()
+        };
+        assert_eq!(stored(memories), stored(before));
+        assert_eq!(with.stable_cuts, without.stable_cuts);
+        // The found beads are told what they share with each other, under
+        // a handle after the window's, and the new bead names the one it
+        // replies to.
+        let earlier = earlier.unwrap();
+        assert_eq!(earlier.matches("\"thread\":\"T2\"").count(), 2);
+        assert!(memories.contains("\"thread\":\"T1\""));
+        assert!(!memories.contains("\"thread\":\"T2\""));
+        let new_line = memories
+            .lines()
+            .find(|line| line.starts_with("{\"id\":\"N1\""))
+            .unwrap();
+        assert!(new_line.contains("\"reply_to\":[\"B11\"]"), "{new_line}");
+    }
+
+    #[test]
+    fn nothing_a_judge_is_told_of_a_found_memory_says_it_is_older_than_the_others() {
+        // A search takes what is no later than the new beads and not in
+        // the window. A window of disputes may be older than all of it,
+        // and a found bead may have the very time of the new one.
+        let shown = read_with(
+            vec![bead(1, 0, "The first plan uses red.")],
+            vec![bead(2, 200, "Quartz ledger")],
+            vec![bead(20, 200, "Quartz update")],
+        );
+        let joined = reply(
+            &shown,
+            vec![json!({"id": "N1", "unsure": [], "related": [
+                {"to": "B2", "arrow": "same-memory"}]})],
+        );
+        let told = problems(&joined, &shown);
+        assert!(told.contains("B2 is in `earlier`"), "{told}");
+        for said in [told.as_str(), SYSTEM_PROMPT] {
+            assert!(!said.contains("longer ago"), "{said}");
+            assert!(!said.contains("another time"), "{said}");
+        }
+        assert!(SYSTEM_PROMPT.contains("none later than the new ones"));
+    }
+
+    #[test]
+    fn a_new_bead_is_told_what_it_shares_with_a_found_one() {
+        // The first and the last piece of one message in one thread: the
+        // first found, the last new. Only for such a two may the last be
+        // joined to the first, so the judge has to see that they are one.
+        let piece = |n: u8, part: u32| {
+            let mut bead = bead(n, i64::from(n), &format!("Part {part} of the minutes."));
+            bead.key.external_id = "C042/minutes".into();
+            bead.part = Some((part, 2));
+            bead.details.structure.thread = Some("C042/100".into());
+            bead
+        };
+        let window = vec![bead(10, 10, "Lunch is at noon.")];
+        let without = render(&read_of(window.clone(), vec![piece(20, 2)]), 2000);
+        let with = render(
+            &read_with(window, vec![piece(2, 1)], vec![piece(20, 2)]),
+            2000,
+        );
+        let (memories, earlier, _) = lists(&with.user);
+        let line = |text: &str, id: &str| {
+            let start = format!("{{\"id\":\"{id}\"");
+            let line = text.lines().find(|line| line.starts_with(&start));
+            line.unwrap().trim_end_matches(',').to_string()
+        };
+        for shared in ["\"message\":\"M1\"", "\"thread\":\"T1\""] {
+            assert!(line(memories, "N1").contains(shared), "{memories}");
+            assert!(line(earlier.unwrap(), "B2").contains(shared), "{earlier:?}");
+        }
+        assert_eq!(line(memories, "B1"), line(lists(&without.user).0, "B1"));
+    }
+
+    #[test]
+    fn a_judgment_says_which_beads_a_search_found_and_relates_a_new_bead_to_them() {
+        let shown = read_with(
+            vec![bead(10, 100, "Lunch is at noon.")],
+            vec![bead(2, 2, "The exporter writes one file a day.")],
+            vec![bead(20, 200, "The exporter now writes one file an hour.")],
+        );
+        let said = reply(
+            &shown,
+            vec![json!({"id": "N1", "unsure": [], "related": [
+                {"to": "B2", "arrow": "repl"}]})],
+        );
+        let judged = judged(&said, &shown).unwrap();
+        let key = IdKey::from_bytes([7; 32]);
+        let write = judgment(
+            &shown,
+            &judged,
+            Recording {
+                id_key: &key,
+                hold: true,
+            },
+        );
+        // The window a later read opens from is the one chosen by time.
+        assert_eq!(write.window_beads, [id(10)]);
+        assert_eq!(write.found_beads, [id(2)]);
+        assert_eq!(write.new_beads, [id(20)]);
+        // Every pair has a verdict, the found bead's as the window's.
+        let rows: Vec<_> = write
+            .verdicts
+            .iter()
+            .map(|v| (v.earlier, v.later, v.verdict, v.arrow))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (id(10), id(20), Verdict::None, None),
+                (id(2), id(20), Verdict::Leadsto, Some(Arrow::Replaces)),
+            ]
+        );
+        assert_eq!(write.chains.len(), 1);
+        assert_eq!(write.chains[0].source, id(20));
+        assert_eq!(write.chains[0].heads, [id(2)]);
+        // A handle past the last shown bead is still none.
+        let beyond = reply(
+            &shown,
+            vec![json!({"id": "N1", "unsure": [], "related": [
+                {"to": "B3", "arrow": "see"}]})],
+        );
+        assert!(problems(&beyond, &shown).contains("B1..B2"));
+    }
+
+    #[test]
+    fn a_new_memory_is_never_one_memory_with_one_a_search_found() {
+        let shown = read_with(
+            vec![bead(10, 100, "Lunch is at noon.")],
+            vec![bead(2, 2, "I want to open a shop of my own one day.")],
+            vec![bead(20, 200, "I still want that shop of my own.")],
+        );
+        // Said again long after is another telling, not a part of the
+        // first: the reply is refused, and told what to give in its place.
+        let joined = reply(
+            &shown,
+            vec![json!({"id": "N1", "unsure": [], "related": [
+                {"to": "B2", "arrow": "same-memory"}]})],
+        );
+        let refused = validate(&joined.to_string(), &shown, Names::MustBeFound).unwrap_err();
+        assert_eq!(refused.faults, [Fault::Group]);
+        let told = problems(&joined, &shown);
+        assert!(told.contains("B2 is in `earlier`"), "{told}");
+        assert!(
+            told.contains("the arrow that says how they relate"),
+            "{told}"
+        );
+        // Any other arrow to it is taken, and so is `same-memory` with a
+        // memory of the window.
+        for (to, arrow) in [("B2", "see"), ("B1", "same-memory")] {
+            let said = reply(
+                &shown,
+                vec![json!({"id": "N1", "unsure": [], "related": [
+                    {"to": to, "arrow": arrow}]})],
+            );
+            assert!(judged(&said, &shown).is_ok(), "{to} {arrow}");
+        }
+
+        // Pieces of one message are one memory however many lie between:
+        // a long document's first piece may be found for its last.
+        let mut first = bead(2, 2, "Minutes of the March meeting, part one.");
+        let mut last = bead(20, 2, "Minutes of the March meeting, the last part.");
+        last.key = first.key.clone();
+        first.part = Some((1, 60));
+        last.part = Some((60, 60));
+        let shown = read_with(
+            vec![bead(10, 1, "Lunch is at noon.")],
+            vec![first],
+            vec![last],
+        );
+        let said = reply(
+            &shown,
+            vec![json!({"id": "N1", "unsure": [], "related": [
+                {"to": "B2", "arrow": "same-memory"}]})],
+        );
+        let judged = judged(&said, &shown).unwrap();
+        assert_eq!(judged.groups.len(), 1);
+    }
+
+    #[test]
+    fn a_found_memory_is_not_joined_through_others_either() {
+        // The found memory and one of the window are one memory already.
+        let mut found = bead(2, 2, "The shop would sell tea.");
+        let mut near = bead(10, 100, "About that shop: it needs a counter.");
+        found.group = Some(id(99));
+        near.group = Some(id(99));
+        let new = || bead(20, 200, "And the shop needs a till.");
+        let joins = |shown: &Shown, to: &str| {
+            reply(
+                shown,
+                vec![json!({"id": "N1", "unsure": [], "related": [
+                    {"to": to, "arrow": "same-memory"}]})],
+            )
+        };
+        let shown = read_with(vec![near.clone()], vec![found.clone()], vec![new()]);
+        let said = joins(&shown, "B1");
+        let refused = validate(&said.to_string(), &shown, Names::MustBeFound).unwrap_err();
+        assert_eq!(refused.faults, [Fault::Group]);
+        let told = problems(&said, &shown);
+        assert!(told.contains("N1 would be one memory with B2"), "{told}");
+
+        // Pieces of the new memory's own message are no bar, however they
+        // were joined.
+        found.key = near.key.clone();
+        let mut last = new();
+        last.key = near.key.clone();
+        let shown = read_with(vec![near], vec![found], vec![last]);
+        assert!(judged(&joins(&shown, "B1"), &shown).is_ok());
     }
 }
