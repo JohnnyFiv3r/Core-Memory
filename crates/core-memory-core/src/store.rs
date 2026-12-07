@@ -635,8 +635,8 @@ impl ShownContent {
 /// one list in the order of their times (`judge::render`).
 ///
 /// The last `found` beads of the window are not there by time. A search
-/// for a new bead's words found them further back than the window
-/// reaches. They are in the order of their own times, after the beads
+/// for a new bead's words found them, before the new beads and not among
+/// those chosen by time, though not always older than those. They are in the order of their own times, after the beads
 /// chosen by time, and a judge is shown them as a list of their own.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Shown {

@@ -1175,7 +1175,7 @@ more than a window's worth of beads lie between: the two are never
 related, and the earlier one is never marked as ended. A search finds such
 a bead for nothing, since the later statement mostly uses its words. What
 a search cannot say is that the earlier one no longer stands. So a read is
-shown both: the window, and a few beads a search finds from further back.
+shown both: the window, and a few beads a search finds outside it.
 
 Before the permit, the engine searches the workspace for each new bead's
 words: the first 2,000 characters of a chunk, or what a model wrote of a
@@ -1220,8 +1220,8 @@ pieces of one message. A bead of the window is not told, and is not told
 that it replies to a found one.
 
 A found bead is never made one memory with a new one. One memory is one
-telling, and a found bead was said long before: a statement that says it
-again, or comes back to it, is another memory, related to the first by the
+telling, and a found bead is there for the words it shares: a statement
+that says it again, or comes back to it, is another memory, related to the first by the
 arrow that says how. On conversations no one here had read, six of the
 eight links a judge made to found beads were `same-memory`, up to a
 hundred statements apart, where an arrow was meant. So the instructions

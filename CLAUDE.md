@@ -222,8 +222,8 @@ are, and the judge decides how they relate.
   its limit. Only its length is chosen this way: which beads are near is
   still time's to say.
 - Where a setting asks for it, a read is also shown a few beads that a
-  search finds from further back than its window, for the words of the
-  new ones. They are offered before
+  search finds before the new ones and outside its window, for their
+  words. They are offered before
   the permit, by a search that holds no lock on the workspace and stops
   at the time one search may take, and the permit decides which are
   shown, by the rules of the window. They never

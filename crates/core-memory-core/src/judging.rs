@@ -43,8 +43,7 @@ const READ_TOGETHER_WITHIN_MS: u64 = 302_400_000;
 /// once, and starts again only when it has grown by this much.
 const SPARE_PART: u32 = 3;
 
-/// How many beads a search looks for, further back than the window, for
-/// each new bead. On the one log this was measured on, the best two for
+/// How many beads a search adds to the window for each new bead. On the one log this was measured on, the best two for
 /// each held every far statement that a new one took up, and the best one
 /// alone missed some. Each one more is a bead that only looks alike, read
 /// on every read.
@@ -171,8 +170,7 @@ pub struct JudgeReport {
     pub new_beads: u32,
     /// Beads shown beside them.
     pub window_beads: u32,
-    /// Of those, the beads a search found from further back than the
-    /// window.
+    /// Of those, the beads a search found.
     pub found_beads: u32,
     /// New beads whose judgment was stored.
     pub judged: u32,

@@ -104,12 +104,12 @@ use crate::store::{
 /// is shown what was said meanwhile. Its instructions say what those
 /// later memories are for: one that still treats an earlier memory as
 /// open shows that the new memory did not end it.
-/// Revision 14: a read may be shown memories from further back than its
-/// window, which a search found for the new ones. They come as a list of
+/// Revision 14: a read may be shown memories from outside its window,
+/// which a search found for the new ones. They come as a list of
 /// their own, "earlier", and the instructions say what they are: shown
 /// for the words they share, which is no reason to relate them.
-/// Revision 15: a memory in "earlier" was said at another time, and the
-/// instructions say it is never one memory with a new one. On real
+/// Revision 15: the instructions say that a memory in "earlier" is never
+/// one memory with a new one. On real
 /// conversations a judge had joined a statement to one from a hundred
 /// statements before as parts of one memory, where it meant that the
 /// later one came back to the earlier.
@@ -135,7 +135,7 @@ pub const RUBRIC_REV: u32 = 15;
 /// each memory joined to the one it carries on from. Only two groups that
 /// are already recorded are not joined into one.
 /// Revision 9: `same-memory` between a new memory and one a search found
-/// from further back is refused, said outright or through others, unless
+/// is refused, said outright or through others, unless
 /// the two are pieces of one message.
 pub const JUDGE_VALIDATOR_REV: u32 = 9;
 
@@ -185,7 +185,7 @@ const SYSTEM_PROMPT: &str = r#"You read memories kept for one person or one team
 
 You are given "memories", in the order of their times, and "new", the ids of the ones that have just arrived. A memory whose id begins with N is new. One whose id begins with B was stored and read before. You say what each new memory is related to, among all the memories shown. Say nothing of how two B memories relate to each other: that was read when they arrived.
 
-You may also be given "earlier": stored memories from longer ago than the others, shown because a search found a new memory's words in them. Shared words are why they are shown and no reason to relate them: most have nothing to do with a new memory. Where one is what a new memory takes up, changes, settles, carries out or reports on, relate the two as you would any others. A memory in "earlier" was said at another time, so it is never "same-memory" with a new one unless the two are pieces of one message: where a new memory says it again or comes back to it, give the arrow that says how the two relate.
+You may also be given "earlier": stored memories that are not among the others, none later than the new ones, shown because a search found a new memory's words in them. They need not be older than the others: read each by its time. Shared words are why they are shown and no reason to relate them: most have nothing to do with a new memory. Where one is what a new memory takes up, changes, settles, carries out or reports on, relate the two as you would any others. A memory in "earlier" is never "same-memory" with a new one unless the two are pieces of one message: where a new memory says it again or comes back to it, give the arrow that says how the two relate.
 
 What a memory shows:
 - "at": when it was written or took place. "at_precision" is "approximate" when the source gave only a date or a coarser time, and "arrival" when the time is only when the memory was stored. Memories do not always arrive in the order things happened, so a new memory may stand before stored ones.
@@ -357,10 +357,10 @@ pub struct JudgeConfig {
     /// Most bytes of content shown beside the new ones in one read.
     #[serde(default = "default_max_window_bytes")]
     pub max_window_bytes: u64,
-    /// Most beads shown from further back than the window, which a search
-    /// for the new beads' words found: up to two for each new bead, and no
-    /// more than this in all. Zero, the default, shows none and makes no
-    /// search.
+    /// Most beads a search adds to a read: ones before the new beads, not
+    /// in the window, that hold their words. Up to two for each new bead,
+    /// and no more than this in all. Zero, the default, shows none and
+    /// makes no search.
     #[serde(default = "default_max_found_beads")]
     pub max_found_beads: u32,
     /// Most beads of open conflicts shown first, whatever their time.
@@ -771,7 +771,7 @@ fn user_message(shown: &Shown) -> (String, Vec<usize>) {
         memories.push(((bead.time_at, bead.seq, index), fields.end()));
     }
     // What a search found is a list of its own, after the others: it is
-    // from further back, and it changes from one read to the next, where
+    // there for its words and not its time, and it changes from one read to the next, where
     // the window before it comes again as it was.
     let (earlier, mut memories): (Vec<_>, Vec<_>) = memories
         .into_iter()
@@ -1351,8 +1351,8 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
                         continue;
                     };
                     // One memory is one telling. A bead a search found
-                    // was said long before, so a new bead is never part
-                    // of it, however much it says the same: only pieces
+                    // is there for its words, and a new bead that says
+                    // the same is not part of it for that: only pieces
                     // of one message are, and a message can be long.
                     if arrow.0 == Arrow::SameMemory
                         && listing.is_found(other)
@@ -1361,9 +1361,9 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
                         problems.push(
                             Fault::Group,
                             format!(
-                                "{at}: {} is in `earlier`, said at another time than {name}, so \
-                                 the two are not one memory: give the arrow that says how they \
-                                 relate, or leave it out",
+                                "{at}: {} is in `earlier` and is not a piece of the same message as \
+                                 {name}, so the two are not one memory: give the arrow that says \
+                                 how they relate, or leave it out",
                                 listing.handle(other)
                             ),
                         );
@@ -4761,7 +4761,7 @@ mod tests {
         // revision it belongs to.
         assert_eq!(
             rev.to_string(),
-            "0518dd41e6a4b674f29af9fb34264b85f43d6c5e6ae732a68b0365f145c9c4cc"
+            "39e1d84b59b94c061c1be22269d3716bd93553507844bac78193a9ded4927903"
         );
         // A judge and a reader on one binding are different readers.
         assert_ne!(rev, crate::read::binding_rev(&binding).unwrap());
@@ -4985,6 +4985,30 @@ mod tests {
             .find(|line| line.starts_with("{\"id\":\"N1\""))
             .unwrap();
         assert!(new_line.contains("\"reply_to\":[\"B11\"]"), "{new_line}");
+    }
+
+    #[test]
+    fn nothing_a_judge_is_told_of_a_found_memory_says_it_is_older_than_the_others() {
+        // A search takes what is no later than the new beads and not in
+        // the window. A window of disputes may be older than all of it,
+        // and a found bead may have the very time of the new one.
+        let shown = read_with(
+            vec![bead(1, 0, "The first plan uses red.")],
+            vec![bead(2, 200, "Quartz ledger")],
+            vec![bead(20, 200, "Quartz update")],
+        );
+        let joined = reply(
+            &shown,
+            vec![json!({"id": "N1", "unsure": [], "related": [
+                {"to": "B2", "arrow": "same-memory"}]})],
+        );
+        let told = problems(&joined, &shown);
+        assert!(told.contains("B2 is in `earlier`"), "{told}");
+        for said in [told.as_str(), SYSTEM_PROMPT] {
+            assert!(!said.contains("longer ago"), "{said}");
+            assert!(!said.contains("another time"), "{said}");
+        }
+        assert!(SYSTEM_PROMPT.contains("none later than the new ones"));
     }
 
     #[test]
