@@ -91,11 +91,13 @@ use crate::store::{
 /// direction ends nothing, and leave standing what careful readers could
 /// disagree about.
 /// Revision 12: an ending needs the later memory to speak of the very
-/// thing the earlier one states. Revision 11 was not enough, on the judge
-/// that showed the fault or on ours: someone who had said they were still
-/// looking for premises was later asked what they liked about running
-/// the business, and answered. Both reads took the earlier statements as
-/// replaced, since the two cannot both be true. But nobody had said how
+/// thing the earlier one states. Revision 11 was not enough, on the host's
+/// judge that showed the fault or on ours: someone who had said they were
+/// still looking for premises was later asked what they liked about
+/// running the business, and answered. The host's judge and its check took
+/// the earlier statements as replaced, since the two cannot both be true,
+/// and replayed on Claude Opus 5.5 the check of revision 11 still did,
+/// though its first read no longer proposed it. But nobody had said how
 /// the looking came out, and the conclusion was the judge's own. Where an
 /// ending is reached only by reasoning from what a memory says to
 /// something it does not mention, nothing is ended: the two are related

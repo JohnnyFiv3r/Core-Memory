@@ -1369,9 +1369,10 @@ has to answer for each: `stands`, `replaced`, `withdrawn`, `disputed` or
 memories an arrow is held for. Its instructions are its own, and about a
 third as long as a read's.
 
-**What ends a memory.** A memory is ended only by a statement it can no
-longer be true beside: a different value for the same fact, the very
-decision reversed or given up, the very problem reported over. That is the
+**What a judge ends.** A judge is told to end a memory only with a
+statement that memory can no longer be true beside: a different value for
+the same fact, the very decision reversed or given up, the very problem
+reported over. That is the
 question both reads are asked since rubric revision 11: whether what the
 earlier memory states can still be true, as it stands, now that the new
 one has been said. Until then both were asked what a reader should now go
@@ -1386,18 +1387,22 @@ things have moved. Where careful readers could disagree whether an earlier
 memory is over, it stands. The cost is on the other side: a judge will
 leave some memories current that a bolder one would have ended. An ending
 is never undone, and a memory left standing can still be ended by a later
-statement that says so.
+statement that says so. None of this holds for a source's own revision,
+which ends the earlier version whatever the two say
+([What a source revised](#what-a-source-revised)).
 
 An ending is not reasoned out either (rubric revision 12). The later
 memory has to speak of the very thing the earlier one states, by name or
 by pointing back at it in few words, and say what has become of it.
-Revision 11 was not enough for this, on the judge that had shown the
-fault or on ours. Someone who had twice said they were still looking for
-premises was later asked what they liked about running the business, and
-answered. Both reads took the earlier statements as replaced, and
-reasonably: the two cannot both be true. But nobody had said how the
-looking came out. The answer took a state of affairs for granted, and
-the end of the search was the judge's own conclusion. Where a judge gets
+Revision 11 was not enough for this, on the host's judge that had shown
+the fault or on ours. Someone who had twice said they were still looking
+for premises was later asked what they liked about running the business,
+and answered. The host's judge and its check took the earlier statements
+as replaced, and reasonably: the two cannot both be true. Replayed on
+Claude Opus 5.5 from the host's record, under revision 11 the check still
+did so, though the first read no longer proposed it. But nobody had said
+how the looking came out. The answer took a state of affairs for granted,
+and the end of the search was the judge's own conclusion. Where a judge gets
 from a memory to the end of another only by reasoning to something the
 memory does not mention, nothing is ended. The two are related for what
 was said, or put in dispute if they cannot both hold, and both stay
