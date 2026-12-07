@@ -376,8 +376,9 @@ enum ReadCommand {
     /// memory, or put two in dispute, is held when a read gives it, and
     /// its check waits for `judge.check_after_ms`, so that what is said
     /// meanwhile can be shown to it. A maintenance pass that has decided
-    /// it is time runs this, and then `read run` makes the checks. Prints
-    /// how many were brought forward.
+    /// it is time runs this, and then `read run` makes the checks. A check
+    /// that was put off or has failed is left to its own time. Prints how
+    /// many were brought forward.
     Checks {
         /// Only this workspace's.
         #[arg(long, allow_hyphen_values = true)]

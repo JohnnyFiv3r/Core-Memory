@@ -592,11 +592,14 @@ on. Turn this off with `second_read = false`.
 A check is not made at once. A statement that seems to change something
 is often explained, or undone, by what is said next, so the check waits a
 day (`check_after_ms`) and is shown up to twenty-four memories that
-followed the statement (`max_check_later_beads`). Until then nothing is ended: the
+followed the statement (`max_check_later_beads`), however much later they
+were written: `window_ms` does not limit them. Until then nothing is ended: the
 earlier memory stays current, and its verdict carries the note
 `awaits_second_read`, which is how a reader can tell a change is
 proposed. Recall says it too, as `proposed` on the earlier memory, with
-the later statement beside it. A maintenance pass that has decided it is time does not wait:
+the later statement beside it. One check settles all the arrows of a
+statement, once the newest of them has waited. A maintenance pass that has
+decided it is time does not wait:
 
 ```bash
 core-memory read checks                    # make every waiting check due now
@@ -604,8 +607,9 @@ core-memory read checks --workspace pilot  # or one workspace's
 core-memory read run                       # and make them
 ```
 
-`check_after_ms = 0` makes each check as soon as its arrow is held, as
-the engine did before.
+`read checks` leaves a check that was put off or has failed to its own
+time. `check_after_ms = 0` makes each check as soon as its arrow is held,
+as the engine did before.
 
 A memory with no other near it to be compared with is not sent: there is
 no pair to read. Its pairs are read when memories near it arrive.

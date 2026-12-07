@@ -1376,10 +1376,13 @@ explained, or quietly contradicted by someone who goes on as if nothing
 had changed. So a check waits, a day by default (`check_after_ms`), and is
 shown, beside the beads the arrows are about and those between, up to
 twenty-four beads that follow the statement in time
-(`max_check_later_beads`), nearest first. A check is rare, so it can be
-shown a good deal. Each of those is decided on its own, as a bead between is.
-The check answers for them as for any bead it is shown, and nothing comes
-of that answer: only a held arrow is settled by a check.
+(`max_check_later_beads`), nearest first. `window_ms` limits what a first
+read is shown and not these. A check is rare, so it can be shown a good
+deal. Each of those is decided on its own, as a bead between is. The check
+answers for them as for any bead it is shown, and nothing comes of that
+answer: only a held arrow is settled by a check. A statement has one check
+for all its arrows, so where one is added to a statement that waits, the
+check is put off until the new one has waited too.
 
 Until its check, a held arrow ends nothing. The earlier bead is current,
 and the verdict noted `awaits_second_read` is what tells a reader of the
@@ -1391,8 +1394,9 @@ its first read is made, marked as not yet confirmed, and no arrow is
 given for it, since none is written. A maintenance pass that has decided it is time,
 a host's own or an operator's, does not wait for the clock:
 `core-memory read checks` makes every waiting check due, in one workspace
-or in all, and the judge then makes them. A check that has been tried and
-is waiting to be tried again is left to its own time. The engine needs no
+or in all, and the judge then makes them. A check that was put off, by a
+day's budget or a plan's limit, or that failed and waits to be tried again
+is left to its own time. The engine needs no
 host for any of this: with nothing else asking, each check is made when
 its wait is over. `check_after_ms = 0` makes each check as soon as its
 arrow is held, which is what the engine did before.
@@ -1452,9 +1456,11 @@ reply with no answer for a memory is rejected and asked again.
 A change of mind is often said in words that only the message between the
 two explains: "OK, you've convinced me" replaces nothing that can be read
 from the two statements alone. So a check is shown what lay between them.
-What the first read showed from before the earliest of those beads or
-after the latest is not shown again. It is a check of those arrows, not a
-read of the window: shown the whole window, a judge gave an arrow that
+What the first read showed from before the earliest of those beads is not
+shown again. What followed the statement is, whether or not the first
+read saw it, as said under "When a check is made". It is a check of those
+arrows, not a read of the window: shown the whole window, a judge gave an
+arrow that
 needs no context less often than when shown the two statements, and read
 the open disputes of the workspace again with every arrow.
 

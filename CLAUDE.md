@@ -189,7 +189,9 @@ are, and the judge decides how they relate.
   nothing else does.
 - A check is not made when its arrow is held. It waits, a setting says
   how long, so that it can be shown what was said meanwhile, and a
-  maintenance pass may ask for it sooner. Until then nothing is ended, and
+  maintenance pass may ask for it sooner, though never sooner than a
+  failed or refused call allows. A statement's one check waits for the
+  newest of its arrows. Until then nothing is ended, and
   the held verdict is what says a change is proposed. The engine makes its
   checks without a host.
 - Recall never gives a held arrow as a written one. The bead it would end

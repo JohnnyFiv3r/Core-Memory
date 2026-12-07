@@ -132,7 +132,9 @@ tables below, only that of rubric revision 12 counts them.
 Each case for the reader stands ten days from the next, and each thread
 twenty days from the next, and the judge is given a window of seven days
 (`window_ms`): the reader's cases are compared with nothing, and each
-thread is judged on its own. The engine itself has no limit in time since
+thread's first reads see that thread alone. The window does not limit a
+check, which is also shown the messages that follow its statement, up to
+24 of them, those of later threads among them. The engine itself has no limit in time since
 version 2.6, and shows a judge the nearest memories however old they are.
 `JUDGE_WINDOW_MS=none` runs the cases that way: every case is then read
 beside the 48 memories before it, from threads it has nothing to do with,
@@ -731,4 +733,3 @@ default was raised to twenty-four after this run.
   arrow a read held is settled by a check.
 - **It costs a little more per check**, since a check is shown more:
   $0.79 for the judge against $0.70.
-
