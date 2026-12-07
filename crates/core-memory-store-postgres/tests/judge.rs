@@ -2516,6 +2516,89 @@ fn a_window_keeps_its_start_where_the_source_says_only_the_day() {
 }
 
 #[test]
+fn a_window_keeps_its_start_for_new_beads_of_two_times() {
+    // Two beads are new at once, a minute apart, and every stored bead has
+    // the time of the first. As many of those as a window may hold, then
+    // more: the window opens where the read before it opened.
+    for (stored, kept) in [(8, 0), (11, 3)] {
+        let mut w = judging("max_new_beads = 2\nmax_window_beads = 6\nmax_conflict_beads = 0");
+        let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+        let transport = FnTransport(|request: &ModelRequest| {
+            requests.lock().unwrap().push(request.clone());
+            nothing(request)
+        });
+        let say = |w: &mut World, n: u32, minutes: u32| {
+            bead(
+                w,
+                &said(&format!("m{n}"), minutes, &format!("Statement {n}.")),
+            );
+        };
+        for n in 0..stored {
+            say(&mut w, n, 10);
+            handled(round(&mut w, &transport));
+        }
+        let before = requests.lock().unwrap().len();
+        say(&mut w, stored, 10);
+        say(&mut w, stored + 1, 11);
+        handled(round(&mut w, &transport));
+        assert_eq!(windows(&requests, before), [(kept, 8)], "{stored} stored");
+    }
+}
+
+#[test]
+fn a_window_the_bytes_keep_from_its_start_holds_the_nearest() {
+    let mut w = judging(
+        "max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0\nmax_window_bytes = 7",
+    );
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    // One byte each.
+    for n in 0..9u32 {
+        bead(&mut w, &said(&format!("m{n}"), 10 + n, &n.to_string()));
+        handled(round(&mut w, &transport));
+    }
+    // From the first, the last read would pass seven bytes: the nearest
+    // six, not the seven that fit.
+    assert_eq!(windows(&requests, 5), [(0, 6), (0, 7), (2, 6)]);
+}
+
+#[test]
+fn a_late_arrival_keeps_no_start_where_what_is_later_lies_beyond_window_ms() {
+    // Two later statements are judged first, further off than `window_ms`
+    // from what arrives after them. The last of those arrivals names the
+    // later of the two, which is then shown with it.
+    for (names, window) in [(false, (1, 6)), (true, (2, 6))] {
+        let mut w = judging(
+            "max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0\nwindow_ms = 1200000",
+        );
+        let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+        let transport = FnTransport(|request: &ModelRequest| {
+            requests.lock().unwrap().push(request.clone());
+            nothing(request)
+        });
+        for (id, at) in [("neighbor", "13:59"), ("anchor", "14:00")] {
+            let at = format!("2026-07-14T{at}:00Z");
+            bead(&mut w, &said_at(id, &at, "Statement 99."));
+            handled(round(&mut w, &transport));
+        }
+        for n in 0..8u32 {
+            let at = format!("2026-07-14T12:0{n}:00Z");
+            let mut event = said_at(&format!("m{n}"), &at, &format!("Statement {n}."));
+            if names && n == 7 {
+                event = naming(event, "reply_to", "anchor");
+            }
+            bead(&mut w, &event);
+            handled(round(&mut w, &transport));
+        }
+        let last = requests.lock().unwrap().len() - 1;
+        assert_eq!(windows(&requests, last), [window], "names: {names}");
+    }
+}
+
+#[test]
 fn a_window_starts_again_when_the_bead_the_last_one_opened_with_has_no_room() {
     let mut w = judging("max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0");
     let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());

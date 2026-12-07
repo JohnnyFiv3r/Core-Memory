@@ -575,15 +575,27 @@ fn near<C: GenericClient>(
     // Where no bead stands after the first new one, the new beads are the
     // latest there are to show, and the read runs on from the one before
     // it. Beads of one time stand in the order they arrived, as where a
-    // source says only the day. `between` comes latest arrival first, so
-    // where it was cut off, a later bead of another time may have been
-    // left out of it.
+    // source says only the day. A bead of a later time counts however far
+    // off it is: `window_ms` leaves it out of the window and a source may
+    // still name it, and either way these new beads arrived late.
     let earlier = |(_, at, seq): &(Uuid, OffsetDateTime, i64)| {
         (*at, *seq) < (from, i64::try_from(first.seq).unwrap_or(i64::MAX))
     };
+    // With nothing of a later time, `between` holds beads of the first new
+    // one's time alone, latest arrival first: where it was cut off, what
+    // was left out arrived before what was kept.
     let runs_on = after.is_empty()
-        && between.iter().all(earlier)
-        && (from == to || between.len() < room as usize);
+        && stretch(
+            tx,
+            &format!("b.time_at > {LOW} AND b.time_at <= {HIGH}"),
+            "b.time_at, b.seq",
+            "b.time_at, b.seq",
+            Some(from),
+            None,
+            1,
+        )?
+        .is_empty()
+        && between.iter().all(earlier);
     if !runs_on {
         between.truncate(max_beads as usize);
     }
@@ -1150,6 +1162,14 @@ impl PostgresStore {
             }
             bytes += bead.content.bytes();
             window.push(bead);
+        }
+        // A window that did not get to the bead it reached for, as where the
+        // bytes ran out first, has no start to keep: it holds the nearest.
+        if let Some((max_beads, reach, _)) = limits {
+            let opening = reach.checked_sub(1).and_then(|place| wanted.get(place));
+            if opening.is_some_and(|id| window.iter().all(|bead| bead.bead_id.0 != *id)) {
+                window.truncate(max_beads);
+            }
         }
         // The beads of a repair, and the beads a held arrow would end, are
         // shown together or not at all: the read is about all of them.
