@@ -1057,6 +1057,113 @@ fn what_a_check_drops_no_longer_waits_and_a_caller_sees_only_its_own_scopes() {
 }
 
 #[test]
+fn an_arrow_added_to_a_waiting_check_waits_its_own_time() {
+    const DAY: i64 = 86_400_000;
+    // A statement already waits with a contradiction. An earlier one that
+    // arrives late gives it a second arrow of either kind, and the one
+    // check that settles both waits until the second has waited too.
+    for second in ["!contradicts", "repl-by"] {
+        let mut w = judging("second_read = true\ncheck_after_ms = 86400000");
+        let relates: &'static [_] = if second == "repl-by" {
+            &[
+                ("Common source", "First account", "!contradicts"),
+                ("Late arrival", "Common source", "repl-by"),
+            ]
+        } else {
+            &[
+                ("Common source", "First account", "!contradicts"),
+                ("Late arrival", "Common source", "!contradicts"),
+            ]
+        };
+        let transport = FnTransport(judge_saying(relates));
+        bead(&mut w, &said("a", 0, "First account."));
+        bead(&mut w, &said("s", 10, "Common source."));
+        assert_eq!(handled(round(&mut w, &transport)).held, 1, "{second}");
+
+        w.clock.advance_millis(DAY - 1);
+        bead(&mut w, &said("b", 5, "Late arrival."));
+        assert_eq!(handled(round(&mut w, &transport)).held, 1, "{second}");
+        // The first arrow's day is over. The second's has barely begun.
+        w.clock.advance_millis(1);
+        assert_eq!(round(&mut w, &transport), JudgeRound::Idle, "{second}");
+        w.clock.advance_millis(DAY - 2);
+        assert_eq!(round(&mut w, &transport), JudgeRound::Idle, "{second}");
+        w.clock.advance_millis(1);
+        let report = handled(round(&mut w, &transport));
+        assert!(report.second_read, "{second}");
+        assert!(held(&w).is_empty(), "{second}");
+    }
+}
+
+#[test]
+fn a_maintenance_pass_leaves_a_check_that_was_put_off_or_is_retried() {
+    // A check turned away before it was read gives its attempt back, and
+    // one that failed has spent one. Both wait for their own time.
+    for (failure, wait_ms) in [
+        (
+            TransportError::LimitReached {
+                message: "the plan's limit".into(),
+                started: false,
+            },
+            600_000,
+        ),
+        (
+            TransportError::Transient {
+                message: "overloaded".into(),
+                retry_after_ms: Some(5_000),
+            },
+            5_000,
+        ),
+    ] {
+        let mut w = judging("second_read = true\ncheck_after_ms = 86400000");
+        bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+        bead(&mut w, &said("2", 9, "The launch moves to Friday."));
+        let says = judge_saying(&[("moves to Friday", "is on Thursday", "repl")]);
+        assert_eq!(handled(round(&mut w, &FnTransport(&says))).held, 1);
+        let now = w.clock.now();
+        assert_eq!(w.store.checks_due_now(None, now).unwrap(), 1);
+        let turned_away = ScriptedTransport::new(vec![Err(failure)]);
+        assert!(handled(round(&mut w, &turned_away)).second_read);
+
+        let now = w.clock.now();
+        assert_eq!(w.store.checks_due_now(None, now).unwrap(), 0);
+        assert_eq!(round(&mut w, &FnTransport(&says)), JudgeRound::Idle);
+        w.clock.advance_millis(wait_ms);
+        let report = handled(round(&mut w, &FnTransport(&says)));
+        assert_eq!((report.second_read, report.chains), (true, 1));
+    }
+}
+
+#[test]
+fn a_maintenance_pass_finds_the_check_an_erasure_left_owed() {
+    let mut w = judging("second_read = true\ncheck_after_ms = 86400000");
+    bead(
+        &mut w,
+        &said("1", 0, "The vendor contract renews by itself."),
+    );
+    let (thursday, _) = message(&mut w, &said("2", 3, "The launch is on Thursday."));
+    bead(
+        &mut w,
+        &said("3", 9, "It does not renew. The launch moves to Friday."),
+    );
+    let says = judge_saying(&[
+        ("moves to Friday", "is on Thursday", "repl"),
+        ("does not renew", "renews by itself", "!contradicts"),
+    ]);
+    assert_eq!(handled(round(&mut w, &FnTransport(&says))).held, 2);
+    // The erasure takes the statement's check with the arrow it removes.
+    // No judge round has run since to owe it again.
+    erase(&w, thursday);
+    assert_eq!(held(&w).len(), 1);
+    let now = w.clock.now();
+    assert_eq!(w.store.checks_due_now(Some("w2"), now).unwrap(), 0);
+    assert_eq!(w.store.checks_due_now(Some("w1"), now).unwrap(), 1);
+    let report = handled(round(&mut w, &FnTransport(&says)));
+    assert_eq!((report.second_read, report.edges), (true, 1));
+    assert!(held(&w).is_empty());
+}
+
+#[test]
 fn a_maintenance_pass_brings_checks_forward() {
     let mut w = judging("second_read = true\ncheck_after_ms = 86400000");
     w.store.create_workspace("w2").unwrap();
