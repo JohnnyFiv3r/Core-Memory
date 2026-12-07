@@ -491,19 +491,19 @@ memories to show and `max_window_bytes` leaves room.
 
 The list's length is `max_window_beads`, and up to a third more, 64 where
 it is 48, so that it can keep its start. A list of exactly 48 would begin
-with a different memory at every read. Instead, where the new memories are
-the latest there are to show, it begins where the read before it began and
-grows, and where that would take more than 64 it starts again at 48. A read
-then often begins with the same text as the one before, and a provider that
-keeps what it was sent charges a fraction of the price for that part:
-Anthropic a tenth or less when the next read comes within five minutes,
-where the engine marks the part to keep, and OpenAI by itself. The text can
-differ all the same, as where a memory in it has since been ended, or its
-thread is now named because another memory of the thread is shown. A
-provider that keeps nothing is sent up to a third more memories for the
-same result, and how much more text that is depends on how long they are.
-`max_window_bytes` is a hard limit all the same, and a list it cuts short
-may not keep its start.
+with a different memory at every read. Instead, where no memory that may
+be shown was written after the new ones, however long after, it begins
+where the read before it began and grows, and where that would take more
+than 64 it starts again at 48. A read then often begins with the same text
+as the one before, and a provider that keeps what it was sent charges a
+fraction of the price for that part: Anthropic a tenth or less when the
+next read comes within five minutes, where the engine marks the part to
+keep, and OpenAI by itself. The text can differ all the same, as where a
+memory in it has since been ended, or its thread is now named because
+another memory of the thread is shown. A provider that keeps nothing is
+sent up to a third more memories for the same result, and how much more
+text that is depends on how long they are. `max_window_bytes` is a hard
+limit all the same, and a list it cuts short may not keep its start.
 
 The memories chosen by time are the nearest, however long ago they were
 written, so a plan made in one month is still shown beside what became of

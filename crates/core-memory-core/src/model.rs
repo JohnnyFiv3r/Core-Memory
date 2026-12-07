@@ -207,10 +207,11 @@ pub struct ModelRequest {
     /// from one call to the next: byte offsets into `user`, ascending, each
     /// inside the text and on a character boundary. What stands before the
     /// last of them is expected to open the next call's `user` unchanged,
-    /// and the earlier ones are where it ended in the calls before. They
-    /// change nothing of what is sent: a transport whose provider keeps
-    /// prompts cuts the text there and marks the last, and any other sends
-    /// `user` whole. Empty where nothing is expected to come again.
+    /// though it may not, and the earlier ones are where it ended in the
+    /// calls before. They change nothing of what is sent: a transport whose
+    /// provider keeps prompts cuts the text there and marks the last, and
+    /// any other sends `user` whole. Empty where nothing is expected to come
+    /// again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stable_cuts: Vec<usize>,
     pub response_schema: serde_json::Value,

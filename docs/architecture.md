@@ -720,10 +720,13 @@ permitted, no receipt is written, and the work is set aside.
    how a bead is written depends on what else is shown and on what has been
    recorded since. A thread is named once two of its beads are shown, and a
    bead may have been ended or joined to a group. The cache then serves no
-   further than the change. The last beads of the
-   window, fewer than four, and the new beads are sent at the full price.
-   A read with no other within five minutes pays the quarter more for the
-   window and gets nothing for it. Other adapters send the list whole.
+   further than the change. Everything after the last cut is sent at the
+   full price: the few beads that did not make up another four, the first
+   new bead and all that follows it, which for a statement that arrives
+   late can be most of the window. A read with fewer than four beads before
+   its first new one is not cut at all. A read with no other within five
+   minutes pays the quarter more for what it marked and gets nothing for it.
+   Other adapters send the list whole.
 3. **Validate** the reply against the closed shape above. The engine checks
    every reply itself. It asks the provider to hold the judge's and the
    tool reader's replies to their shape, and not the chunk reader's: held
@@ -1164,14 +1167,14 @@ than `max_window_beads`: a third more at most, 64. Where that bead has no
 room, or may no longer be shown, the window starts again at
 `max_window_beads`. Whatever a window of `max_window_beads` would hold is
 shown at every read, as it was. What is new is that many reads open with
-the text the read before them opened with, and a provider that keeps what
-it was sent
-[does not charge the full price for it twice](#the-four-steps-of-a-call).
-`max_window_bytes` is never passed: a window it cuts short may not reach
-back to that bead, and then opens differently. The read a window runs on
-from is looked for among the workspace's last eight judge reads. A
-statement that arrives late, written before beads already judged, has none:
-its window is the nearest on both sides of it.
+the text the read before them opened with, which a provider that keeps what
+it was sent [can charge less for](#the-four-steps-of-a-call), though not
+every such read does. `max_window_bytes` is never passed: where the bytes
+do not reach back to that bead, the window holds the nearest that fit. The
+read a window runs on from is looked for among the workspace's last eight
+judge reads. A statement that arrives late, written before beads already
+judged, has none, however much later those were written and whether or not
+`window_ms` leaves them out: its window is the nearest on both sides of it.
 
 Each bead is decided on its own: it is shown only while its scope is active
 and has granted the judge's destination. The permit locks the workspace,

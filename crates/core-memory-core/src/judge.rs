@@ -542,10 +542,10 @@ fn names_event(reference: &ObjectRef, from: &EventKey, target: &EventKey) -> boo
 /// With the text come the places it may be cut ([`ModelRequest::stable_cuts`]):
 /// after every [`STABLE_STEP`] beads of the window that stand before the
 /// first new bead. A window keeps its start from one read to the next, so
-/// the next read of the workspace usually opens with the same bytes and a
-/// provider that keeps prompts is not paid for them twice. Not always: how
-/// a bead is written depends on what else is shown and recorded. Counted
-/// from the start, the cuts of one read are cuts of the next.
+/// the next read of the workspace usually opens with the same bytes, which a
+/// provider that keeps prompts can charge less for. Not always: how a bead
+/// is written depends on what else is shown and recorded. Counted from the
+/// start, the cuts of one read are cuts of the next.
 fn user_message(shown: &Shown) -> (String, Vec<usize>) {
     let listing = Listing::of(shown);
     let beads = &listing.beads;
