@@ -181,11 +181,33 @@ are, and the judge decides how they relate.
   after a check, made without the first read, gives it again. So is a
   contradiction: it is shown to every later read while it is open, and an
   edge is never deleted. A check shows the bead the arrows run from, the
-  beads they are about, and what the first read showed between them in
-  time. Each bead is settled on its own, by what both reads support: none
+  beads they are about, what the first read showed between them in time,
+  and a bounded number of beads that followed. Each bead is settled on its
+  own, by what both reads support: none
   is ended that two reads did not end, and none is put in dispute that two
   reads did not find at odds. The setting `second_read` turns this off;
   nothing else does.
+- A check is not made when its arrow is held. It waits, a setting says
+  how long, so that it can be shown what was said meanwhile, and a
+  maintenance pass may ask for it sooner, though never sooner than a
+  failed or refused call allows. A statement's one check waits for the
+  newest of its arrows. Until then nothing is ended, and
+  the held verdict is what says a change is proposed. The engine makes its
+  checks without a host.
+- Recall never gives a held arrow as a written one. The bead it would end
+  or dispute is current and not disputed on that account, and lists the
+  arrow and the later bead as `proposed`; the answer's arrows are written
+  edges only. A caller is told of a proposed change only by beads in
+  scopes it may read.
+- A judge is told to end a bead only with a statement the bead can no
+  longer be true beside, and one that speaks of the very thing it states
+  and says what became of it. It is not to reason an ending out from what
+  a later statement takes for granted: then the two are related or put in
+  dispute, and both stay current. News of progress, in either direction,
+  ends nothing, and where careful readers could disagree whether an
+  earlier statement is over, it stands. This is the rubric's rule for a
+  judge. No code checks it, and a source's own revision ends the earlier
+  version whatever the two say.
 - A check is asked a question of its own and has to answer it: of every
   bead shown beside the new one, whether it still stands. A reply that
   leaves one out is rejected. A read that is asked what a bead is related

@@ -92,6 +92,18 @@ impl CompiledJudge {
         if let Some(window_ms) = settings.window_ms {
             within("window_ms", window_ms, 1, 366 * 86_400_000)?;
         }
+        within(
+            "check_after_ms",
+            settings.check_after_ms,
+            0,
+            366 * 86_400_000,
+        )?;
+        within(
+            "max_check_later_beads",
+            u64::from(settings.max_check_later_beads),
+            0,
+            100,
+        )?;
         if settings.max_attempts == 0 {
             return Err(ConfigError::new("judge.max_attempts must be 1 or more"));
         }
@@ -324,6 +336,7 @@ impl Engine {
                 .reader
                 .as_ref()
                 .map(|_| judge.settings.max_wait_for_reads_ms),
+            check_after_ms: judge.settings.check_after_ms,
         };
         let Some(batch) = store.claim_judgment(&claim)? else {
             return Ok(JudgeRound::Idle);
@@ -388,7 +401,10 @@ impl Engine {
         };
         let held_beads = reading.held.map(HeldArrows::beads).unwrap_or_default();
         let window = match reading.held {
-            Some(_) => WindowOf::Held(&held_beads),
+            Some(_) => WindowOf::Held {
+                about: &held_beads,
+                later: settings.max_check_later_beads,
+            },
             None => WindowOf::Near {
                 within_ms: settings.window_ms,
                 max_beads: settings.max_window_beads,
@@ -789,6 +805,7 @@ impl Engine {
         reading: &Reading<'_>,
         ended: Ended<'_>,
     ) -> Result<JudgmentFinished, EngineError> {
+        let at = self.clock.now().truncated_to_micros();
         let finish = JudgmentFinish {
             call_id: ended.call_id,
             workspace: &reading.batch.workspace,
@@ -799,7 +816,8 @@ impl Engine {
             settles: ended.settles,
             reader: &reading.judge.reader_ref,
             work: &ended.work,
-            at: self.clock.now().truncated_to_micros(),
+            at,
+            check_not_before: at.plus_millis(reading.judge.settings.check_after_ms),
         };
         // The store records the end of a call once, so a store that is
         // busy for a moment can be asked again.
@@ -872,6 +890,14 @@ max_output_tokens = 2000
             ),
             ("max_window_bytes = 0", "judge.max_window_bytes"),
             ("window_ms = 0", "judge.window_ms"),
+            (
+                "check_after_ms = 31622400001",
+                "judge.check_after_ms must be 0 to 31622400000",
+            ),
+            (
+                "max_check_later_beads = 101",
+                "judge.max_check_later_beads must be 0 to 100",
+            ),
             (
                 "max_conflict_beads = 49",
                 "judge.max_conflict_beads must be 0 to 48",

@@ -1354,7 +1354,7 @@ verdict is kept and noted: `not_current`, or `chain_taken`.
 
 An arrow that ends currency changes what a reader takes as current, so it
 is not written by the read that gives it. It is held, its verdict is noted
-`awaits_second_read`, and a check is made. A contradiction is held the same
+`awaits_second_read`, and a check is owed. A contradiction is held the same
 way. It ends nothing, but it is shown first to every later read while both
 statements are current, an answer reports it, and an edge is never deleted:
 one that should not have been written stays for good.
@@ -1369,6 +1369,81 @@ has to answer for each: `stands`, `replaced`, `withdrawn`, `disputed` or
 memories an arrow is held for. Its instructions are its own, and about a
 third as long as a read's.
 
+**When a check is made.** Not at once. The read that holds an arrow has
+seen the statement and what came before it. Whether the statement ended
+anything is often settled by what is said next: the change is confirmed,
+explained, or quietly contradicted by someone who goes on as if nothing
+had changed. So a check waits, a day by default (`check_after_ms`), and is
+shown, beside the beads the arrows are about and those between, up to
+twenty-four beads that follow the statement in time
+(`max_check_later_beads`), nearest first. `window_ms` limits what a first
+read is shown and not these. A check is rare, so it can be shown a good
+deal. Each of those is decided on its own, as a bead between is. The check
+answers for them as for any bead it is shown, and nothing comes of that
+answer: only a held arrow is settled by a check. A statement has one check
+for all its arrows, so where one is added to a statement that waits, the
+check is put off until the new one has waited too.
+
+Until its check, a held arrow ends nothing. The earlier bead is current,
+and the verdict noted `awaits_second_read` is what tells a reader of the
+store that a change has been proposed. An answer to recall says so too:
+the earlier bead lists the arrow and the later bead as `proposed`, and the
+later bead is in the answer as a bead one step away, as it would be along
+a written arrow. So a correction is in front of the caller from the moment
+its first read is made, marked as not yet confirmed, and no arrow is
+given for it, since none is written. A maintenance pass that has decided it is time,
+a host's own or an operator's, does not wait for the clock:
+`core-memory read checks` makes every waiting check due, in one workspace
+or in all, and the judge then makes them. A check that was put off, by a
+day's budget or a plan's limit, or that failed and waits to be tried again
+is left to its own time. The engine needs no
+host for any of this: with nothing else asking, each check is made when
+its wait is over. `check_after_ms = 0` makes each check as soon as its
+arrow is held, which is what the engine did before.
+
+Deciding later is slower and safer. An ending is never undone, and the
+one read that sees a statement arrive is the worst placed to know what
+became of the matter.
+
+**What a judge ends.** A judge is told to end a memory only with a
+statement that memory can no longer be true beside: a different value for
+the same fact, the very decision reversed or given up, the very problem
+reported over. That is the
+question both reads are asked since rubric revision 11: whether what the
+earlier memory states can still be true, as it stands, now that the new
+one has been said. Until then both were asked what a reader should now go
+by, and the newest news on a matter is always that. On a conversation no
+one had read, a judge took a report of progress for the end of the
+conditions it bore on, and its check agreed. Good news, a step
+taken or a milestone reached makes an end likely and does not say it: the
+trouble may be there still, and a plan that is going well is still the
+plan. Such news takes the arrow for what it reports, and the earlier
+memory stays current beside it, where a reader sees for themselves how far
+things have moved. Where careful readers could disagree whether an earlier
+memory is over, it stands. The cost is on the other side: a judge will
+leave some memories current that a bolder one would have ended. An ending
+is never undone, and a memory left standing can still be ended by a later
+statement that says so. None of this holds for a source's own revision,
+which ends the earlier version whatever the two say
+([What a source revised](#what-a-source-revised)).
+
+An ending is not reasoned out either (rubric revision 12). The later
+memory has to speak of the very thing the earlier one states, by name or
+by pointing back at it in few words, and say what has become of it.
+Revision 11 was not enough for this, on the host's judge that had shown
+the fault or on ours. Someone who had twice said they were still looking
+for premises was later asked what they liked about running the business,
+and answered. The host's judge and its check took the earlier statements
+as replaced, and reasonably: the two cannot both be true. Replayed on
+Claude Opus 5.5 from the host's record, under revision 11 the check still
+did so, though the first read no longer proposed it. But nobody had said
+how the looking came out. The answer took a state of affairs for granted,
+and the end of the search was the judge's own conclusion. Where a judge gets
+from a memory to the end of another only by reasoning to something the
+memory does not mention, nothing is ended. The two are related for what
+was said, or put in dispute if they cannot both hold, and both stay
+current.
+
 Until rubric revision 8 the second read was a first read made again on
 those beads: asked what the new memory is related to. A judge then gave
 the relationship that stood out, such as what the message between the two
@@ -1381,9 +1456,11 @@ reply with no answer for a memory is rejected and asked again.
 A change of mind is often said in words that only the message between the
 two explains: "OK, you've convinced me" replaces nothing that can be read
 from the two statements alone. So a check is shown what lay between them.
-What the first read showed from before the earliest of those beads or
-after the latest is not shown again. It is a check of those arrows, not a
-read of the window: shown the whole window, a judge gave an arrow that
+What the first read showed from before the earliest of those beads is not
+shown again. What followed the statement is, whether or not the first
+read saw it, as said under "When a check is made". It is a check of those
+arrows, not a read of the window: shown the whole window, a judge gave an
+arrow that
 needs no context less often than when shown the two statements, and read
 the open disputes of the workspace again with every arrow.
 
@@ -1871,8 +1948,10 @@ answer.
 Each bead comes with its kind, its event's ID and key, who the source said
 produced the event, its time, how it came into the answer (`match`,
 `successor` or `linked`), for a match which search found it and how near
-it is, whether it is current and disputed, the type the latest read of its
-chunk gave, and its text verbatim, chunk by chunk: one chunk for a
+it is, whether it is current and disputed, what waits for its check
+(`proposed`: an ending or a dispute a first read gave and no check has
+confirmed, with the later bead it came from), the type the latest read of
+its chunk gave, and its text verbatim, chunk by chunk: one chunk for a
 message's bead, every chunk of a tool call. Nothing a model wrote stands in
 for the text. An answer carries
 at most 1 MiB of text, given to the beads in the answer's order; a bead

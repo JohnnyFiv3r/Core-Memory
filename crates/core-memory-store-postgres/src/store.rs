@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::connect::{ConnectConfig, Connector};
 use crate::error::{READ_ONLY, backend, corrupt, governed};
+use crate::judge::owe_missing_checks;
 use crate::migrate::{self, MigrationReport, SCHEMA_VERSION};
 
 /// How an erase request ended.
@@ -484,6 +485,47 @@ impl PostgresStore {
             .map_err(backend)?;
         tx.commit().map_err(backend)?;
         Ok(retried)
+    }
+
+    /// Makes the check of every held arrow due now, in one workspace or in
+    /// all of them: a maintenance pass has decided it is time, and does
+    /// not wait for `judge.check_after_ms`. Returns how many checks were
+    /// brought forward. One that is being made, was set aside as failed,
+    /// or waits after it was put off or a call of it failed is left as it
+    /// is.
+    pub fn checks_due_now(
+        &mut self,
+        workspace: Option<&str>,
+        at: Timestamp,
+    ) -> Result<u64, StoreError> {
+        let brought = self.write_checks_due(workspace, at);
+        self.settled(brought)
+    }
+
+    fn write_checks_due(
+        &mut self,
+        workspace: Option<&str>,
+        at: Timestamp,
+    ) -> Result<u64, StoreError> {
+        let mut tx = write_transaction(self.client()?)?;
+        hold_schema(&mut tx)?;
+        // A check with a problem waits for that to pass, not for this. One
+        // that was put off has its attempt back, so attempts do not tell.
+        let brought = tx
+            .execute(
+                "UPDATE core_memory.work
+                    SET not_before = $2
+                  WHERE kind = 'second_read' AND state = 'ready' AND problem IS NULL
+                    AND not_before > $2
+                    AND ($1::text IS NULL OR workspace_id = $1)",
+                &[&workspace, &at.0],
+            )
+            .map_err(backend)?;
+        // A check an erasure took with it has no work until the judge's
+        // next round, which would then make it wait.
+        let owed = owe_missing_checks(&mut tx, workspace, at, 0)?;
+        tx.commit().map_err(backend)?;
+        Ok(brought + owed)
     }
 
     /// Erases every live revision of one source object: every event of the

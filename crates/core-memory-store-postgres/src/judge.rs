@@ -310,6 +310,51 @@ fn between<C: GenericClient>(
         .collect())
 }
 
+/// The beads of the workspace that follow a check's source in time,
+/// nearest first, up to `most` of them: what was said after the statement
+/// whose arrows are checked. Only beads that may be shown, as by time.
+fn after<C: GenericClient>(
+    tx: &mut C,
+    request: &JudgePermitRequest<'_>,
+    sources: &[Uuid],
+    most: u32,
+) -> Result<Vec<Uuid>, StoreError> {
+    if most == 0 {
+        return Ok(Vec::new());
+    }
+    // The bounds come from the sources themselves, so the read is led by
+    // the index on a workspace's beads in the order of their times.
+    let rows = tx
+        .query(
+            "SELECT b.bead_id
+               FROM core_memory.beads AS b
+               JOIN core_memory.scopes AS s ON s.scope = b.scope
+              WHERE b.workspace_id = $1 AND b.state = 'live' AND b.kind IN ('chunk', 'tool')
+                AND (b.time_at, b.seq) > (
+                    SELECT n.time_at, n.seq FROM core_memory.beads AS n
+                     WHERE n.bead_id = ANY ($2)
+                     ORDER BY n.time_at DESC, n.seq DESC
+                     LIMIT 1)
+                AND s.state = 'active'
+                AND EXISTS (
+                    SELECT 1 FROM core_memory.scope_destinations AS d
+                     WHERE d.scope = b.scope AND d.destination = $3 AND d.state = 'granted')
+                AND (b.kind = 'chunk' OR EXISTS (
+                    SELECT 1 FROM core_memory.tool_outcomes AS o
+                     WHERE o.event_id = b.event_id))
+              ORDER BY b.time_at, b.seq
+              LIMIT $4",
+            &[
+                &request.workspace,
+                &sources,
+                &request.destination,
+                &i64::from(most),
+            ],
+        )
+        .map_err(backend)?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
 /// How many beads of the events a new bead's source names are shown with
 /// it, at most.
 const NAMED_PER_BEAD: usize = 4;
@@ -612,6 +657,70 @@ fn arrow_named(name: &str) -> Result<Arrow, StoreError> {
     Arrow::from_name(name).ok_or_else(|| corrupt(format!("unknown arrow `{name}`")))
 }
 
+/// Queues a check for every statement that waits with a held arrow and has
+/// none, in one workspace or in all of them. Erasing a bead removes the
+/// held arrows that were about it, and the check of their statement with
+/// them. Where that statement still waits with an arrow about other beads,
+/// the check is owed again. It waits as long as any check does, counted
+/// from when the newest of its arrows was held. Returns how many were
+/// queued.
+pub(crate) fn owe_missing_checks<C: GenericClient>(
+    tx: &mut C,
+    workspace: Option<&str>,
+    now: Timestamp,
+    check_after_ms: u64,
+) -> Result<u64, StoreError> {
+    tx.execute(
+        "INSERT INTO core_memory.work
+             (kind, item_id, event_id, workspace_id, scope, state, not_before, enqueued_at)
+         SELECT 'second_read', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready',
+                greatest($1::timestamptz,
+                         max(p.proposed_at) + $2::bigint * interval '1 millisecond'),
+                $1::timestamptz
+           FROM core_memory.pending_chains AS p
+           JOIN core_memory.beads AS b ON b.bead_id = p.source_bead
+          WHERE ($3::text IS NULL OR p.workspace_id = $3)
+            AND NOT EXISTS (
+                SELECT 1 FROM core_memory.work AS w
+                 WHERE w.kind = 'second_read' AND w.item_id = p.source_bead)
+          GROUP BY b.bead_id, b.event_id, b.workspace_id, b.scope
+         ON CONFLICT (kind, item_id) DO NOTHING",
+        &[
+            &now.0,
+            &to_i64(check_after_ms, "check_after_ms")?,
+            &workspace,
+        ],
+    )
+    .map_err(backend)
+}
+
+/// Queues the check of a statement for an arrow held `at` now. One check
+/// settles every arrow the statement waits with, so one that is queued
+/// already is put off until this arrow has waited too. A wait of its own,
+/// after a failed call, is kept if it is the longer.
+fn owe_check<C: GenericClient>(
+    tx: &mut C,
+    source: Uuid,
+    at: Timestamp,
+    not_before: Timestamp,
+) -> Result<(), StoreError> {
+    // A problem whose wait is over is forgotten: what the check waits for
+    // now is the new arrow, which a maintenance pass may cut short.
+    tx.execute(
+        "INSERT INTO core_memory.work AS w
+             (kind, item_id, event_id, workspace_id, scope, state, not_before, enqueued_at)
+         SELECT 'second_read', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready', $3, $2
+           FROM core_memory.beads AS b WHERE b.bead_id = $1
+         ON CONFLICT (kind, item_id) DO UPDATE
+            SET not_before = greatest(w.not_before, excluded.not_before),
+                problem = CASE WHEN w.state = 'failed' OR w.not_before > $2
+                               THEN w.problem END",
+        &[&source, &at.0, &not_before.0],
+    )
+    .map_err(backend)?;
+    Ok(())
+}
+
 /// Numbers from the workspace's change counter, handed out in order.
 struct Numbers {
     next: i64,
@@ -645,24 +754,8 @@ impl PostgresStore {
         for kind in [Purpose::Judge, Purpose::SecondRead] {
             set_aside_spent(&mut tx, kind, claim.max_attempts, claim.now)?;
         }
-        // Every held arrow is owed its check. Erasing a bead removes the
-        // held arrows that were about it, and the check of their statement
-        // with them. Where that statement still waits with an arrow about
-        // other beads, the check is owed again.
-        tx.execute(
-            "INSERT INTO core_memory.work
-                 (kind, item_id, event_id, workspace_id, scope, state, not_before, enqueued_at)
-             SELECT DISTINCT 'second_read', b.bead_id, b.event_id, b.workspace_id, b.scope,
-                    'ready', $1::timestamptz, $1::timestamptz
-               FROM core_memory.pending_chains AS p
-               JOIN core_memory.beads AS b ON b.bead_id = p.source_bead
-              WHERE NOT EXISTS (
-                    SELECT 1 FROM core_memory.work AS w
-                     WHERE w.kind = 'second_read' AND w.item_id = p.source_bead)
-             ON CONFLICT (kind, item_id) DO NOTHING",
-            &[&claim.now.0],
-        )
-        .map_err(backend)?;
+        // Every held arrow is owed its check.
+        owe_missing_checks(&mut tx, None, claim.now, claim.check_after_ms)?;
         tx.commit().map_err(backend)?;
 
         let mut tx = write_transaction(self.client()?)?;
@@ -994,12 +1087,18 @@ impl PostgresStore {
                 let all = wanted.len();
                 (wanted, None, all)
             }
-            WindowOf::Held(heads) => {
-                let mut wanted = named(heads);
+            WindowOf::Held { about, later } => {
+                let mut wanted = named(about);
                 let heads = wanted.len();
                 // What the first read showed between the arrow's beads.
                 // That read was within the limits of a read.
                 for bead in between(&mut tx, request.workspace, &asked)? {
+                    if !asked.contains(&bead) && !wanted.contains(&bead) {
+                        wanted.push(bead);
+                    }
+                }
+                // And what was said after the source, up to now.
+                for bead in after(&mut tx, request, &asked, later)? {
                     if !asked.contains(&bead) && !wanted.contains(&bead) {
                         wanted.push(bead);
                     }
@@ -1848,18 +1947,8 @@ fn store_judgment(
                 ],
             )
             .map_err(backend)?;
-            // The second read is owed from now.
-            tx.execute(
-                "INSERT INTO core_memory.work
-                     (kind, item_id, event_id, workspace_id, scope, state, not_before,
-                      enqueued_at)
-                 SELECT 'second_read', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready',
-                        $2, $2
-                   FROM core_memory.beads AS b WHERE b.bead_id = $1
-                 ON CONFLICT (kind, item_id) DO NOTHING",
-                &[&source, &f.at.0],
-            )
-            .map_err(backend)?;
+            // The check is owed, and waits for what may be said meanwhile.
+            owe_check(tx, source, f.at, f.check_not_before)?;
             held.insert(source);
             touched.insert(source);
             touched.extend(heads.iter().copied());
@@ -1901,8 +1990,8 @@ fn store_judgment(
     // ---- contradictions that wait ----
     // One row holds every bead a statement is said to contradict. A row is
     // never changed, so one that gains a bead is written again. The check
-    // is owed from now, and is the one that settles an arrow of the same
-    // statement that ends beads.
+    // is the one that settles an arrow of the same statement that ends
+    // beads.
     for dispute in &disputes {
         let source = dispute.source.0;
         let mut others: Vec<Uuid> = tx
@@ -1932,15 +2021,7 @@ fn store_judgment(
             ],
         )
         .map_err(backend)?;
-        tx.execute(
-            "INSERT INTO core_memory.work
-                 (kind, item_id, event_id, workspace_id, scope, state, not_before, enqueued_at)
-             SELECT 'second_read', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready', $2, $2
-               FROM core_memory.beads AS b WHERE b.bead_id = $1
-             ON CONFLICT (kind, item_id) DO NOTHING",
-            &[&source, &f.at.0],
-        )
-        .map_err(backend)?;
+        owe_check(tx, source, f.at, f.check_not_before)?;
         finished.held += 1;
     }
 

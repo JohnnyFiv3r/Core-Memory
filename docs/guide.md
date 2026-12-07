@@ -479,6 +479,8 @@ binding = "small"
 # max_conflict_beads = 6     # most memories of open disputes, taken first
 # max_new_beads = 8          # new memories in one read
 # second_read = true         # check a replacement or a contradiction before it is written
+# check_after_ms = 86400000  # how long that check waits, so it can be shown what was said meanwhile
+# max_check_later_beads = 24 # most memories that followed the statement that a check is shown
 ```
 
 The list stops at `max_window_beads` or `max_window_bytes`, whichever is
@@ -564,6 +566,12 @@ says it replaced is ended without the judge, as
 [Versions of one thing](#versions-of-one-thing) says; the judge is still
 shown it, and still says how the two relate.
 
+The judge is told to end a memory only with a statement that memory can no
+longer be true beside, and one that says what became of it. Good news about
+a trouble, a milestone on the way to a goal, or a later remark that takes
+the matter as settled may make an end likely, and is to end nothing. A
+source that revises its own event is not held to this.
+
 A replacement or a withdrawal changes what a reader takes as current, so it
 is not written on one reading. Neither is a contradiction: it is shown to
 every later reading while it is open, and an edge is never deleted. Each
@@ -575,12 +583,33 @@ said. What is written is what both readings support. A memory both end is
 ended. One that both find at odds with the later statement, where either
 of them leaves it unsettled, is put in dispute with it and stays current.
 One the check says stands is left as it was. Either way both verdicts are
-kept, and the check's verdict of a
-memory that stands is `none`: that says the later statement neither ends
-it nor disputes it, not that the two are unrelated. Arrows that share a
-statement are settled in the order they were given, so a chain given in
-one reading is written from its oldest statement on. Turn this off with
-`second_read = false`.
+kept, and the check's verdict of a memory that stands is `none`: that says
+the later statement neither ends it nor disputes it, not that the two are
+unrelated. Arrows that share a statement are settled in the order they were
+given, so a chain given in one reading is written from its oldest statement
+on. Turn this off with `second_read = false`.
+
+A check is not made at once. A statement that seems to change something
+is often explained, or undone, by what is said next, so the check waits a
+day (`check_after_ms`) and is shown up to twenty-four memories that
+followed the statement (`max_check_later_beads`), however much later they
+were written: `window_ms` does not limit them. Until then nothing is ended: the
+earlier memory stays current, and its verdict carries the note
+`awaits_second_read`, which is how a reader can tell a change is
+proposed. Recall says it too, as `proposed` on the earlier memory, with
+the later statement beside it. One check settles all the arrows of a
+statement, once the newest of them has waited. A maintenance pass that has
+decided it is time does not wait:
+
+```bash
+core-memory read checks                    # make every waiting check due now
+core-memory read checks --workspace pilot  # or one workspace's
+core-memory read run                       # and make them
+```
+
+`read checks` leaves a check that was put off or has failed to its own
+time. `check_after_ms = 0` makes each check as soon as its arrow is held,
+as the engine did before.
 
 A memory with no other near it to be compared with is not sent: there is
 no pair to read. Its pairs are read when memories near it arrive.
@@ -651,6 +680,15 @@ bead's event key, and what a judge said of it:
   match does.
 - **Disputes.** A bead is `disputed` while the judge says another current
   statement contradicts it.
+- **What waits for its check.** An ending or a dispute is confirmed some
+  time after the statement that prompted it, a day unless set otherwise.
+  Until then the earlier bead is current and says what waits in
+  `proposed`: the later bead, and the arrow its first reading gave (`repl`,
+  `withdraws` or `!contradicts`). The later bead comes with it as a bead
+  one step away, unless `follow` is 0. Treat it as a statement that may
+  have changed the earlier one, and read both. Once the check is made
+  `proposed` is gone: the bead is ended or disputed, or nothing came of
+  it.
 - **Arrows.** Beads the judge related to the matches, up to `follow` steps
   away (1 unless asked, at most 2), and every arrow between the beads
   returned. Arrows never lead into a scope the caller may not read.
