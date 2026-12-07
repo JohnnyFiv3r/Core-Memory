@@ -18,7 +18,7 @@ use core_memory_core::store::{
     MeaningReady, Permit, PermitRequest, PinKind, PinResult, Purpose, ReadBatch, ScopeInfo, Store,
     StoredEvent, WorkCounts, WorkUpdate,
 };
-use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, StoreError};
+use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, Sources, StoreError};
 
 use crate::connect::{ConnectConfig, Connector};
 use crate::store::PostgresStore;
@@ -255,11 +255,12 @@ impl Store for PoolStore<'_> {
         &mut self,
         scopes: &ScopeGrants,
         chunks: Option<&[ChunkId]>,
+        sources: &Sources,
         destination: &str,
         embedder_rev: &Sha256Digest,
     ) -> Result<MeaningReady, StoreError> {
         self.checkout()?
-            .meaning_ready(scopes, chunks, destination, embedder_rev)
+            .meaning_ready(scopes, chunks, sources, destination, embedder_rev)
     }
 
     fn settle_judgment(&mut self, settle: &JudgeSettle<'_>) -> Result<(), StoreError> {

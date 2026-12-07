@@ -1929,6 +1929,39 @@ once instead, so the cost follows the chunks named and not the store or the
 number of words asked for. A chunk holds a word in the one reading exactly
 when it does in the other.
 
+A recall or a search may also be kept to what some sources sent, or to
+everything but what some sent. A source is named by the `source_ns` of its
+events, whole and as written; a request names up to 32, in one list or the
+other and never both. A store often holds sources of different standing
+side by side: the notes an assistant chose to keep, beside the sessions
+they were written in. A caller that wants the notes has to have them
+searched alone, for the reason a reader of part of a scope does: a search
+of everything ranks and counts the sessions too, and cuts the answer
+before the notes could be picked out of it. So this confinement also comes
+first. What matches, each word's weight, the count, the cut and the
+comparison of vectors are made from what the sources named sent, and
+nothing of another source is matched, weighed or counted. With chunks
+named too, a chunk is searched when both allow it. A name that no event
+carries finds nothing and is not said to be unknown.
+
+It confines the search and nothing after it. What is current is a fact
+about the store and not about a source: a note that a later message
+replaced is answered by the message, and an arrow is followed from a match
+to what any source sent. An answer kept to one source's own statements
+would return the note as if it still stood, or return nothing, and either
+would be the engine saying less than it knows.
+
+An event's source is a column of `events`, so this needs no table, index or
+migration: each chunk considered is taken to its event by the two primary
+keys. The words are still looked up in the index of the whole store, so
+the cost follows what holds the words there and not how much the sources
+named sent: a search kept to a small source costs about what the search of
+everything does, and one that keeps most of a store costs up to about
+twice that, where measured on 100,000 chunks. A column of the source on
+the chunk's own row would take the lookup away. That is a migration, and
+it waits for a store on which the lookup is what a search waits for. An
+erased event keeps no source name, and is searched by nothing.
+
 It is the engine process that searches, not a function in the database.
 The search by meaning needs the query's vector, which only the engine can
 ask its embedder for. The search by the words needs the index, and

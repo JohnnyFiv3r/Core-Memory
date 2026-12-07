@@ -260,6 +260,55 @@ fn recall_prints_the_text_that_holds_the_words() {
     let confined = &q.ok(&["search", "Northwind", "renewal", "--chunk", &one])[0];
     assert_eq!(ids(&confined["hits"], "bead_id"), [one]);
     assert_eq!(confined["matched"], 1);
+    // Kept to the source that sent the record, the search finds it as
+    // before. With that source left out, nothing holds the words.
+    let kept = &q.ok(&[
+        "search",
+        "Northwind",
+        "renewal",
+        "--source",
+        "salesforce/prod",
+    ])[0];
+    assert_eq!(
+        (ids(&kept["hits"], "bead_id"), &kept["matched"]),
+        (ids(&searched["hits"], "bead_id"), &searched["matched"])
+    );
+    let left = &q.ok(&[
+        "search",
+        "Northwind",
+        "renewal",
+        "--except-source",
+        "salesforce/prod",
+    ])[0];
+    assert_eq!(
+        (&left["found"], &left["matched"]),
+        (&json!("no_match"), &json!(0))
+    );
+    let elsewhere = &q.ok(&["recall", "Northwind", "--source", "slack/T01"])[0];
+    assert_eq!(elsewhere["found"], "no_match");
+    // A name that could not be a source's is refused, and so are the two
+    // lists together.
+    let refused = q.run(&["search", "Northwind", "--source", ""]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr(&refused).contains("must name between 1 and 32 sources"),
+        "{}",
+        stderr(&refused)
+    );
+    let both = q.run(&[
+        "recall",
+        "Northwind",
+        "--source",
+        "slack/T01",
+        "--except-source",
+        "docs/drive",
+    ]);
+    assert!(!both.status.success());
+    assert!(
+        stderr(&both).contains("cannot be used with"),
+        "{}",
+        stderr(&both)
+    );
     let refused = q.run(&["search", "Northwind", "--depth", "2001"]);
     assert_eq!(refused.status.code(), Some(1));
     assert!(

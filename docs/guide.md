@@ -684,9 +684,10 @@ curl -s localhost:7600/v1/search -H "Authorization: Bearer $TOKEN" \
  "hits": [{"bead_id": "0f2ad611-…", "rank": 7.4, "by": "words"}, …]}
 ```
 
-It is the search a recall makes, with the same `match`, `search` and
-`scopes`, the same use of an embedder and the same time limit, and a token
-needs `recall` for it as for a recall. What differs:
+It is the search a recall makes, with the same `match`, `search`, `scopes`
+and [sources](#searching-some-sources-only), the same use of an embedder
+and the same time limit, and a token needs `recall` for it as for a
+recall. What differs:
 
 - **Depth.** `hits` holds at most `depth` matches, best first: 200 unless
   asked, at most 2000. They come in the order a recall gives its matches,
@@ -740,6 +741,61 @@ of a real store, of about 1,300 bytes each, it took about 0.3 seconds.
 
 [Selecting over memory](#selecting-over-memory) shows the IDs joined to the
 store in one query.
+
+### Searching some sources only
+
+Every event carries the name of its source, `source_ns`. A recall or a
+search can be kept to what some sources sent, or to everything but what
+some sent. A store that holds an assistant's own memory notes beside the
+sessions they were written in can be asked for the notes alone, or for the
+sessions without them:
+
+```bash
+core-memory recall what did we decide about billing --source claude-code/memory
+core-memory search billing --except-source claude-code/memory --except-source codex/memory
+```
+
+```bash
+curl -s localhost:7600/v1/recall -H "Authorization: Bearer $TOKEN" \
+    -d '{"query": "what did we decide about billing", "sources": ["claude-code/memory"]}'
+```
+
+- **It is the search of those sources alone.** Which chunks match, how
+  much each word counts, how many matched and where `limit` or `depth`
+  cuts are all worked out from what those sources sent, by words and by
+  meaning. A better match from another source changes nothing in the
+  search, and `matched` and `compared` count nothing of another source. A
+  store that held only those sources would find the same matches.
+- **It confines the search and nothing after it.** A match that was
+  replaced is answered by what replaced it, whichever source sent that: a
+  note a later message corrected is answered by the message. Arrows are
+  followed from a match to what any source sent. To read one source's
+  statements only, keep the beads whose `event.key.source_ns` is that
+  source.
+- **A name is matched whole.** `claude-code` does not name
+  `claude-code/memory`, and letters are compared as written. A name that
+  no event carries matches nothing, and the answer does not say which
+  names exist.
+- **One list or the other.** `sources` and `except_sources` each take 1 to
+  32 names and are not given together. An empty list, a longer one, a
+  name no event could carry and both lists at once are refused as
+  `bad_sources`.
+- **It only narrows.** A token's scopes still apply. With `chunks`, a
+  chunk is searched when it is named and its source is searched.
+- **The query is sent to the embedder only if something that would be
+  searched has a vector** to compare it with.
+
+It costs one lookup for each chunk that holds a word of the query, to find
+which source sent it, and the words are still looked up in the index of
+the whole store. So a search kept to a small source costs about what the
+same search of everything does, and one that keeps most of a store costs
+up to about twice that. Where measured, in a store of 100,000 chunks of 60
+words each, one in a hundred of them from the source named: a query whose
+words 7 in 100 chunks hold took 70 milliseconds of everything, 50 kept to
+that source and 115 with it left out; a query that nearly every chunk
+holds a word of took 0.7 seconds, 0.8 and 1.4. By meaning, every vector of
+the scopes is read as before and each is looked up the same way; that was
+not measured.
 
 ### Recalling by meaning
 

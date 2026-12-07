@@ -890,6 +890,7 @@ fn every_call_waits_for_a_migration_holding_nothing_else() {
         include_ended: false,
         matching: core_memory_contract::RecallMatch::Any,
         search: core_memory_core::Search::Words,
+        sources: core_memory_core::Sources::All,
         meaning: core_memory_core::MeaningLeg::Without(
             core_memory_contract::RecallMeaning::NotAsked,
         ),
@@ -1756,6 +1757,7 @@ fn reads_are_refused_too_once_the_schema_has_moved_on() {
         include_ended: false,
         matching: core_memory_contract::RecallMatch::Any,
         search: core_memory_core::Search::Words,
+        sources: core_memory_core::Sources::All,
         meaning: core_memory_core::MeaningLeg::Without(
             core_memory_contract::RecallMeaning::NotAsked,
         ),

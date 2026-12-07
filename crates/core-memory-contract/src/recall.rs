@@ -28,6 +28,8 @@ pub const RECALL_MAX_FOLLOW: u32 = 2;
 pub const RECALL_MAX_QUERY_BYTES: usize = 1_024;
 /// Most scopes one request may name.
 pub const RECALL_MAX_SCOPES: usize = 256;
+/// Most sources one request may name, to search or to leave out.
+pub const RECALL_MAX_SOURCES: usize = 32;
 /// Most beads one answer returns that were reached along arrows rather
 /// than matched.
 pub const RECALL_MAX_LINKED: u32 = 100;
@@ -82,6 +84,22 @@ pub struct RecallRequest {
     /// nowhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<RecallSearch>,
+    /// The only sources to search, each by the `source_ns` its events
+    /// came under, at most 32. Without it, every source of the scopes
+    /// searched.
+    ///
+    /// With it, nothing of another source is searched, counted or weighed:
+    /// the search is what it would be if the scopes held no other source.
+    /// It confines the search and nothing else. The judge's arrows are
+    /// followed wherever they lead, and what stands in for a match that is
+    /// no longer current is returned whatever source it came from. A name
+    /// no event came under matches nothing, without a word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<String>>,
+    /// The sources to leave out of the search, as `sources` names the
+    /// ones to keep to. A request names one list or the other, not both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub except_sources: Option<Vec<String>>,
 }
 
 /// How a query's words are matched.
@@ -259,6 +277,14 @@ pub struct SearchRequest {
     /// has its bead's ID; `bead_text` lists the chunks of a tool call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunks: Option<Vec<ChunkId>>,
+    /// The only sources to search, as in a [`RecallRequest`]. With
+    /// `chunks` as well, a chunk is searched only if it is named and its
+    /// source is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<String>>,
+    /// The sources to leave out, as in a [`RecallRequest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub except_sources: Option<Vec<String>>,
 }
 
 /// An answer to a [`SearchRequest`].
