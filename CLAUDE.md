@@ -201,6 +201,12 @@ are, and the judge decides how they relate.
 - A group is one memory, and `same-memory` joins: beads joined by it,
   directly or through one another, are one group, with the group any of
   them already belongs to. Two groups already recorded are never made one.
+- One memory is one telling. A reply may not give `same-memory` to two
+  beads written more than a day apart, nor join through others two such
+  that are in no recorded group, unless they are chunks of one event: what
+  is said of a matter another day is another memory, with an arrow to the
+  first. A recorded group is joined by an arrow held to the same day, so
+  over several reads it may come to span longer.
 - A bead a judge makes holds no text: it is a group, and IDs.
 
 ### 5. One store, one transaction

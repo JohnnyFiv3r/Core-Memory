@@ -1566,6 +1566,165 @@ fn an_account_told_message_after_message_is_one_group_from_one_call() {
 }
 
 #[test]
+fn joining_two_ends_neither_and_an_arrow_between_them_still_does() {
+    for ends_it in [false, true] {
+        let mut w = judging("");
+        bead(&mut w, &said("1", 0, "First plan uses A."));
+        bead(&mut w, &said("2", 5, "Middle part of the plan."));
+        handled(round(
+            &mut w,
+            &FnTransport(judge_saying(&[("Middle", "First", "same-memory")])),
+        ));
+        bead(&mut w, &said("3", 9, "Last part replaces A."));
+        let relates: &'static [_] = if ends_it {
+            &[
+                ("Last part", "Middle", "same-memory"),
+                ("Last part", "First", "repl"),
+            ]
+        } else {
+            &[("Last part", "Middle", "same-memory")]
+        };
+        let report = handled(round(&mut w, &FnTransport(judge_saying(relates))));
+        assert_eq!(report.chains, u32::from(ends_it));
+        // The three are one memory either way. Only the arrow ends one.
+        assert_eq!(
+            w.count("SELECT count(*) FROM core_memory.edges WHERE arrow = 'consists'"),
+            3
+        );
+        assert_eq!(
+            current(&w).contains(&row(&["First plan uses A."])),
+            !ends_it
+        );
+    }
+}
+
+#[test]
+fn a_join_across_more_than_a_day_is_sent_back_and_nothing_of_it_stored() {
+    // A microsecond over a day, as the store holds the times; and a first
+    // and last more than a day apart, joined only through the one between.
+    type Case = (
+        &'static [&'static str],
+        &'static [(&'static str, &'static str, &'static str)],
+    );
+    let cases: [Case; 2] = [
+        (
+            &["2026-10-01T12:00:00Z", "2026-10-02T12:00:00.000001Z"],
+            &[("Second", "First", "same-memory")],
+        ),
+        (
+            &[
+                "2026-10-01T00:00:00Z",
+                "2026-10-01T18:00:00Z",
+                "2026-10-02T12:00:00Z",
+            ],
+            &[
+                ("Second", "First", "same-memory"),
+                ("Third", "Second", "same-memory"),
+            ],
+        ),
+    ];
+    for (times, relates) in cases {
+        let mut w = judging("");
+        for (n, (at, name)) in times.iter().zip(["First", "Second", "Third"]).enumerate() {
+            bead(
+                &mut w,
+                &said_at(&n.to_string(), at, &format!("{name} of the account.")),
+            );
+        }
+        let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+        let says = judge_saying(relates);
+        // The judge joins them, and gives nothing when told it may not.
+        let transport = FnTransport(|request: &ModelRequest| {
+            let mut requests = requests.lock().unwrap();
+            requests.push(request.clone());
+            if requests.len() == 1 {
+                says(request)
+            } else {
+                nothing(request)
+            }
+        });
+        let report = handled(round(&mut w, &transport));
+        assert_eq!(report.reply_faults, [Fault::Group], "{times:?}");
+        assert_eq!(report.groups, 0, "{times:?}");
+        assert!(
+            requests.lock().unwrap()[1]
+                .user
+                .contains("were written more than a day apart"),
+            "{times:?}"
+        );
+        assert_eq!(
+            w.count("SELECT count(*) FROM core_memory.verdicts WHERE arrow = 'same-memory'"),
+            0,
+            "{times:?}"
+        );
+    }
+}
+
+#[test]
+fn a_recorded_group_in_the_reply_lets_no_two_new_tellings_join_with_it() {
+    let mut w = judging("");
+    bead(
+        &mut w,
+        &said_at("1", "2026-10-01T00:00:00Z", "Recorded alpha."),
+    );
+    bead(
+        &mut w,
+        &said_at("2", "2026-10-01T00:01:00Z", "Recorded beta."),
+    );
+    let began = judge_saying(&[("Recorded beta", "Recorded alpha", "same-memory")]);
+    assert_eq!(handled(round(&mut w, &FnTransport(began))).groups, 1);
+    for (id, at, text) in [
+        ("3", "2026-10-01T00:02:00Z", "Fresh alpha."),
+        ("4", "2026-10-01T18:02:00Z", "Fresh beta."),
+        ("5", "2026-10-02T12:02:00Z", "Fresh gamma."),
+    ] {
+        bead(&mut w, &said_at(id, at, text));
+    }
+    // The judge runs the three on from the group, each within a day of
+    // the one before. Told it may not, it leaves the last one out.
+    let calls = Mutex::new(0_u32);
+    let all = judge_saying(&[
+        ("Fresh alpha", "Recorded beta", "same-memory"),
+        ("Fresh beta", "Fresh alpha", "same-memory"),
+        ("Fresh gamma", "Fresh beta", "same-memory"),
+    ]);
+    let near = judge_saying(&[
+        ("Fresh alpha", "Recorded beta", "same-memory"),
+        ("Fresh beta", "Fresh alpha", "same-memory"),
+    ]);
+    let transport = FnTransport(|request: &ModelRequest| {
+        let mut calls = calls.lock().unwrap();
+        *calls += 1;
+        if *calls == 1 {
+            all(request)
+        } else {
+            near(request)
+        }
+    });
+    let report = handled(round(&mut w, &transport));
+    assert_eq!(report.reply_faults, [Fault::Group]);
+    // The two near ones still join the group that was recorded.
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.beads WHERE kind = 'group'"),
+        1
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.edges WHERE arrow = 'consists'"),
+        4
+    );
+    assert_eq!(
+        w.count(
+            "SELECT count(*) FROM core_memory.verdicts AS v
+               JOIN core_memory.chunk_text AS e ON e.chunk_id = v.earlier_bead
+               JOIN core_memory.chunk_text AS l ON l.chunk_id = v.later_bead
+              WHERE v.arrow = 'same-memory'
+                AND e.text = 'Fresh alpha.' AND l.text = 'Fresh gamma.'"
+        ),
+        0
+    );
+}
+
+#[test]
 fn a_part_of_a_whole_is_an_edge_and_makes_no_group() {
     let mut w = judging("");
     let agenda = bead(&mut w, &said("1", 0, "Agenda: budget, hiring, offsite."));
