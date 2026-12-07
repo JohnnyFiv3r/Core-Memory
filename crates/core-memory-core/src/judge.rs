@@ -111,7 +111,8 @@ pub const RUBRIC_REV: u32 = 11;
 /// each memory joined to the one it carries on from. Only two groups that
 /// are already recorded are not joined into one.
 /// Revision 9: `same-memory` between two memories written more than a
-/// day apart is refused, unless they are pieces of one message.
+/// day apart is refused, unless they are pieces of one message. So is a
+/// reply that makes a group of two such memories through others.
 pub const JUDGE_VALIDATOR_REV: u32 = 9;
 
 /// The longest that two memories of one telling lie apart. One memory is
@@ -121,7 +122,15 @@ pub const JUDGE_VALIDATOR_REV: u32 = 9;
 /// hour or over a day, and never between. Under an hour it was an account
 /// told across a run of messages. Over a day it was a person coming back
 /// to a matter.
-const ONE_TELLING_MS: i64 = 24 * 60 * 60 * 1000;
+const ONE_TELLING_NS: i128 = 24 * 60 * 60 * 1_000_000_000;
+
+/// Whether two beads were written too far apart to be one telling. Pieces
+/// of one message never are, whatever their times. The times are compared
+/// as finely as they are stored.
+fn two_tellings(a: &ShownBead, b: &ShownBead) -> bool {
+    let apart = a.time_at.0.unix_timestamp_nanos() - b.time_at.0.unix_timestamp_nanos();
+    a.key != b.key && apart.abs() > ONE_TELLING_NS
+}
 
 const BINDING_REV_DOMAIN: &str = "core-memory/judge-binding-rev/v1";
 const MAX_REPORTED_ERRORS: usize = 20;
@@ -1196,21 +1205,19 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
                     // the matter another day is another memory, however
                     // much it carries the story on. Pieces of one message
                     // have one time, and are one memory whatever it is.
-                    if arrow.0 == Arrow::SameMemory {
-                        let (this, that) = (listing.beads[index], listing.beads[other]);
-                        let apart = this.time_at.unix_millis() - that.time_at.unix_millis();
-                        if this.key != that.key && apart.abs() > ONE_TELLING_MS {
-                            problems.push(
-                                Fault::Group,
-                                format!(
-                                    "{at}: {} and {name} were written more than a day apart, so \
-                                     they are not one memory: give the arrow that says how they \
-                                     relate, or leave it out",
-                                    listing.handle(other)
-                                ),
-                            );
-                            continue;
-                        }
+                    if arrow.0 == Arrow::SameMemory
+                        && two_tellings(listing.beads[index], listing.beads[other])
+                    {
+                        problems.push(
+                            Fault::Group,
+                            format!(
+                                "{at}: {} and {name} were written more than a day apart, so they \
+                                 are not one memory: give the arrow that says how they relate, or \
+                                 leave it out",
+                                listing.handle(other)
+                            ),
+                        );
+                        continue;
                     }
                     take(
                         &mut answers,
@@ -1316,6 +1323,38 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
     // Only what this reply tied: a new bead a judge says nothing of is
     // given nothing, whatever group it was shown in.
     let tied: BTreeSet<usize> = tied.into_iter().map(|bead| joins.find(bead)).collect();
+    // A group the reply makes holds no two tellings, whether it names the
+    // two or joins them through others, two stored memories included. A
+    // group already recorded runs as long as it has run: it is joined
+    // through any member, by an arrow that was held to the day above.
+    for memory in &tied {
+        let members: Vec<usize> = (0..listing.beads.len())
+            .filter(|bead| joins.find(*bead) == *memory)
+            .collect();
+        if members
+            .iter()
+            .any(|member| listing.beads[*member].group.is_some())
+        {
+            continue;
+        }
+        for (n, later) in members.iter().enumerate() {
+            for earlier in &members[..n] {
+                if two_tellings(listing.beads[*earlier], listing.beads[*later]) {
+                    problems.push(
+                        Fault::Group,
+                        format!(
+                            "{} and {} were written more than a day apart, and the same-memory \
+                             answers join them into one memory: join only memories written within \
+                             a day of each other, and give the arrow that says how the others \
+                             relate, or leave it out",
+                            listing.handle(*earlier),
+                            listing.handle(*later)
+                        ),
+                    );
+                }
+            }
+        }
+    }
     for (position, answers) in said.iter_mut().enumerate() {
         let new = listing.window + position;
         let memory = joins.find(new);
@@ -4707,5 +4746,95 @@ mod tests {
             new: vec![last],
         };
         assert_eq!(judged(&joined(&shown), &shown).unwrap().groups.len(), 1);
+    }
+
+    #[test]
+    fn a_microsecond_over_a_day_is_over_a_day() {
+        let first = bead(1, 0, "My knee is still swollen from the fall.");
+        let mut next = bead(2, 24 * 60, "It is no better this morning.");
+        next.time_at = Timestamp(next.time_at.0 + std::time::Duration::from_micros(1));
+        let shown = Shown {
+            window: vec![first],
+            new: vec![next],
+        };
+        let said = reply(
+            &shown,
+            vec![json!({"id": "N1", "unsure": [], "related": [
+                {"to": "B1", "arrow": "same-memory"}]})],
+        );
+        let refused = validate(&said.to_string(), &shown, Names::MustBeFound).unwrap_err();
+        assert_eq!(refused.faults, [Fault::Group]);
+    }
+
+    #[test]
+    fn a_new_group_holds_no_two_tellings_however_they_are_joined() {
+        let hours = |n: i64| n * 60;
+        // Three new memories, each joined to the one before, which lies
+        // within a day of it. The first and last do not.
+        let shown = Shown {
+            window: Vec::new(),
+            new: vec![
+                bead(1, 0, "I'm looking for a flat."),
+                bead(2, hours(18), "Two viewings so far."),
+                bead(3, hours(36), "Signed for the second one."),
+            ],
+        };
+        let chained = reply(
+            &shown,
+            vec![
+                json!({"id": "N2", "unsure": [], "related": [
+                    {"to": "N1", "arrow": "same-memory"}]}),
+                json!({"id": "N3", "unsure": [], "related": [
+                    {"to": "N2", "arrow": "same-memory"}]}),
+            ],
+        );
+        let refused = validate(&chained.to_string(), &shown, Names::MustBeFound).unwrap_err();
+        assert_eq!(refused.faults, [Fault::Group]);
+        let told = problems(&chained, &shown);
+        assert!(
+            told.contains("N1 and N3 were written more than a day apart"),
+            "{told}"
+        );
+
+        // Two stored memories that no group holds, tied by a new one that
+        // lies between them.
+        let shown = Shown {
+            window: vec![
+                bead(1, 0, "I'm looking for a flat."),
+                bead(2, hours(36), "Signed for the second one."),
+            ],
+            new: vec![bead(3, hours(18), "Two viewings so far.")],
+        };
+        let bridged = reply(
+            &shown,
+            vec![json!({"id": "N1", "unsure": [], "related": [
+                {"to": "B1", "arrow": "same-memory"},
+                {"to": "B2", "arrow": "same-memory"}]})],
+        );
+        let told = problems(&bridged, &shown);
+        assert!(
+            told.contains("B1 and B2 were written more than a day apart"),
+            "{told}"
+        );
+
+        // A group already recorded is joined through a member written
+        // within a day, however long ago it began.
+        let group = Some(id(9));
+        let mut began = bead(1, 0, "I'm looking for a flat.");
+        let mut went_on = bead(2, hours(18), "Two viewings so far.");
+        began.group = group;
+        went_on.group = group;
+        let shown = Shown {
+            window: vec![began, went_on],
+            new: vec![bead(3, hours(36), "Signed for the second one.")],
+        };
+        let carried_on = reply(
+            &shown,
+            vec![json!({"id": "N1", "unsure": [], "related": [
+                {"to": "B2", "arrow": "same-memory"}]})],
+        );
+        let said = judged(&carried_on, &shown).unwrap();
+        assert_eq!(said.groups.len(), 1);
+        assert_eq!(said.groups[0].existing, group);
     }
 }

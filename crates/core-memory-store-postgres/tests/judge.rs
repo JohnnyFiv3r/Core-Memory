@@ -1566,6 +1566,68 @@ fn an_account_told_message_after_message_is_one_group_from_one_call() {
 }
 
 #[test]
+fn a_join_across_more_than_a_day_is_sent_back_and_nothing_of_it_stored() {
+    // A microsecond over a day, as the store holds the times; and a first
+    // and last more than a day apart, joined only through the one between.
+    type Case = (
+        &'static [&'static str],
+        &'static [(&'static str, &'static str, &'static str)],
+    );
+    let cases: [Case; 2] = [
+        (
+            &["2026-10-01T12:00:00Z", "2026-10-02T12:00:00.000001Z"],
+            &[("Second", "First", "same-memory")],
+        ),
+        (
+            &[
+                "2026-10-01T00:00:00Z",
+                "2026-10-01T18:00:00Z",
+                "2026-10-02T12:00:00Z",
+            ],
+            &[
+                ("Second", "First", "same-memory"),
+                ("Third", "Second", "same-memory"),
+            ],
+        ),
+    ];
+    for (times, relates) in cases {
+        let mut w = judging("");
+        for (n, (at, name)) in times.iter().zip(["First", "Second", "Third"]).enumerate() {
+            bead(
+                &mut w,
+                &said_at(&n.to_string(), at, &format!("{name} of the account.")),
+            );
+        }
+        let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+        let says = judge_saying(relates);
+        // The judge joins them, and gives nothing when told it may not.
+        let transport = FnTransport(|request: &ModelRequest| {
+            let mut requests = requests.lock().unwrap();
+            requests.push(request.clone());
+            if requests.len() == 1 {
+                says(request)
+            } else {
+                nothing(request)
+            }
+        });
+        let report = handled(round(&mut w, &transport));
+        assert_eq!(report.reply_faults, [Fault::Group], "{times:?}");
+        assert_eq!(report.groups, 0, "{times:?}");
+        assert!(
+            requests.lock().unwrap()[1]
+                .user
+                .contains("were written more than a day apart"),
+            "{times:?}"
+        );
+        assert_eq!(
+            w.count("SELECT count(*) FROM core_memory.verdicts WHERE arrow = 'same-memory'"),
+            0,
+            "{times:?}"
+        );
+    }
+}
+
+#[test]
 fn a_part_of_a_whole_is_an_edge_and_makes_no_group() {
     let mut w = judging("");
     let agenda = bead(&mut w, &said("1", 0, "Agenda: budget, hiring, offsite."));

@@ -1278,8 +1278,9 @@ be said together, or if what it says would break a rule of the store:
 - a bead is ended twice, a statement ends more than two beads or both
   replaces and withdraws, or statements end each other in a circle;
 - its `same-memory` answers would make two recorded groups one, join
-  two beads of which it says it cannot tell, or join two beads of
-  different events that were written more than a day apart;
+  two beads of which it says it cannot tell, name two beads of
+  different events that were written more than a day apart, or make a new
+  group that holds two such;
 - a name link joins beads that were not compared, or a tool call, which
   has no text to copy a name from.
 
@@ -1326,13 +1327,17 @@ and two different matters with them. So the instructions now say "at one
 sitting" (rubric revision 11), and the validator holds a reply to it
 (judge validator revision 9): `same-memory` between two beads written
 more than a day apart is refused, and the repair is told to give the
-arrow instead. Chunks of one event are one memory whatever their times.
+arrow instead. So is a reply that would make a new group of two such
+without naming them together, by joining them through others. Chunks of
+one event are one memory whatever their times.
 
 A day is a wide margin and meant as one. In every store measured, the
 longest pause between one member of a group and the next was under an
 hour or over a day, with none between. A group already recorded keeps its
-members, and a new bead may join it through a member written within a
-day of it.
+members, and is joined by a `same-memory` answer between two beads
+written within a day of each other. So a group that grows over several
+reads may come to span more than a day, and a bead that joins it is one
+memory with every member shown, however old.
 
 A name is looked for in its bead's text as a reader's quote is in a
 chunk's, loosely and by the same rules (judge validator revision 4), and
