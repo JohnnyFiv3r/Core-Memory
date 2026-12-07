@@ -1566,6 +1566,39 @@ fn an_account_told_message_after_message_is_one_group_from_one_call() {
 }
 
 #[test]
+fn joining_two_ends_neither_and_an_arrow_between_them_still_does() {
+    for ends_it in [false, true] {
+        let mut w = judging("");
+        bead(&mut w, &said("1", 0, "First plan uses A."));
+        bead(&mut w, &said("2", 5, "Middle part of the plan."));
+        handled(round(
+            &mut w,
+            &FnTransport(judge_saying(&[("Middle", "First", "same-memory")])),
+        ));
+        bead(&mut w, &said("3", 9, "Last part replaces A."));
+        let relates: &'static [_] = if ends_it {
+            &[
+                ("Last part", "Middle", "same-memory"),
+                ("Last part", "First", "repl"),
+            ]
+        } else {
+            &[("Last part", "Middle", "same-memory")]
+        };
+        let report = handled(round(&mut w, &FnTransport(judge_saying(relates))));
+        assert_eq!(report.chains, u32::from(ends_it));
+        // The three are one memory either way. Only the arrow ends one.
+        assert_eq!(
+            w.count("SELECT count(*) FROM core_memory.edges WHERE arrow = 'consists'"),
+            3
+        );
+        assert_eq!(
+            current(&w).contains(&row(&["First plan uses A."])),
+            !ends_it
+        );
+    }
+}
+
+#[test]
 fn a_join_across_more_than_a_day_is_sent_back_and_nothing_of_it_stored() {
     // A microsecond over a day, as the store holds the times; and a first
     // and last more than a day apart, joined only through the one between.

@@ -1315,8 +1315,10 @@ its author ran on across several messages at one sitting. It is not for a
 matter someone comes back to. What a person says of their search for a
 flat on Tuesday and again on Thursday are two memories, and the second
 takes the arrow that says how it relates to the first: it reports on it,
-changes it, or ends it. Joined into one memory, the two lose their order,
-and a later statement that ends an earlier one ends nothing.
+changes it, or ends it. A reply that only joins them records none of that.
+The two read as parts of one account, with no order between them, and
+where the later one ends the earlier, nothing is ended: the earlier one
+stays current until an arrow says otherwise.
 
 The instructions said "one account that its author runs on across
 messages", and judges read that widely. In our own hard cases a cheaper
