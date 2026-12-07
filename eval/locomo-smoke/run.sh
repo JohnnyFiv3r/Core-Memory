@@ -104,6 +104,7 @@ cm ingest --input "$out/events.jsonl" >"$out/ingest.jsonl"
 : >"$out/runs.log"
 deadline=$(($(date -u +%s) + max_minutes * 60))
 quiet=0
+asked=0
 why=""
 while :; do
   if ! cm read run >"$out/last-rounds.jsonl" 2>"$out/last-run.log"; then
@@ -140,8 +141,11 @@ set MODELS_CA_FILE to the certificate authority of the proxy or gateway that re-
   # An arrow that would end a memory is held, and its check waits a day so
   # that it can be shown what was said next. This run is its own
   # maintenance pass: once nothing else is left for the judge, it asks for
-  # the checks, and the next round makes them.
-  if [ "$calls" -eq 0 ]; then
+  # the checks, and the next round makes them. It does not ask twice in a
+  # row: checks that were brought forward and not made count as quiet.
+  asked_last=$asked
+  asked=0
+  if [ "$calls" -eq 0 ] && [ "$asked_last" -eq 0 ]; then
     checks=$(cm read status | python3 -I -c '
 import json, sys
 work = {}
@@ -152,13 +156,13 @@ judge = work.get("judge", {}); held = work.get("second_read", {})
 waiting = held.get("ready", 0) and not (judge.get("ready", 0) or judge.get("leased", 0))
 print(1 if waiting else 0)')
     if [ "$checks" -eq 1 ] && [ "$(cm read checks | python3 -I -c 'import json, sys; print(json.loads(sys.stdin.readline())["checks_due"])')" -gt 0 ]; then
-      continue
+      asked=1
     fi
   fi
-  if [ "$calls" -eq 0 ]; then
-    quiet=$((quiet + 1))
-  else
+  if [ "$calls" -gt 0 ]; then
     quiet=0
+  elif [ "$asked" -eq 0 ]; then
+    quiet=$((quiet + 1))
   fi
   if [ "$quiet" -ge "$quiet_limit" ]; then
     why="nothing was due for $((quiet_limit * pause)) seconds"
@@ -168,7 +172,7 @@ print(1 if waiting else 0)')
     why="the time limit of $max_minutes minutes"
     break
   fi
-  if [ "$calls" -eq 0 ]; then
+  if [ "$calls" -eq 0 ] && [ "$asked" -eq 0 ]; then
     sleep "$pause"
   fi
 done
