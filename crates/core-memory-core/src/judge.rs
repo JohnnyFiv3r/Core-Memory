@@ -112,7 +112,8 @@ pub const RUBRIC_REV: u32 = 11;
 /// are already recorded are not joined into one.
 /// Revision 9: `same-memory` between two memories written more than a
 /// day apart is refused, unless they are pieces of one message. So is a
-/// reply that makes a group of two such memories through others.
+/// reply that makes one memory, through others, of two such that are in no
+/// recorded group.
 pub const JUDGE_VALIDATOR_REV: u32 = 9;
 
 /// The longest that two memories of one telling lie apart. One memory is
@@ -1323,22 +1324,17 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
     // Only what this reply tied: a new bead a judge says nothing of is
     // given nothing, whatever group it was shown in.
     let tied: BTreeSet<usize> = tied.into_iter().map(|bead| joins.find(bead)).collect();
-    // A group the reply makes holds no two tellings, whether it names the
-    // two or joins them through others, two stored memories included. A
-    // group already recorded runs as long as it has run: it is joined
-    // through any member, by an arrow that was held to the day above.
+    // Of the memories in no recorded group, the reply makes no two
+    // tellings one, whether it names the two or joins them through others,
+    // two stored memories included. A group already recorded runs as long
+    // as it has run: it is joined through any member, by an arrow that was
+    // held to the day above.
     for memory in &tied {
-        let members: Vec<usize> = (0..listing.beads.len())
-            .filter(|bead| joins.find(*bead) == *memory)
+        let unrecorded: Vec<usize> = (0..listing.beads.len())
+            .filter(|bead| joins.find(*bead) == *memory && listing.beads[*bead].group.is_none())
             .collect();
-        if members
-            .iter()
-            .any(|member| listing.beads[*member].group.is_some())
-        {
-            continue;
-        }
-        for (n, later) in members.iter().enumerate() {
-            for earlier in &members[..n] {
+        for (n, later) in unrecorded.iter().enumerate() {
+            for earlier in &unrecorded[..n] {
                 if two_tellings(listing.beads[*earlier], listing.beads[*later]) {
                     problems.push(
                         Fault::Group,
@@ -4836,5 +4832,45 @@ mod tests {
         let said = judged(&carried_on, &shown).unwrap();
         assert_eq!(said.groups.len(), 1);
         assert_eq!(said.groups[0].existing, group);
+    }
+
+    #[test]
+    fn joining_a_recorded_group_does_not_let_two_new_tellings_in_with_it() {
+        let hours = |n: i64| n * 60;
+        let group = Some(id(9));
+        let mut began = bead(1, 0, "I'm looking for a flat.");
+        let mut went_on = bead(2, 1, "Somewhere near the hospital.");
+        began.group = group;
+        went_on.group = group;
+        let shown = Shown {
+            window: vec![began, went_on],
+            new: vec![
+                bead(3, 2, "Not above a shop."),
+                bead(4, hours(18), "Two viewings so far."),
+                bead(5, hours(36), "Signed for the second one."),
+            ],
+        };
+        // Each joined to the one before, the first of them to the group.
+        // The first and last of the new ones lie 36 hours apart.
+        let chained = reply(
+            &shown,
+            vec![
+                json!({"id": "N1", "unsure": [], "related": [
+                    {"to": "B2", "arrow": "same-memory"}]}),
+                json!({"id": "N2", "unsure": [], "related": [
+                    {"to": "N1", "arrow": "same-memory"}]}),
+                json!({"id": "N3", "unsure": [], "related": [
+                    {"to": "N2", "arrow": "same-memory"}]}),
+            ],
+        );
+        let refused = validate(&chained.to_string(), &shown, Names::MustBeFound).unwrap_err();
+        assert_eq!(refused.faults, [Fault::Group]);
+        let told = problems(&chained, &shown);
+        assert!(
+            told.contains("N1 and N3 were written more than a day apart"),
+            "{told}"
+        );
+        // The recorded members are no part of what is refused.
+        assert!(!told.contains("B1 and"), "{told}");
     }
 }

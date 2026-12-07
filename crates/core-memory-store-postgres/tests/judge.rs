@@ -1628,6 +1628,70 @@ fn a_join_across_more_than_a_day_is_sent_back_and_nothing_of_it_stored() {
 }
 
 #[test]
+fn a_recorded_group_in_the_reply_lets_no_two_new_tellings_join_with_it() {
+    let mut w = judging("");
+    bead(
+        &mut w,
+        &said_at("1", "2026-10-01T00:00:00Z", "Recorded alpha."),
+    );
+    bead(
+        &mut w,
+        &said_at("2", "2026-10-01T00:01:00Z", "Recorded beta."),
+    );
+    let began = judge_saying(&[("Recorded beta", "Recorded alpha", "same-memory")]);
+    assert_eq!(handled(round(&mut w, &FnTransport(began))).groups, 1);
+    for (id, at, text) in [
+        ("3", "2026-10-01T00:02:00Z", "Fresh alpha."),
+        ("4", "2026-10-01T18:02:00Z", "Fresh beta."),
+        ("5", "2026-10-02T12:02:00Z", "Fresh gamma."),
+    ] {
+        bead(&mut w, &said_at(id, at, text));
+    }
+    // The judge runs the three on from the group, each within a day of
+    // the one before. Told it may not, it leaves the last one out.
+    let calls = Mutex::new(0_u32);
+    let all = judge_saying(&[
+        ("Fresh alpha", "Recorded beta", "same-memory"),
+        ("Fresh beta", "Fresh alpha", "same-memory"),
+        ("Fresh gamma", "Fresh beta", "same-memory"),
+    ]);
+    let near = judge_saying(&[
+        ("Fresh alpha", "Recorded beta", "same-memory"),
+        ("Fresh beta", "Fresh alpha", "same-memory"),
+    ]);
+    let transport = FnTransport(|request: &ModelRequest| {
+        let mut calls = calls.lock().unwrap();
+        *calls += 1;
+        if *calls == 1 {
+            all(request)
+        } else {
+            near(request)
+        }
+    });
+    let report = handled(round(&mut w, &transport));
+    assert_eq!(report.reply_faults, [Fault::Group]);
+    // The two near ones still join the group that was recorded.
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.beads WHERE kind = 'group'"),
+        1
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.edges WHERE arrow = 'consists'"),
+        4
+    );
+    assert_eq!(
+        w.count(
+            "SELECT count(*) FROM core_memory.verdicts AS v
+               JOIN core_memory.chunk_text AS e ON e.chunk_id = v.earlier_bead
+               JOIN core_memory.chunk_text AS l ON l.chunk_id = v.later_bead
+              WHERE v.arrow = 'same-memory'
+                AND e.text = 'Fresh alpha.' AND l.text = 'Fresh gamma.'"
+        ),
+        0
+    );
+}
+
+#[test]
 fn a_part_of_a_whole_is_an_edge_and_makes_no_group() {
     let mut w = judging("");
     let agenda = bead(&mut w, &said("1", 0, "Agenda: budget, hiring, offsite."));

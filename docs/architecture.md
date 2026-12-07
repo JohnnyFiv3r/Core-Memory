@@ -1279,8 +1279,8 @@ be said together, or if what it says would break a rule of the store:
   replaces and withdraws, or statements end each other in a circle;
 - its `same-memory` answers would make two recorded groups one, join
   two beads of which it says it cannot tell, name two beads of
-  different events that were written more than a day apart, or make a new
-  group that holds two such;
+  different events that were written more than a day apart, or join through
+  others two such that are in no recorded group;
 - a name link joins beads that were not compared, or a tool call, which
   has no text to copy a name from.
 
@@ -1327,9 +1327,11 @@ and two different matters with them. So the instructions now say "at one
 sitting" (rubric revision 11), and the validator holds a reply to it
 (judge validator revision 9): `same-memory` between two beads written
 more than a day apart is refused, and the repair is told to give the
-arrow instead. So is a reply that would make a new group of two such
-without naming them together, by joining them through others. Chunks of
-one event are one memory whatever their times.
+arrow instead. So is a reply that would make one memory of two such
+without naming them together, by joining them through others, where
+neither is in a recorded group: a reply that also joins a recorded group is
+held to this as any other. Chunks of one event are one memory whatever
+their times.
 
 A day is a wide margin and meant as one. In every store measured, the
 longest pause between one member of a group and the next was under an
