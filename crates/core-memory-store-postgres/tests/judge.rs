@@ -11,8 +11,8 @@ use std::sync::Mutex;
 
 use common::{CONFIG, World, behind_a_migration, kind_of};
 use core_memory_contract::{
-    BeadId, EventId, ObjectRef, RecallAnswer, RecallMatch, RecallMeaning, RecallVia, RecalledBead,
-    SourceEvent,
+    BeadId, EventId, ObjectRef, RECALL_MAX_LINKED, RecallAnswer, RecallMatch, RecallMeaning,
+    RecallVia, RecalledBead, SourceEvent,
 };
 use core_memory_core::judge::Fault;
 use core_memory_core::model::{
@@ -1161,6 +1161,57 @@ fn a_maintenance_pass_finds_the_check_an_erasure_left_owed() {
     let report = handled(round(&mut w, &FnTransport(&says)));
     assert_eq!((report.second_read, report.edges), (true, 1));
     assert!(held(&w).is_empty());
+}
+
+#[test]
+fn what_waits_takes_its_place_among_the_linked_beads_by_its_time() {
+    let mut w = judging("second_read = true\ncheck_after_ms = 3600000");
+    bead(&mut w, &said("1", 0, "Anchor: the launch is on Thursday."));
+    bead(&mut w, &said("2", 1, "It moves to Friday."));
+    bead(&mut w, &said("3", 2, "Marketing was told."));
+    let transport = FnTransport(judge_saying(&[
+        ("moves to Friday", "Anchor", "repl"),
+        ("Marketing was told", "Anchor", "see"),
+    ]));
+    assert_eq!(handled(round(&mut w, &transport)).held, 1);
+
+    let answer = recalled(&mut w, "Anchor", 1, None);
+    assert_eq!(
+        recalled_as(&answer)
+            .into_iter()
+            .map(|(text, via, ..)| (text, via))
+            .collect::<Vec<_>>(),
+        [
+            ("Anchor: the launch is on Thursday.".into(), "match".into()),
+            ("Marketing was told.".to_string(), "linked 1".to_string()),
+            ("It moves to Friday.".into(), "linked 1".into()),
+        ]
+    );
+}
+
+#[test]
+fn a_bead_that_waits_and_is_related_is_counted_once_when_it_is_left_out() {
+    // One more reply than an answer may bring in, each related to the
+    // anchor by a written arrow and by one that waits.
+    let mut w = judging("second_read = true\ncheck_after_ms = 3600000");
+    bead(&mut w, &said("anchor", 0, "Anchor statement."));
+    for n in 1..=RECALL_MAX_LINKED + 1 {
+        let reply = said(&n.to_string(), n, &format!("Reply {n}."));
+        bead(&mut w, &naming(reply, "reply_to", "anchor"));
+    }
+    let transport = FnTransport(judge_saying(&[
+        ("Reply", "Anchor", "see"),
+        ("Reply", "Anchor", "!contradicts"),
+    ]));
+    while round(&mut w, &transport) != JudgeRound::Idle {}
+
+    let answer = recalled(&mut w, "Anchor", 1, None);
+    assert_eq!(answer.beads.len(), RECALL_MAX_LINKED as usize + 1);
+    assert_eq!(
+        answer.beads[0].proposed.len(),
+        RECALL_MAX_LINKED as usize + 1
+    );
+    assert_eq!(answer.linked_omitted, 1);
 }
 
 #[test]
