@@ -564,6 +564,12 @@ says it replaced is ended without the judge, as
 [Versions of one thing](#versions-of-one-thing) says; the judge is still
 shown it, and still says how the two relate.
 
+The judge is told to end a memory only with a statement that memory can no
+longer be true beside, and one that says what became of it. Good news about
+a trouble, a milestone on the way to a goal, or a later remark that takes
+the matter as settled may make an end likely, and is to end nothing. A
+source that revises its own event is not held to this.
+
 A replacement or a withdrawal changes what a reader takes as current, so it
 is not written on one reading. Neither is a contradiction: it is shown to
 every later reading while it is open, and an edge is never deleted. Each
