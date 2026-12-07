@@ -494,8 +494,11 @@ it is 48, so that it can keep its start. A list of exactly 48 would begin
 with a different memory at every read. Instead, where no memory that may
 be shown was written after the new ones, however long after, it begins
 where the read before it began and grows, and where that would take more
-than 64 it starts again at 48. A read then often begins with the same text
-as the one before, and a provider that keeps what it was sent charges a
+than 64 it starts again at 48. It does not grow either where more
+memories follow the new ones than the engine reads to look for one, fifty
+for each of `max_window_beads`, as with a long queue still to be judged.
+Where it does keep its start, a read often begins with the same text as
+the one before, and a provider that keeps what it was sent charges a
 fraction of the price for that part: Anthropic a tenth or less when the
 next read comes within five minutes, where the engine marks the part to
 keep, and OpenAI by itself. The text can differ all the same, as where a

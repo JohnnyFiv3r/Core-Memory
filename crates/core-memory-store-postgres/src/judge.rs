@@ -578,24 +578,36 @@ fn near<C: GenericClient>(
     // source says only the day. A bead of a later time counts however far
     // off it is: `window_ms` leaves it out of the window and a source may
     // still name it, and either way these new beads arrived late.
-    let earlier = |(_, at, seq): &(Uuid, OffsetDateTime, i64)| {
-        (*at, *seq) < (from, i64::try_from(first.seq).unwrap_or(i64::MAX))
-    };
-    // With nothing of a later time, `between` holds beads of the first new
-    // one's time alone, latest arrival first: where it was cut off, what
-    // was left out arrived before what was kept.
-    let runs_on = after.is_empty()
+    //
+    // Only a bead that may be shown counts, and no more than `scan` are
+    // read to find one. Where more than that stand after the first new
+    // bead, such as a queue of beads still to be judged, one beyond them
+    // would go unseen, so nothing says these are the latest.
+    let first_seq = i64::try_from(first.seq).unwrap_or(i64::MAX);
+    let standing_after: i64 = tx
+        .query_one(
+            "SELECT pg_catalog.count(*)
+               FROM (SELECT 1
+                       FROM core_memory.beads AS b
+                      WHERE b.workspace_id = $1 AND (b.time_at, b.seq) > ($2, $3)
+                      LIMIT $4) AS b",
+            &[&request.workspace, &from, &first_seq, &(scan + 1)],
+        )
+        .map_err(backend)?
+        .get(0);
+    // Latest first, so that all of those are among what is read.
+    let runs_on = standing_after <= scan
         && stretch(
             tx,
-            &format!("b.time_at > {LOW} AND b.time_at <= {HIGH}"),
-            "b.time_at, b.seq",
-            "b.time_at, b.seq",
+            &format!("b.time_at >= {LOW} AND b.time_at <= {HIGH}"),
+            "b.time_at DESC, b.seq DESC",
+            "b.time_at DESC, b.seq DESC",
             Some(from),
             None,
             1,
         )?
-        .is_empty()
-        && between.iter().all(earlier);
+        .iter()
+        .all(|(_, at, seq)| (*at, *seq) < (from, first_seq));
     if !runs_on {
         between.truncate(max_beads as usize);
     }

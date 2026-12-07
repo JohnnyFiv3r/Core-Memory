@@ -1175,6 +1175,10 @@ read a window runs on from is looked for among the workspace's last eight
 judge reads. A statement that arrives late, written before beads already
 judged, has none, however much later those were written and whether or not
 `window_ms` leaves them out: its window is the nearest on both sides of it.
+Finding that no such bead stands after it reads no further than the window's
+own search does, fifty beads for each of `max_window_beads`. Where more
+than that stand after the first new one, as when that many are queued to be
+judged, the window does not grow.
 
 Each bead is decided on its own: it is shown only while its scope is active
 and has granted the judge's destination. The permit locks the workspace,

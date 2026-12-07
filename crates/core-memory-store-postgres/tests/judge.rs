@@ -2599,6 +2599,61 @@ fn a_late_arrival_keeps_no_start_where_what_is_later_lies_beyond_window_ms() {
 }
 
 #[test]
+fn a_window_keeps_no_start_where_more_is_queued_than_is_read_to_find_what_is_later() {
+    // Later statements wait to be judged between the one being read and
+    // two that already were. Enough of them, and the bounded lookup never
+    // reaches those two: it cannot say the new one is the latest. With a
+    // few waiting and nothing judged after them, it can.
+    for (judged_later, queued, names, window) in [
+        (true, 299, false, (1, 6)),
+        (true, 300, false, (1, 6)),
+        (true, 300, true, (2, 6)),
+        (false, 3, false, (0, 7)),
+    ] {
+        let mut w = judging(
+            "max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0\nwindow_ms = 1200000",
+        );
+        let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+        let transport = FnTransport(|request: &ModelRequest| {
+            requests.lock().unwrap().push(request.clone());
+            nothing(request)
+        });
+        if judged_later {
+            for (id, at) in [("neighbor", "13:59"), ("anchor", "14:00")] {
+                let at = format!("2026-07-14T{at}:00Z");
+                bead(&mut w, &said_at(id, &at, "Statement 99."));
+                handled(round(&mut w, &transport));
+            }
+        }
+        for n in 0..7u32 {
+            let at = format!("2026-07-14T12:0{n}:00Z");
+            let event = said_at(&format!("m{n}"), &at, &format!("Statement {n}."));
+            bead(&mut w, &event);
+            handled(round(&mut w, &transport));
+        }
+        let mut seventh = said_at("m7", "2026-07-14T12:07:00Z", "Statement 7.");
+        if names {
+            seventh = naming(seventh, "reply_to", "anchor");
+        }
+        bead(&mut w, &seventh);
+        for n in 0..queued {
+            let id = format!("queued{n}");
+            bead(
+                &mut w,
+                &said_at(&id, "2026-07-14T13:00:00Z", "Statement 500."),
+            );
+        }
+        let before = requests.lock().unwrap().len();
+        handled(round(&mut w, &transport));
+        assert_eq!(
+            windows(&requests, before),
+            [window],
+            "{queued} queued, names: {names}"
+        );
+    }
+}
+
+#[test]
 fn a_window_starts_again_when_the_bead_the_last_one_opened_with_has_no_room() {
     let mut w = judging("max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0");
     let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
