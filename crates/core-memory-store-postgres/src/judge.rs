@@ -318,6 +318,19 @@ const NAMED_PER_BEAD: usize = 4;
 /// may show. A window with no limit in time is found among these.
 const SCAN_PER_SHOWN: u32 = 50;
 
+/// How many beads of workspace `$1` stand after time `$2` and number `$3`,
+/// counted no further than `$4`.
+///
+/// The order is what bounds the read. It has PostgreSQL start at that place
+/// in `beads_window_idx` and stop at `$4`; without it the table may be
+/// walked from its beginning, past every older bead.
+pub(crate) const STANDING_AFTER: &str = "SELECT pg_catalog.count(*)
+       FROM (SELECT 1
+               FROM core_memory.beads AS b
+              WHERE b.workspace_id = $1 AND (b.time_at, b.seq) > ($2, $3)
+              ORDER BY b.time_at, b.seq
+              LIMIT $4) AS b";
+
 /// The beads near the new ones that a judge may be shown, most wanted
 /// first: the beads of open disputes, then the beads of the events the new
 /// beads' sources name, then by distance in time.
@@ -586,11 +599,7 @@ fn near<C: GenericClient>(
     let first_seq = i64::try_from(first.seq).unwrap_or(i64::MAX);
     let standing_after: i64 = tx
         .query_one(
-            "SELECT pg_catalog.count(*)
-               FROM (SELECT 1
-                       FROM core_memory.beads AS b
-                      WHERE b.workspace_id = $1 AND (b.time_at, b.seq) > ($2, $3)
-                      LIMIT $4) AS b",
+            STANDING_AFTER,
             &[&request.workspace, &from, &first_seq, &(scan + 1)],
         )
         .map_err(backend)?

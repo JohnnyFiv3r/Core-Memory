@@ -8,6 +8,7 @@
 mod common;
 
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use common::{CONFIG, World, behind_a_migration, kind_of};
 use core_memory_contract::{BeadId, EventId, ObjectRef, SourceEvent};
@@ -21,7 +22,7 @@ use core_memory_core::store::{
     WindowOf, Withheld,
 };
 use core_memory_core::{Clock, JudgeReport, JudgeRound};
-use core_memory_store_postgres::testing::unique_name;
+use core_memory_store_postgres::testing::{STANDING_AFTER_SQL, unique_name};
 use core_memory_store_postgres::{ConnectConfig, PostgresStore, QueuedReads};
 use serde_json::{Value, json};
 
@@ -2649,6 +2650,47 @@ fn a_window_keeps_no_start_where_more_is_queued_than_is_read_to_find_what_is_lat
             windows(&requests, before),
             [window],
             "{queued} queued, names: {names}"
+        );
+    }
+}
+
+#[test]
+fn what_is_later_is_looked_for_from_the_new_bead_and_no_further_than_asked() {
+    // Counted no further than a number is not the same as read no further:
+    // a walk of the table passes over every older bead on its way.
+    let mut w = World::new();
+    for n in 0..1000u32 {
+        bead(&mut w, &said(&format!("m{n}"), n / 60, "Statement."));
+    }
+    let mut client = w.db.connect();
+    for place in [500i64, 999] {
+        let row = client
+            .query_one(
+                "SELECT time_at, seq FROM core_memory.beads
+                  ORDER BY time_at, seq OFFSET $1 LIMIT 1",
+                &[&place],
+            )
+            .unwrap();
+        let (at, seq): (SystemTime, i64) = (row.get(0), row.get(1));
+        client.batch_execute("SET ROLE core_memory_engine").unwrap();
+        let plan: Vec<String> = client
+            .query(
+                &format!("EXPLAIN (COSTS OFF) {STANDING_AFTER_SQL}"),
+                &[&"w1", &at, &seq, &301i64],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        client.batch_execute("RESET ROLE").unwrap();
+        let plan = plan.join("\n");
+        // In the index's order, from the new bead on: nothing is read to
+        // be passed over or sorted.
+        assert!(
+            plan.contains("Index Only Scan using beads_window_idx")
+                && !plan.contains("Sort")
+                && !plan.contains("Seq Scan"),
+            "bead {place}:\n{plan}"
         );
     }
 }
