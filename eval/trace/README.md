@@ -135,7 +135,8 @@ The search is a standard word ranking (BM25, with light stemming) computed
 from the export's own text, with the starting statement's whole text as the
 query. To measure against a real search, by meaning included, give its
 results with `--hits`: for each starting statement, the `external_id`s a
-search for its text returned, best first.
+search for its text returned, best first. An ID listed twice counts once,
+at its first place.
 
 ```json
 {"msg-311": ["msg-300", "msg-104"], "msg-104": ["msg-12"]}
@@ -181,8 +182,10 @@ it would write:
 What is searched is the export's statements more than a window before the
 new one, with those of every `--also` file: events, as `core-memory ingest`
 takes them, of material that has nothing to do with the export, to stand
-for a store of real size. An arrow to one of those is a wrong arrow, and so
-is one to a control's earlier statement.
+for a store of real size. Text, JSON and tool calls are all searched, and a
+line that lacks a field an event must have stops the run. An arrow to one of
+those events is a wrong arrow, and so is one to a control's earlier
+statement.
 
 With an Anthropic API key in `CORE_MEMORY_ANTHROPIC_KEY` and the SDK
 installed (`pip install anthropic`), on the working log with the hard cases
@@ -259,8 +262,10 @@ python3 -I eval/trace/test_explore.py     # its own checks, with a scripted judg
   counted only where a history names it, and the [hard cases](../adversarial/)
   score it case by case.
 - **The judge that searches is a script, not the engine.** The engine's
-  judge makes one call and is shown what code chose, by time and by what a
-  source names. Nothing in the engine searches for it or lets it search.
+  judge is shown what code chose, by time, by open disputes and by what a
+  source names. It may be called more than once for a statement, to repair
+  a reply that broke the rules or to check an arrow before it is written.
+  Nothing in the engine searches for it or lets it search.
 - **It is tried only where a pair says to look.** The statements explored
   are the later ones of far pairs and far controls. What a searching judge
   would write for the many statements with nothing behind them, and what

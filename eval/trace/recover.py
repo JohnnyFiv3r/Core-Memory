@@ -51,7 +51,8 @@ and the report counts where it does.
 
 --hits replaces the search with a real one. It maps a statement's
 `external_id` to the IDs a search for that statement's text returned, best
-first: {"D5:4": ["D3:1", "D4:9"]}. Without it the search is a standard word
+first: {"D5:4": ["D3:1", "D4:9"]}. An ID listed twice counts once, at its
+first place. Without --hits the search is a standard word
 ranking (BM25, with light stemming) over the export's own text.
 """
 
@@ -447,6 +448,21 @@ def report(store, pairs, whole, hits, budgets, bands, scope):
     return "\n".join(w)
 
 
+def read_hits(path):
+    """The ranking of --hits. A statement listed twice takes one place, its
+    first: a search of chunks returns a long message once for each."""
+    with open(path, encoding="utf-8") as f:
+        try:
+            given = json.load(f)
+        except json.JSONDecodeError:
+            given = None
+    if not isinstance(given, dict) or not all(
+            isinstance(found, list) and all(isinstance(x, str) for x in found) for found in given.values()):
+        sys.exit(f"recover.py: {path} is not a ranking: a JSON object that maps a statement's external_id to a "
+                 "list of the IDs a search returned, best first")
+    return collections.defaultdict(list, {start: list(dict.fromkeys(found)) for start, found in given.items()})
+
+
 def allowances(given):
     values = [v.strip() for v in given.split(",")]
     if not all(v.isdecimal() and int(v) > 0 for v in values):
@@ -476,10 +492,7 @@ def main():
         with open(args.pairs, encoding="utf-8") as f:
             entries = json.load(f)
     pairs, whole = spread(entries)
-    hits = None
-    if args.hits:
-        with open(args.hits, encoding="utf-8") as f:
-            hits = collections.defaultdict(list, json.load(f))
+    hits = read_hits(args.hits) if args.hits else None
     scopes = sorted({r["key"]["scope"] for r in records if r["record_kind"] == "event"})
     print("# Recovering a history\n")
     print("Search: " + ("the ranking given with --hits." if hits is not None else "a word ranking computed from the export's text.") + "\n")

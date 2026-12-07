@@ -120,6 +120,15 @@ def export(scope="demo"):
     return records
 
 
+def event(external, content, actor=None, source="notes"):
+    """A SourceEvent as `core-memory ingest` takes one."""
+    made = {"scope": "other", "source_ns": source, "external_id": external, "profile_id": "p",
+            "media_type": "text/plain", "content": content, "parser_contract_version": "1"}
+    if actor:
+        made["actor"] = {"id": actor, "kind": "human"}
+    return made
+
+
 class Ran:
     """One run: what it printed, what the judge was sent, and what --out kept."""
 
@@ -346,15 +355,15 @@ class Explore(unittest.TestCase):
 
     def test_unrelated_material_is_searched_too_and_an_arrow_to_it_is_wrong(self):
         also = [
-            {"external_id": "x1", "actor": {"id": "Zed"}, "content": {"text": "Our landlord raised the deposit again."}},
-            {"external_id": "x2", "actor": {"id": "Zed"}, "content": {"text": "   "}},
+            event("x1", {"text": "Our landlord raised the deposit again."}, "Zed"),
+            event("x2", {"text": "   "}, "Zed"),
         ]
         script = {"so that is off": [
             {"searches": [["cause-by", "landlord raised deposit"]]},
             {"answer": [["raised the deposit", "cause-by"]]},
         ]}
         ran = run(script, pairs=PLAN, also=also)
-        self.assertIn("The memory searched held 7 to 7 statements, 1 of them from --also.", ran.out)
+        self.assertIn("The memory searched held 8 to 8 statements, 2 of them from --also.", ran.out)
         first = json.loads(ran.sent("result")[0])[0]
         self.assertEqual((first["said_by"], first["text"]), ("Zed", "Our landlord raised the deposit again."))
         self.assertIn("Arrows written in all: 1. To a statement of its own history: 0. To a control: 0. "
@@ -432,11 +441,11 @@ class Explore(unittest.TestCase):
         self.assertEqual(ran.sent("result")[0], explore.NOT_AN_ARROW)
 
     def test_two_files_of_one_name_are_both_searched(self):
-        def event(source, text):
-            return [{"source_ns": source, "external_id": "x", "content": {"text": text}}]
+        def one(source, text):
+            return [event("x", {"text": text}, source=source)]
 
         script = {"so that is off": [{"searches": [["cause-by", "landlord deposit"]]}, {"answer": []}]}
-        ran = run(script, pairs=PLAN, also=event("a", "The landlord moved."), more=event("b", "A deposit was paid."))
+        ran = run(script, pairs=PLAN, also=one("a", "The landlord moved."), more=one("b", "A deposit was paid."))
         self.assertEqual(ran.returncode, 0, ran.err)
         self.assertIn("2 of them from --also.", ran.out)
         self.assertEqual(sorted(hit["text"] for hit in json.loads(ran.sent("result")[0]))[:2],
@@ -467,6 +476,55 @@ class Explore(unittest.TestCase):
         ran = run(pairs=PLAN, also=["not an event"])
         self.assertNotEqual(ran.returncode, 0)
         self.assertIn("line 1 is not an event", ran.err)
+
+    def test_a_line_that_is_not_a_whole_event_stops_it_and_says_what_is_missing(self):
+        good = event("x", {"text": "Fine."})
+        call = {"tool": "log", "input": {}, "output": "ok"}
+        for bad, missing in (
+            ({}, "scope"),
+            ({**good, "external_id": 7}, "external_id"),
+            ({**good, "content": {}}, "content"),
+            ({**good, "content": {"text": 5}}, "content"),
+            ({**good, "content": {"tool_call": {**call, "output": None}}}, "content"),
+            ({**good, "actor": "Zed"}, "actor"),
+        ):
+            ran = run(pairs=PLAN, also=[good, bad])
+            self.assertNotEqual(ran.returncode, 0, bad)
+            self.assertIn("extra.jsonl, line 2 is not an event", ran.err, bad)
+            self.assertIn(f": {missing}", ran.err, bad)
+
+    def test_json_content_and_tool_calls_are_searched_as_the_store_holds_them(self):
+        also = [
+            event("j", {"json": {"note": "landlord deposit", "amount": 5}}),
+            event("c", {"tool_call": {"tool": "log", "input": {"job": "landlord"}, "output": "deposit paid"}}),
+        ]
+        script = {"so that is off": [{"searches": [["cause-by", "landlord deposit"]]}, {"answer": []}]}
+        ran = run(script, pairs=PLAN, also=also)
+        self.assertEqual(ran.returncode, 0, ran.err)
+        self.assertIn("2 of them from --also.", ran.out)
+        texts = [hit["text"] for hit in json.loads(ran.sent("result")[0])]
+        self.assertIn('{"amount":5,"note":"landlord deposit"}', texts)
+        self.assertIn('{"job":"landlord"}\ndeposit paid', texts)
+
+    def test_a_statement_of_the_export_is_never_taken_for_one_of_also(self):
+        # The export's s1 goes by the very name an --also event would get.
+        records = export()
+        for record in records:
+            if record["record_kind"] == "event" and record["event_id"] == "e-s1":
+                record["key"]["external_id"] = "also:extra.jsonl:x"
+        script = {"number 3": [
+            {"searches": [["withdraws", "copper lantern"]]},
+            {"answer": [["Copper lantern", "withdraws"]]},
+        ]}
+        ran = run(script, records=records, also=[event("x", {"text": "Copper lantern fixture."})],
+                  extra=("--window", "1"), pairs=[{"id": "plan", "earlier": "also:extra.jsonl:x", "later": "s3"}])
+        self.assertEqual(ran.returncode, 0, ran.err)
+        # s1, the one more than a window before s3, and the --also event.
+        self.assertIn("held 2 to 2 statements, 1 of them from --also.", ran.out)
+        self.assertIn("We will rent the hall", ran.sent("user")[0])
+        self.assertNotIn("Copper lantern", ran.sent("user")[0])
+        self.assertIn("To a statement of its own history: 0. To a control: 0. To a statement of --also: 1.", ran.out)
+        self.assertEqual(table(ran.out, "statements explored")[-1], ["was given an arrow by the judge", "0"])
 
     def test_a_history_that_undoes_nothing_gives_no_count_of_it(self):
         self.assertNotIn("Undone statements", run().out)

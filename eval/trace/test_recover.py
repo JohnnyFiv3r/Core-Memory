@@ -162,6 +162,19 @@ class Recover(unittest.TestCase):
         self.assertIn("Search: the ranking given with --hits.", done.stdout)
         self.assertEqual(table(done.stdout, "Looking back")[0], ["3", "1", "0", "1", "0", "1"])
 
+    def test_a_statement_a_search_returns_twice_takes_one_place(self):
+        done = run(export(), pairs=PLAN, hits={"s12": ["s2", "s2", "s1"]}, extra=["--budgets", "1,2"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual([row[1] for row in table(done.stdout, "Looking back")[:2]], ["0", "1"])
+        self.assertIn("search 2", done.stdout)
+
+    def test_a_ranking_of_the_wrong_shape_is_not_scored(self):
+        for hits in ({"s12": "s1"}, {"s12": [1]}, {"s12": None}, ["s1"]):
+            done = run(export(), pairs=PLAN, hits=hits)
+            self.assertNotEqual(done.returncode, 0, hits)
+            self.assertIn("is not a ranking", done.stderr, hits)
+            self.assertEqual(done.stdout, "", hits)
+
     def test_pairs_are_taken_from_the_hard_cases(self):
         cases = """
 [[thread]]

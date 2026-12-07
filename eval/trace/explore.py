@@ -35,7 +35,9 @@ subject gets no arrow.
 What is searched is the export's statements that lie more than the window
 before the new one, with those of every --also file: SourceEvents as
 `core-memory ingest` takes them, of material that has nothing to do with
-the export, to stand for a store of real size. The search is recover.py's
+the export, to stand for a store of real size. Text, JSON and tool calls
+are all searched, and a line that lacks a field an event must have stops
+the run. The search is recover.py's
 word ranking. Each statement is shown under an ID that says nothing of
 where it came from.
 
@@ -295,9 +297,42 @@ def explore(driver, memory, shown_text, speaker, user, searches, results):
             "dropped": dropped, "reply": text, **tokens}
 
 
-def also_statements(paths):
+def event_text(event):
+    """The text the store would hold of an event, and who said it. Raises
+    ValueError, naming the field, where it is not an event."""
+    if not isinstance(event, dict):
+        raise ValueError("not an object")
+    for field in ("scope", "source_ns", "external_id", "profile_id", "media_type", "parser_contract_version"):
+        if not isinstance(event.get(field), str) or not event[field]:
+            raise ValueError(field)
+    actor = event.get("actor")
+    if actor is not None and not (isinstance(actor, dict) and isinstance(actor.get("id"), str)):
+        raise ValueError("actor")
+
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+    content = event.get("content")
+    kind = next(iter(content)) if isinstance(content, dict) and len(content) == 1 else None
+    said = None
+    if kind == "text":
+        said = content["text"]
+    elif kind == "json":
+        said = canonical(content["json"])
+    elif kind == "tool_call":
+        call = content["tool_call"]
+        if (isinstance(call, dict) and isinstance(call.get("tool"), str) and "input" in call
+                and isinstance(call.get("output"), str)):
+            said = canonical(call["input"]) + "\n" + call["output"]
+    if not isinstance(said, str):
+        raise ValueError("content")
+    return said, (actor or {}).get("id") or "someone"
+
+
+def also_statements(paths, taken):
     """The text and speaker of every event of the --also files, by a name
-    of its file and ID, numbered where several events would share one."""
+    of its file and ID, numbered where that name is another event's, or one
+    of `taken`: the names the export's statements go by."""
     text, who = {}, {}
     for path in paths:
         with open(path, encoding="utf-8") as f:
@@ -306,19 +341,18 @@ def also_statements(paths):
                     continue
                 try:
                     event = json.loads(line)
-                except json.JSONDecodeError:
-                    event = None
-                if not isinstance(event, dict):
-                    sys.exit(f"explore.py: {path}, line {number} is not an event, as `core-memory ingest` takes them")
-                said = ((event.get("content") or {}).get("text") or "").strip()
-                if said:
-                    name = key = f"also:{Path(path).name}:{event.get('external_id')}"
-                    copy = 1
-                    while key in text:
-                        copy += 1
-                        key = f"{name}#{copy}"
-                    text[key] = said
-                    who[key] = (event.get("actor") or {}).get("id") or "someone"
+                    said, by = event_text(event)
+                except ValueError as problem:
+                    why = "not JSON" if isinstance(problem, json.JSONDecodeError) else problem
+                    sys.exit(f"explore.py: {path}, line {number} is not an event, as `core-memory ingest` "
+                             f"takes them: {why}")
+                name = key = f"also:{Path(path).name}:{event['external_id']}"
+                copy = 1
+                while key in text or key in taken:
+                    copy += 1
+                    key = f"{name}#{copy}"
+                text[key] = said
+                who[key] = by
     return text, who
 
 
@@ -500,8 +534,9 @@ def main():
     else:
         made = Anthropic
     driver = made(args.model, args.effort)
-    also_text, also_who = also_statements(args.also)
     scopes = sorted({r["key"]["scope"] for r in records if r["record_kind"] == "event"})
+    own = {name for scope in scopes for name in recover.Store(records, scope).ids}
+    also_text, also_who = also_statements(args.also, own)
     print("# A judge that searches\n")
     print(f"Model {args.model}" + (f", through {Path(args.driver).name}" if args.driver else "")
           + f". Up to {args.searches} searches of {args.results} statements for each new statement. A judge's "
