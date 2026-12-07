@@ -845,17 +845,15 @@ impl std::fmt::Debug for JudgePermitRequest<'_> {
     }
 }
 
-/// A search for what the new beads of a read may be about, further back
-/// than its window.
+/// A search for what the new beads of a read may be about, among what
+/// came before the first of them. The window is chosen later, by the
+/// permit, which passes over what it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JudgeFind<'a> {
     pub workspace: &'a str,
     pub new: &'a [BeadId],
     /// Only scopes that have granted it are searched.
     pub destination: &'a str,
-    /// The nearest this many beads before the new ones are shown by time,
-    /// so only beads further back are looked for.
-    pub beyond: u32,
     /// No further back than this from the new beads, where it is set.
     pub within_ms: Option<u64>,
     /// How many to offer for each new bead.

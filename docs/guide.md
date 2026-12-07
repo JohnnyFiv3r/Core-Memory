@@ -515,8 +515,8 @@ Nearness in time is not always what matters. A statement that changes a
 decision from another session is read without that decision once more than
 a list's worth of memories lie between, so the two are never related and
 the old decision is never marked as over. With `max_found_beads` set, the
-engine searches further back than the list reaches, for each new memory,
-for memories that hold its words, and shows the judge the best of them, up
+engine searches the earlier memories the list does not hold, for each new
+memory, for ones that hold its words, and shows the judge the best of them, up
 to that many in all, in a list of their own after the others. They never
 take the place of a near memory, and they add little: a dozen memories
 beside 48 or more. The judge is told that shared words are why they are

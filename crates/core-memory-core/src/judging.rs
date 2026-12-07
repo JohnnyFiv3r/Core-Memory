@@ -423,8 +423,8 @@ impl Engine {
             None => validate(reply, shown, names).map(Said::Read),
         };
         let held_beads = reading.held.map(HeldArrows::beads).unwrap_or_default();
-        // What a search finds for the new beads, further back than the
-        // window reaches. It is looked for before the permit, which holds
+        // What a search finds for the new beads among what came before
+        // them. It is looked for before the permit, which holds
         // the workspace while it decides: a search may take a while, and
         // nothing waits on it. A search that ran out of time found nothing,
         // and the read goes ahead without it.
@@ -434,12 +434,11 @@ impl Engine {
                     workspace: &reading.batch.workspace,
                     new: &new,
                     destination: &judge.destination,
-                    beyond: settings.max_window_beads,
                     within_ms: settings.window_ms,
-                    // A window can reach back past where the search
-                    // starts, and hold any of what is found there. So
-                    // each new bead is offered as many more as a window
-                    // can hold.
+                    // The window may hold any of what is found, and
+                    // which beads it holds is known only to the permit.
+                    // So each new bead is offered as many more as a
+                    // window can hold.
                     per_bead: FOUND_PER_NEW
                         + settings.max_window_beads
                         + settings.max_window_beads / SPARE_PART,

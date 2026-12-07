@@ -7,7 +7,6 @@
 //! the transaction the workspace's one writer, and decide scope by scope,
 //! under that lock, what may be read and what may be stored.
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use core_memory_contract::{
@@ -691,70 +690,84 @@ fn found_beads<C: GenericClient>(
     let per_bead = per_bead as usize;
     let new_ids: Vec<Uuid> = new.iter().map(|bead| bead.bead_id.0).collect();
     let rev = request.reader.binding_rev.as_bytes().as_slice();
-    let mut can_show: BTreeMap<Uuid, ShownBead> = BTreeMap::new();
-    let mut best: Vec<Vec<Uuid>> = Vec::with_capacity(offered.len());
-    for offer in offered {
-        let mut taken = Vec::with_capacity(per_bead);
-        // A few at a time: an offer is long so that it can be passed down,
-        // and the text of what is never reached is not read.
-        for some in offer.chunks(per_bead) {
-            if taken.len() >= per_bead {
-                break;
-            }
-            let some = some.to_vec();
-            let unread: BTreeSet<Uuid> = tx
-                .query(
-                    &format!(
-                        "SELECT b.bead_id FROM unnest($1::uuid[]) AS b (bead_id) WHERE {}",
-                        unread_with("$2", "$3")
-                    ),
-                    &[&some, &new_ids, &rev],
-                )
-                .map_err(backend)?
-                .iter()
-                .map(|row| row.get(0))
-                .collect();
-            let mut loaded = load_beads(tx, request.workspace, request.destination, &some)?;
-            for id in some {
-                if taken.len() >= per_bead || taken.contains(&id) {
-                    continue;
-                }
-                if let Entry::Vacant(slot) = can_show.entry(id) {
-                    let Some(Loaded {
-                        withheld: None,
-                        pending: false,
-                        shown: Some(bead),
-                    }) = loaded.remove(&id)
-                    else {
-                        continue;
-                    };
-                    let earlier = (bead.time_at, bead.seq) < (first.time_at, first.seq);
-                    let in_reach = since.is_none_or(|since| bead.time_at.0 >= since);
-                    if !(earlier && in_reach && unread.contains(&id)) {
-                        continue;
-                    }
-                    slot.insert(bead);
-                }
-                taken.push(id);
-            }
-        }
-        best.push(taken);
-    }
-    let (mut found, mut bytes) = (Vec::new(), 0u64);
-    for place in 0..per_bead {
-        for id in best.iter().filter_map(|taken| taken.get(place)) {
+    // What has been read of the offers: `None` for a bead that may not be
+    // shown, or that has been taken.
+    let mut read: BTreeMap<Uuid, Option<ShownBead>> = BTreeMap::new();
+    // How far down each offer has been looked, and what was taken for it.
+    let mut next = vec![0usize; offered.len()];
+    let mut taken: Vec<Vec<Uuid>> = vec![Vec::new(); offered.len()];
+    let (mut found, mut bytes) = (Vec::<ShownBead>::new(), 0u64);
+    // The best of each first, then the second of each.
+    for _ in 0..per_bead {
+        for (place, offer) in offered.iter().enumerate() {
             if found.len() >= most as usize {
                 return Ok(found);
             }
-            // One already shown for another new bead is gone from the map.
-            // One too long for the room that is left is passed over, and a
-            // shorter one after it may still fit.
-            let fits = can_show
-                .get(id)
-                .is_some_and(|bead| bytes.saturating_add(bead.content.bytes()) <= room);
-            if fits && let Some(bead) = can_show.remove(id) {
-                bytes += bead.content.bytes();
-                found.push(bead);
+            while let Some(&id) = offer.get(next[place]) {
+                if !read.contains_key(&id) {
+                    // A few at a time: an offer is long so that it can be
+                    // passed down, and the text of what is never reached
+                    // is not read.
+                    let some: Vec<Uuid> = offer[next[place]..]
+                        .iter()
+                        .take(per_bead)
+                        .copied()
+                        .filter(|id| !read.contains_key(id))
+                        .collect();
+                    let unread: BTreeSet<Uuid> = tx
+                        .query(
+                            &format!(
+                                "SELECT b.bead_id FROM unnest($1::uuid[]) AS b (bead_id) WHERE {}",
+                                unread_with("$2", "$3")
+                            ),
+                            &[&some, &new_ids, &rev],
+                        )
+                        .map_err(backend)?
+                        .iter()
+                        .map(|row| row.get(0))
+                        .collect();
+                    let mut loaded = load_beads(tx, request.workspace, request.destination, &some)?;
+                    for id in some {
+                        let bead = match loaded.remove(&id) {
+                            Some(Loaded {
+                                withheld: None,
+                                pending: false,
+                                shown: Some(bead),
+                            }) => Some(bead),
+                            _ => None,
+                        };
+                        let can_show = bead.filter(|bead| {
+                            let earlier = (bead.time_at, bead.seq) < (first.time_at, first.seq);
+                            let in_reach = since.is_none_or(|since| bead.time_at.0 >= since);
+                            earlier && in_reach && unread.contains(&id)
+                        });
+                        read.insert(id, can_show);
+                    }
+                }
+                next[place] += 1;
+                if taken[place].contains(&id) {
+                    continue;
+                }
+                // One already shown for another new bead is one of this
+                // bead's own too.
+                if found.iter().any(|bead| bead.bead_id.0 == id) {
+                    taken[place].push(id);
+                    break;
+                }
+                // One too long for the room that is left is passed over,
+                // and does not take a place: the room only gets smaller.
+                let Some(slot) = read.get_mut(&id) else {
+                    continue;
+                };
+                let fits = slot
+                    .as_ref()
+                    .is_some_and(|bead| bytes.saturating_add(bead.content.bytes()) <= room);
+                if fits && let Some(bead) = slot.take() {
+                    bytes += bead.content.bytes();
+                    found.push(bead);
+                    taken[place].push(id);
+                    break;
+                }
             }
         }
     }
@@ -787,11 +800,10 @@ impl PostgresStore {
             scopes,
             texts,
             from,
-            at,
             seq,
         } = start;
         let before = Before {
-            at,
+            at: from,
             seq,
             since: find
                 .within_ms
@@ -833,10 +845,9 @@ struct SearchStart {
     scopes: Vec<String>,
     /// What each new bead is searched by, in the order of their times.
     texts: Vec<String>,
-    /// The time of the first new bead.
+    /// The time and number of the first new bead: the searches look
+    /// before it.
     from: OffsetDateTime,
-    /// The place the searches look before.
-    at: OffsetDateTime,
     seq: i64,
 }
 
@@ -891,38 +902,11 @@ fn start_of_search(
     let Some(first) = rows.first() else {
         return Ok(None);
     };
-    let (from, from_seq): (OffsetDateTime, i64) = (first.get(0), first.get(1));
-    // Where the search starts: before the `beyond` beads nearest the new
-    // ones, which a window shows. With no more than those before them there
-    // is nothing further back, and nothing is searched. Beads of every kind
-    // and state are counted, so that what is read to find the place is
-    // `beyond` rows of an index and no more. A window may then reach further
-    // back than the search starts, and the permit passes over what it
-    // already holds.
-    let (at, seq) = match find.beyond.checked_sub(1) {
-        None => (from, from_seq),
-        Some(skipped) => {
-            let last_near = tx.query_opt(
-                "SELECT b.time_at, b.seq
-                   FROM core_memory.beads AS b
-                  WHERE b.workspace_id = $1 AND (b.time_at, b.seq) < ($2, $3)
-                  ORDER BY b.time_at DESC, b.seq DESC
-                 OFFSET $4
-                  LIMIT 1",
-                &[&find.workspace, &from, &from_seq, &at_most(skipped)],
-            )?;
-            match last_near {
-                Some(row) => (row.get(0), row.get(1)),
-                None => return Ok(None),
-            }
-        }
-    };
     Ok(Some(SearchStart {
         scopes,
         texts: rows.iter().filter_map(|row| row.get(2)).collect(),
-        from,
-        at,
-        seq,
+        from: first.get(0),
+        seq: first.get(1),
     }))
 }
 

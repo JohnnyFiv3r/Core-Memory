@@ -1182,11 +1182,13 @@ words: the first 2,000 characters of a chunk, or what a model wrote of a
 tool call. It is the search by words of [recall](#recall), where a bead
 matches if it holds any of the words and the rarer the words it holds the
 better it ranks, confined to the scopes the judge may be shown and to the
-beads older than the `max_window_beads` nearest before the new ones, and
-no further back than `window_ms` where that is set. A window can reach back
-further than that: one that has kept its start, or one that passed over
-beads it could not show. So each new bead is offered its best matches, as
-many as a window can hold and two more. `max_found_beads` is nought by
+beads before the first new one, and no further back than `window_ms` where
+that is set. The window may hold any of those, and which it holds is
+decided only at the permit: beads of disputes, beads a source names and
+beads later than the new ones all take places that beads just before them
+would have had. So the search passes over none of them. Each new bead is
+offered its best matches, as many as a window can hold and two more, and
+the permit passes over those the window holds. `max_found_beads` is nought by
 default, and then no search is made. The search holds no lock on the
 workspace and writes nothing. Reading what to search by runs under the
 time one search of a recall may take, and so does each search. On a store
@@ -1201,7 +1203,8 @@ before the new beads. It is taken after the window is chosen and never in
 the place of a bead of it: the window is what it would be with no search,
 and found beads fill only what `max_window_bytes` leaves. For each new
 bead the best two of its offer that can be shown are taken, the best of
-each first, up to `max_found_beads`.
+each first, up to `max_found_beads`. One too long for the bytes that are
+left cannot be shown, and the next of the offer takes its place.
 
 The judge is shown them in a list of their own, `earlier`, after the
 others, under the handles that follow the window's, and is told why they
