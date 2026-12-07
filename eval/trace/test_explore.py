@@ -501,6 +501,35 @@ class Explore(unittest.TestCase):
             self.assertIn("extra.jsonl, line 2 is not an event", ran.err, bad)
             self.assertIn(f": {missing}", ran.err, bad)
 
+    def test_times_are_taken_and_refused_as_the_engine_does(self):
+        instant = explore.events.instant
+        # A leap second ends a month in UTC, and is the instant before it.
+        for given, same_as in (("2016-12-31T23:59:60Z", "2016-12-31T23:59:59.999999999Z"),
+                               ("2016-12-31T23:59:60.5Z", "2016-12-31T23:59:59.999999999Z"),
+                               ("2017-01-01T00:59:60+01:00", "2016-12-31T23:59:59.999999999Z"),
+                               ("0000-02-29T23:59:60Z", "0000-02-29T23:59:59.999999999Z"),
+                               ("9999-12-31T23:59:60Z", "9999-12-31T23:59:59.999999999Z"),
+                               # Any one ASCII character may stand between date and time.
+                               ("2016-12-31_23:59:59Z", "2016-12-31T23:59:59Z")):
+            self.assertEqual(instant(given), instant(same_as), given)
+        for refused in ("2016-12-30T23:59:60Z", "2016-12-31T22:59:60Z", "2016-12-31T23:59:60+01:00",
+                        "2016-12-31T23:59:61Z", "2016-12-31\u00e923:59:59Z", "2016-12-3123:59:59Z"):
+            with self.assertRaises(explore.events.Refused, msg=refused):
+                instant(refused)
+
+    def test_an_also_event_at_a_leap_second_is_searched(self):
+        also = [{**event("leap", {"text": "Invoice at the harbor."}),
+                 "occurred_at": {"at": "2016-12-31T23:59:60Z", "precision": "second"}}]
+        ran = run(pairs=PLAN, also=also)
+        self.assertEqual(ran.returncode, 0, ran.err)
+        self.assertIn("1 of them from --also.", ran.out)
+
+    def test_an_export_from_year_0000_is_explored(self):
+        records = export()
+        records[0]["time_at"] = "0000-01-02T12:00:00Z"
+        ran = run(records=records, pairs=PLAN)
+        self.assertEqual(ran.returncode, 0, ran.err)
+
     def test_json_is_written_as_the_store_writes_it(self):
         # RFC 8785, as `core-memory ingest` stored these.
         for given, stored in (("0.00001", "0.00001"), ("1e-7", "1e-7"), ("1.0", "1"), ("-0.0", "0"),

@@ -58,12 +58,26 @@ ranking (BM25, with light stemming) over the export's own text.
 
 import argparse
 import collections
-import datetime
+import importlib.util
 import json
 import math
 import re
 import sys
 import tomllib
+from pathlib import Path
+
+
+def load_beside(name):
+    """A script's own directory is not on the path with `python3 -I`."""
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# For the engine's reading of a time: Python's own stops short of year 0000
+# and of nanoseconds.
+engine = load_beside("events")
 
 # An answer that says two statements are not related.
 UNRELATED = {"none", "unsure"}
@@ -115,7 +129,10 @@ class Store:
     def __init__(self, records, scope):
         events = [r for r in records if r["record_kind"] == "event" and r["key"]["scope"] == scope]
         # By the instant: as strings, "12:00:00.1Z" sorts before "12:00:00Z".
-        events.sort(key=lambda r: (datetime.datetime.fromisoformat(r["time_at"]), r["seq"]))
+        try:
+            events.sort(key=lambda r: (engine.instant(r["time_at"], "time_at"), r["seq"]))
+        except engine.Refused as why:
+            sys.exit(f"an event of scope {scope} cannot be placed in time: {why}")
         sharing = collections.Counter(r["key"]["external_id"] for r in events)
         # An external_id several events have, and the name each goes by.
         self.shared = collections.defaultdict(list)

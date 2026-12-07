@@ -292,6 +292,28 @@ not = ["ends"]
         self.assertIn("- ac: s1 and s3, 2 apart", done.stdout)
         self.assertEqual(table(done.stdout, "Looking back")[0][2], "0")
 
+    def test_every_time_an_export_can_hold_is_ordered(self):
+        # Year 0000 to 9999, and nanoseconds, which a leap second is stored
+        # with. The sequence numbers say the opposite order.
+        records = export()[:8]
+        ats = ("0000-01-02T12:00:00Z", "2016-12-31T23:59:59.999999998Z", "2016-12-31T23:59:59.999999999Z",
+               "9999-12-31T23:59:59.999Z")
+        for n, (record, at) in enumerate(zip(records[::2], ats)):
+            record["time_at"], record["seq"] = at, 9 - n
+        done = run(records, pairs=[{"id": "ad", "earlier": "s1", "later": "s4"},
+                                   {"id": "bc", "earlier": "s2", "later": "s3"}])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("- ad: s1 and s4, 3 apart", done.stdout)
+        self.assertIn("- bc: s2 and s3, 1 apart", done.stdout)
+
+    def test_a_time_that_cannot_be_read_stops_it_and_says_so(self):
+        records = export()
+        records[0]["time_at"] = "yesterday"
+        done = run(records, pairs=PLAN)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("time_at must be an RFC 3339 timestamp", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+
     def test_an_external_id_two_events_share_must_be_named_in_full(self):
         records = export(arrows=[("s12", "s1")])
         for record in records:

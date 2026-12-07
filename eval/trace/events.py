@@ -2,7 +2,7 @@
 store would hold of it. explore.py searches that text, so it has to be the
 store's to the byte, and an event ingest would refuse must not be searched.
 
-This follows `core-memory-contract` (event.rs, json.rs) and the content
+This follows `core-memory-contract` (event.rs, json.rs, timestamp.rs) and the content
 rules of `core-memory-core` (content.rs). What depends on the config is not
 checked: whether the profile exists, which content it takes and how large an
 event may be.
@@ -136,7 +136,10 @@ def whole(low, high):
     return check
 
 
-RFC3339 = re.compile(r"(\d{4})-(\d\d)-(\d\d)[Tt ](\d\d):(\d\d):(\d\d)(?:\.(\d+))?(?:[Zz]|([+-])(\d\d):(\d\d))", re.ASCII)
+# The engine takes any one ASCII character between the date and the time.
+RFC3339 = re.compile(
+    r"(\d{4})-(\d\d)-(\d\d)[\x00-\x7f](\d\d):(\d\d):(\d\d)(?:\.(\d+))?(?:[Zz]|([+-])(\d\d):(\d\d))", re.ASCII
+)
 
 
 def instant(value, field="timestamp"):
@@ -146,15 +149,25 @@ def instant(value, field="timestamp"):
     if m:
         year, month, day, hour, minute, second = map(int, m.groups()[:6])
         ahead, behind = int(m[9] or 0), int(m[10] or 0)
+        fraction = (m[7] or "").ljust(9, "0")[:9]
+        # A leap second is taken as the nanosecond before it.
+        leap = second == 60
+        if leap:
+            second, fraction = 59, "999999999"
         if (1 <= month <= 12 and 1 <= day <= calendar.monthrange(year or 4, month)[1] and hour < 24
                 and minute < 60 and second < 60 and ahead < 24 and behind < 60):
             days = datetime.date(year or 400, month, day).toordinal() - (0 if year else 146097)
             offset = (ahead * 3600 + behind * 60) * (-1 if m[8] == "-" else 1)
             seconds = days * 86400 + hour * 3600 + minute * 60 + second - offset
+            # It can only end a month in UTC. The calendar repeats every
+            # 146097 days, which keeps the day after in Python's range.
+            if leap and not (seconds % 86400 == 86399
+                             and datetime.date.fromordinal(seconds // 86400 % 146097 + 1).day == 1):
+                refuse(field, "must be an RFC 3339 timestamp")
             # In UTC the instant has to fall in years 0000 to 9999.
             if not -365 * 86400 <= seconds < (datetime.date.max.toordinal() + 1) * 86400:
                 refuse(field, "falls outside years 0000 to 9999")
-            return seconds, (m[7] or "").ljust(9, "0")[:9]
+            return seconds, fraction
     refuse(field, "must be an RFC 3339 timestamp")
 
 
