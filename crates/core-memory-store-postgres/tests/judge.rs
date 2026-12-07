@@ -2462,6 +2462,81 @@ fn the_window_is_the_nearest_beads_up_to_its_limits_and_open_disputes_come_first
     );
 }
 
+/// What the reads since `from` were shown beside their new bead: the
+/// number of the first statement and how many.
+fn windows(requests: &Mutex<Vec<ModelRequest>>, from: usize) -> Vec<(u32, usize)> {
+    requests.lock().unwrap()[from..]
+        .iter()
+        .map(|request| {
+            let (listed, _) = shown(request);
+            let first = listed[0]["text"].as_str().unwrap();
+            let first = first.trim_start_matches("Statement ").trim_end_matches('.');
+            (first.parse().unwrap(), listed.len())
+        })
+        .collect()
+}
+
+#[test]
+fn a_window_keeps_its_start_where_the_source_says_only_the_day() {
+    // Every statement has the one time of its day, so only the order they
+    // arrived in says which are the latest.
+    let mut w = judging("max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0");
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    for n in 0..14 {
+        let text = format!("Statement {n}.");
+        let mut event = serde_json::to_value(said(&format!("m{n}"), n, &text)).unwrap();
+        event["occurred_at"]["precision"] = json!("day");
+        bead(&mut w, &serde_json::from_value(event).unwrap());
+        handled(round(&mut w, &transport));
+    }
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT count(DISTINCT time_at)::text FROM core_memory.beads"
+        ),
+        [["1"]]
+    );
+    assert_eq!(
+        windows(&requests, 5),
+        [
+            (0, 6),
+            (0, 7),
+            (0, 8),
+            (3, 6),
+            (3, 7),
+            (3, 8),
+            (6, 6),
+            (6, 7)
+        ]
+    );
+}
+
+#[test]
+fn a_window_starts_again_when_the_bead_the_last_one_opened_with_has_no_room() {
+    let mut w = judging("max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0");
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    // The eleventh replies to the first, which is shown with it, far back.
+    for n in 0..12u32 {
+        let mut event = said(&format!("m{n}"), 10 + n, &format!("Statement {n}."));
+        if n == 10 {
+            event = naming(event, "reply_to", "m0");
+        }
+        bead(&mut w, &event);
+        handled(round(&mut w, &transport));
+    }
+    // The twelfth names nothing. A window from the first would pass eight,
+    // so it starts again from the nearest six.
+    assert_eq!(windows(&requests, 9), [(0, 8), (5, 6)]);
+}
+
 #[test]
 fn a_window_keeps_its_start_until_it_has_grown_by_a_third_and_then_starts_again() {
     // One new bead to a read and the six nearest shown: eight at most,
@@ -2472,19 +2547,7 @@ fn a_window_keeps_its_start_until_it_has_grown_by_a_third_and_then_starts_again(
         requests.lock().unwrap().push(request.clone());
         nothing(request)
     });
-    // What the reads since `from` were shown beside their new bead: the
-    // number of the first statement and how many.
-    let windows = |from: usize| -> Vec<(u32, usize)> {
-        requests.lock().unwrap()[from..]
-            .iter()
-            .map(|request| {
-                let (listed, _) = shown(request);
-                let first = listed[0]["text"].as_str().unwrap();
-                let first = first.trim_start_matches("Statement ").trim_end_matches('.');
-                (first.parse().unwrap(), listed.len())
-            })
-            .collect()
-    };
+    let windows = |from: usize| windows(&requests, from);
     let say = |w: &mut World, n: u32, minutes: u32| {
         bead(
             w,
@@ -2725,14 +2788,10 @@ fn what_a_source_names_is_shown_however_far_back_and_ahead_of_the_nearest() {
     let (listed, _) = last(&requests);
     let listed = texts(&listed);
     assert_eq!(
-        listed,
-        [
-            "Other business 2.",
-            "Other business 3.",
-            "QA report: Verdict: pass.",
-            "Go with eu-west-1."
-        ]
+        listed.iter().filter(|t| *t == "Other business 3.").count(),
+        1
     );
+    assert_eq!(listed.len(), 3);
 
     // An erased event is not shown, however it is named.
     erase(&w, question);

@@ -501,11 +501,11 @@ fn near<C: GenericClient>(
                    low: Option<OffsetDateTime>,
                    high: Option<OffsetDateTime>,
                    most: u32|
-     -> Result<Vec<(Uuid, OffsetDateTime)>, StoreError> {
+     -> Result<Vec<(Uuid, OffsetDateTime, i64)>, StoreError> {
         let rows = tx
             .query(
                 &format!(
-                    "SELECT b.bead_id, b.time_at
+                    "SELECT b.bead_id, b.time_at, b.seq
                        FROM (SELECT b.*
                                FROM core_memory.beads AS b
                               WHERE b.workspace_id = $1 AND {range}
@@ -543,20 +543,25 @@ fn near<C: GenericClient>(
                 ],
             )
             .map_err(backend)?;
-        Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+        Ok(rows
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect())
     };
     // A side with no limit is open: `NULL` stands for the end of time on
     // that side, and the index still leads the read from the other.
     const LOW: &str = "coalesce($2::timestamptz, '-infinity')";
     const HIGH: &str = "coalesce($3::timestamptz, 'infinity')";
-    let between = stretch(
+    // The most beads a window that keeps its start may hold.
+    let room = max_beads.saturating_add(spare_beads);
+    let mut between = stretch(
         tx,
         &format!("b.time_at >= {LOW} AND b.time_at <= {HIGH}"),
         "b.time_at DESC, b.seq DESC",
         "b.seq DESC",
         Some(from),
         Some(to),
-        max_beads,
+        room,
     )?;
     let after = stretch(
         tx,
@@ -567,12 +572,21 @@ fn near<C: GenericClient>(
         within_ms.map(|within_ms| moved(to, within_ms, true)),
         max_beads,
     )?;
-    // With nothing between the new beads and nothing after them, they are
-    // the latest there is to show, and the read runs on from the one
-    // before it. Then the beads before them are read as far as a window
-    // that keeps its start may reach, and one more: the first it may not.
-    let runs_on = between.is_empty() && after.is_empty();
-    let room = max_beads.saturating_add(spare_beads);
+    // Where no bead stands after the first new one, the new beads are the
+    // latest there are to show, and the read runs on from the one before
+    // it. Beads of one time stand in the order they arrived, as where a
+    // source says only the day. `between` comes latest arrival first, so
+    // where it was cut off, a later bead of another time may have been
+    // left out of it.
+    let earlier = |(_, at, seq): &(Uuid, OffsetDateTime, i64)| {
+        (*at, *seq) < (from, i64::try_from(first.seq).unwrap_or(i64::MAX))
+    };
+    let runs_on = after.is_empty()
+        && between.iter().all(earlier)
+        && (from == to || between.len() < room as usize);
+    if !runs_on {
+        between.truncate(max_beads as usize);
+    }
     let before = stretch(
         tx,
         &format!("b.time_at >= {LOW} AND b.time_at < {HIGH}"),
@@ -580,27 +594,23 @@ fn near<C: GenericClient>(
         "b.time_at DESC, b.seq DESC",
         within_ms.map(|within_ms| moved(from, within_ms, false)),
         Some(from),
-        if runs_on {
-            room.saturating_add(1)
-        } else {
-            max_beads
-        },
+        if runs_on { room } else { max_beads },
     )?;
-    for (id, _) in between {
+    let by_time = wanted.len();
+    for (id, _, _) in between {
         want(&mut wanted, id);
     }
-    let by_time = wanted.len();
     let (mut before, mut after) = (before.into_iter().peekable(), after.into_iter().peekable());
     loop {
         let next = match (before.peek(), after.peek()) {
-            (Some((_, earlier)), Some((_, later))) if from - *earlier <= *later - to => {
+            (Some((_, earlier, _)), Some((_, later, _))) if from - *earlier <= *later - to => {
                 before.next()
             }
             (Some(_), None) => before.next(),
             (_, Some(_)) => after.next(),
             (None, None) => break,
         };
-        if let Some((id, _)) = next {
+        if let Some((id, _, _)) = next {
             want(&mut wanted, id);
         }
     }
@@ -620,13 +630,15 @@ fn near<C: GenericClient>(
 const READS_BACK: i64 = 8;
 
 /// How many of `wanted` a window that keeps its start reaches for, where
-/// those from `by_time` on are the beads before the new ones, nearest
-/// first, and `room` is the most beads the window may hold.
+/// those before `by_time` are shown whatever their time, those from it on
+/// are the beads before the new ones, nearest first, and `room` is the
+/// most beads the window may hold.
 ///
-/// It reaches as far as the last bead that this judge's read before this
-/// one showed. Where that read showed a bead there is no room for, its
-/// window opened further back than this one may, and this one starts
-/// again: nought, and the nearest `max_beads` are shown.
+/// It reaches for the bead that this judge's read before this one opened
+/// with, passing over those shown whatever their time. Where there is no
+/// room for that bead, or it may no longer be shown, the window cannot
+/// open as that one did, and starts again: nought, and the nearest
+/// `max_beads` are shown.
 fn kept<C: GenericClient>(
     tx: &mut C,
     request: &JudgePermitRequest<'_>,
@@ -655,15 +667,17 @@ fn kept<C: GenericClient>(
     let Some(last) = last else {
         return Ok(0);
     };
-    let shown: BTreeSet<Uuid> = last.get::<_, Vec<Uuid>>(0).into_iter().collect();
-    if wanted.get(room).is_some_and(|id| shown.contains(id)) {
-        return Ok(0);
-    }
-    let within = wanted.len().min(room);
-    Ok((by_time..within)
-        .rev()
-        .find(|place| shown.contains(&wanted[*place]))
-        .map_or(0, |place| place + 1))
+    // A read's beads are recorded in the order they were shown, by time.
+    let (regardless, by_distance) = wanted.split_at(by_time);
+    let opening = last
+        .get::<_, Vec<Uuid>>(0)
+        .into_iter()
+        .find(|id| !regardless.contains(id));
+    Ok(by_distance
+        .iter()
+        .take(room.saturating_sub(by_time))
+        .position(|id| Some(*id) == opening)
+        .map_or(0, |place| by_time + place + 1))
 }
 
 /// What became of an arrow that ends currency which a read gave.
