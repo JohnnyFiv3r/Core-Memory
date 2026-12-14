@@ -5549,6 +5549,89 @@ fn a_named_pair_whose_call_may_have_been_made_is_held_and_never_read_again() {
 }
 
 #[test]
+fn a_request_keeps_its_own_check_when_its_pair_is_named_again() {
+    use core_memory_core::store::NominatedCheck;
+
+    let mut w = judging("");
+    let thursday = bead(&mut w, &said("1", 0, THURSDAY));
+    let friday = bead(&mut w, &said("2", 9, FRIDAY));
+    let waiting = "SELECT count(*) FROM core_memory.pending_chains";
+    // A read that says the later statement replaces the earlier, and a
+    // check that says the earlier stands.
+    let reads = judge_saying(&[("moves to Friday", "is on Thursday", "repl")]);
+    let unconfirmed = FnTransport(|request: &ModelRequest| {
+        if is_check(request) {
+            nothing(request)
+        } else {
+            reads(request)
+        }
+    });
+    let first = nominate(&mut w, &unconfirmed, "r-1", friday, thursday);
+    let settled = first.record.clone().expect("a record");
+    let NominatedCheck::Made {
+        call_id: first_check,
+    } = settled.check
+    else {
+        panic!("the check was not made: {settled:?}");
+    };
+    assert_eq!((settled.calls.len(), settled.verdicts.len()), (2, 2));
+    assert!(settled.edges.is_empty());
+    assert_eq!(w.count(waiting), 0);
+
+    // The same two under a new name, which is a new read of them. Its
+    // check cannot be made: the scope took its consent back meanwhile.
+    let url = w.db.url.clone();
+    let revoking = FnTransport(|request: &ModelRequest| {
+        postgres::Client::connect(&url, postgres::NoTls)
+            .unwrap()
+            .batch_execute(&format!(
+                "SELECT core_memory.revoke_destination('acme', '{DESTINATION}')"
+            ))
+            .unwrap();
+        reads(request)
+    });
+    let second = nominate(&mut w, &revoking, "r-2", friday, thursday);
+    assert_eq!(
+        second.record.expect("a record").check,
+        NominatedCheck::Pending {
+            source: friday,
+            set_aside: false,
+            problem: Some("no_consent".to_string())
+        }
+    );
+    assert_eq!(w.count(waiting), 1);
+
+    // What the first request has is its own, and as it was: its check,
+    // the calls and what they said. The arrow that waits is the second's.
+    let again = nominate(&mut w, &FnTransport(unasked), "r-1", friday, thursday);
+    assert_eq!(again.record, first.record);
+    // Nor does the first make the second's check for it once that may be
+    // made: a request that has had its read and its check makes no call.
+    allow(&w, "acme");
+    w.clock.advance_millis(24 * 3_600_000);
+    let again = nominate(&mut w, &FnTransport(unasked), "r-1", friday, thursday);
+    assert!(again.made.is_empty() && again.calls.is_empty());
+    assert_eq!(again.record, first.record);
+    assert_eq!(w.count(waiting), 1);
+
+    // The second, asked again, gives its own check its turn.
+    let checked = nominate(&mut w, &unconfirmed, "r-2", friday, thursday);
+    assert_eq!(checked.made.len(), 1);
+    let record = checked.record.expect("a record");
+    let NominatedCheck::Made {
+        call_id: second_check,
+    } = record.check
+    else {
+        panic!("the check was not made: {record:?}");
+    };
+    assert_ne!(second_check, first_check);
+    assert_eq!((record.calls.len(), record.verdicts.len()), (2, 2));
+    assert_eq!(w.count(waiting), 0);
+    let again = nominate(&mut w, &FnTransport(unasked), "r-1", friday, thursday);
+    assert_eq!(again.record, first.record);
+}
+
+#[test]
 fn a_named_pair_no_worker_read_holds_no_work_once_a_bead_of_it_is_erased() {
     use core_memory_core::store::{
         NominatedState, Nomination, NominationClaim, NominationClaimed, NominationRefusal,

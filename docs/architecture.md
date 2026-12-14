@@ -1580,7 +1580,9 @@ Asked again, a request makes no call for the pair and is answered from
 what is stored. The same name with other beads is refused. A call whose
 end was never recorded may have been sent: the request stays `in_doubt`
 and is not read again. Sending those two beads once more is a new
-decision, and takes a new name.
+decision, and takes a new name. That is a new read with a check of its
+own: what an earlier request was given, its check included, stays that
+request's answer, and an earlier request makes no call for a later one.
 
 **A lease of its own.** The pair's work is a `work` row of kind
 `pair_read`, written already held by the worker that asked. No queue

@@ -2342,6 +2342,69 @@ fn verdicts_of_pair<C: GenericClient>(
     .collect()
 }
 
+/// The call of a nomination's read whose reply was stored, and the change
+/// number of that read. `call` is the ID the nomination holds.
+fn stored_read<C: GenericClient>(
+    tx: &mut C,
+    call: Uuid,
+) -> Result<Option<(Uuid, i64)>, StoreError> {
+    Ok(tx
+        .query_opt(
+            &format!(
+                "SELECT r.call_id, r.seq
+                   FROM core_memory.outbound_calls AS o
+                   JOIN core_memory.judge_reads AS r ON r.call_id = o.call_id
+                  WHERE {}",
+                read_of("$1")
+            ),
+            &[&call],
+        )
+        .map_err(backend)?
+        .map(|row| (row.get(0), row.get(1))))
+}
+
+/// The arrow a read held for its check, from what it said of a pair: the
+/// statement the arrow runs from, and the bead it is about. That is the
+/// statement that would end the other, or the later of two at odds.
+fn held_arrow(verdicts: &[VerdictRecord]) -> Option<(Uuid, Uuid)> {
+    verdicts
+        .iter()
+        .find(|verdict| verdict.note == Some(VerdictNote::AwaitsSecondRead))
+        .map(|verdict| match (verdict.arrow, verdict.direction) {
+            (Some(arrow), Direction::EarlierToLater) if arrow.ends_currency() => {
+                (verdict.earlier_bead.0, verdict.later_bead.0)
+            }
+            _ => (verdict.later_bead.0, verdict.earlier_bead.0),
+        })
+}
+
+/// The first check of the statement `source` that showed `head`, among
+/// those stored after change number `after`.
+///
+/// It is what settled an arrow a read held between the two at `after`. An
+/// arrow that waits between them now, when there is such a check, was
+/// held by a later read of the same two, and is that read's.
+fn check_since<C: GenericClient>(
+    tx: &mut C,
+    workspace: &str,
+    (source, head): (Uuid, Uuid),
+    after: i64,
+) -> Result<Option<Uuid>, StoreError> {
+    Ok(tx
+        .query_opt(
+            "SELECT r.call_id
+               FROM core_memory.judge_reads AS r
+              WHERE r.new_beads @> ARRAY[$1::uuid]
+                AND r.window_beads @> ARRAY[$2::uuid]
+                AND r.read_no = 2 AND r.workspace_id = $3 AND r.seq > $4
+              ORDER BY r.seq
+              LIMIT 1",
+            &[&source, &head, &workspace, &after],
+        )
+        .map_err(backend)?
+        .map(|row| row.get(0)))
+}
+
 impl PostgresStore {
     /// Takes the work of one nomination's read, for a pair that has not
     /// been read under its request.
@@ -2536,30 +2599,13 @@ impl PostgresStore {
             return Ok(None);
         }
         begin_workspace_write(&mut tx, asked.workspace, None)?;
-        // The statement an arrow between the two is held for, where the
-        // request's own read said it waits for its check.
+        // The arrow the request's own read held between the two, if it
+        // waits for its check still.
         let Some(row) = tx
             .query_opt(
-                &format!(
-                    "SELECT p.source_bead
-                       FROM core_memory.nominations AS n
-                       JOIN core_memory.pending_chains AS p
-                         ON p.workspace_id = n.workspace_id
-                        AND ((p.source_bead = n.new_bead AND n.other_bead = ANY (p.head_beads))
-                          OR (p.source_bead = n.other_bead AND n.new_bead = ANY (p.head_beads)))
-                      WHERE n.workspace_id = $1 AND n.request_id = $2
-                        AND n.new_bead = $3 AND n.other_bead = $4
-                        AND EXISTS (
-                            SELECT 1
-                              FROM core_memory.verdicts AS v
-                              JOIN core_memory.outbound_calls AS o ON o.call_id = v.call_id
-                             WHERE v.earlier_bead IN (n.new_bead, n.other_bead)
-                               AND v.later_bead IN (n.new_bead, n.other_bead)
-                               AND v.note = 'awaits_second_read' AND {read})
-                      ORDER BY p.ordinal
-                      LIMIT 1",
-                    read = read_of("n.call_id")
-                ),
+                "SELECT call_id FROM core_memory.nominations
+                  WHERE workspace_id = $1 AND request_id = $2
+                    AND new_bead = $3 AND other_bead = $4",
                 &[
                     &asked.workspace,
                     &asked.request,
@@ -2571,7 +2617,32 @@ impl PostgresStore {
         else {
             return Ok(None);
         };
-        let source: Uuid = row.get(0);
+        let Some((read, read_seq)) = stored_read(&mut tx, row.get(0))? else {
+            return Ok(None);
+        };
+        let pair = [asked.bead.0, asked.other.0];
+        let said = verdicts_of_pair(&mut tx, asked.workspace, &pair, read)?;
+        let Some((source, head)) = held_arrow(&said) else {
+            return Ok(None);
+        };
+        // A check made since settled it. An arrow that waits between the
+        // two now was held by a later request for them, and its check is
+        // that request's to ask for: this one makes no call again.
+        if check_since(&mut tx, asked.workspace, (source, head), read_seq)?.is_some() {
+            return Ok(None);
+        }
+        let waits: bool = tx
+            .query_one(
+                "SELECT EXISTS (
+                     SELECT 1 FROM core_memory.pending_chains
+                      WHERE source_bead = $1 AND $2 = ANY (head_beads))",
+                &[&source, &head],
+            )
+            .map_err(backend)?
+            .get(0);
+        if !waits {
+            return Ok(None);
+        }
         if judge_reading(&mut tx, asked.workspace, claim.now)? {
             return Ok(None);
         }
@@ -2656,19 +2727,7 @@ impl PostgresStore {
         // ---- the read: its call, and the repair of its reply ----
         let mut calls = nominated_calls(&mut tx, &read_of("$1"), &[&call])?;
         // The call whose reply was stored, and the number of its read.
-        let stored: Option<(Uuid, i64)> = tx
-            .query_opt(
-                &format!(
-                    "SELECT r.call_id, r.seq
-                       FROM core_memory.outbound_calls AS o
-                       JOIN core_memory.judge_reads AS r ON r.call_id = o.call_id
-                      WHERE {}",
-                    read_of("$1")
-                ),
-                &[&call],
-            )
-            .map_err(backend)?
-            .map(|row| (row.get(0), row.get(1)));
+        let stored = stored_read(&mut tx, call)?;
         let state = match calls.last() {
             None if leased => NominatedState::Reading,
             None => NominatedState::NotRead,
@@ -2692,60 +2751,38 @@ impl PostgresStore {
         };
 
         // ---- the check of what it held ----
-        // The statement the held arrow runs from: the one that would end
-        // the other, or the later of two that are at odds.
-        let held = verdicts
-            .iter()
-            .find(|verdict| verdict.note == Some(VerdictNote::AwaitsSecondRead))
-            .map(|verdict| match (verdict.arrow, verdict.direction) {
-                (Some(arrow), Direction::EarlierToLater) if arrow.ends_currency() => {
-                    (verdict.earlier_bead.0, verdict.later_bead.0)
-                }
-                _ => (verdict.later_bead.0, verdict.earlier_bead.0),
-            });
+        let held = held_arrow(&verdicts);
         let mut settled_by: Option<Uuid> = None;
         let check = match (stored, held) {
             (Some((_, read_seq)), Some((source, head))) => {
-                let waits = tx
-                    .query_opt(
-                        "SELECT w.state, w.problem
-                           FROM core_memory.pending_chains AS p
-                           LEFT JOIN core_memory.work AS w
-                             ON w.kind = 'second_read' AND w.item_id = p.source_bead
-                          WHERE p.source_bead = $1 AND $2 = ANY (p.head_beads)
-                          LIMIT 1",
-                        &[&source, &head],
-                    )
-                    .map_err(backend)?;
-                match waits {
-                    Some(row) => NominatedCheck::Pending {
+                // The check that settled it is looked for first. The pair
+                // may have been named again since, and an arrow that
+                // waits now is then the later request's, not this one's.
+                settled_by = check_since(&mut tx, workspace, (source, head), read_seq)?;
+                let waits = match settled_by {
+                    Some(_) => None,
+                    None => tx
+                        .query_opt(
+                            "SELECT w.state, w.problem
+                               FROM core_memory.pending_chains AS p
+                               LEFT JOIN core_memory.work AS w
+                                 ON w.kind = 'second_read' AND w.item_id = p.source_bead
+                              WHERE p.source_bead = $1 AND $2 = ANY (p.head_beads)
+                              LIMIT 1",
+                            &[&source, &head],
+                        )
+                        .map_err(backend)?,
+                };
+                match (settled_by, waits) {
+                    (Some(check), _) => NominatedCheck::Made {
+                        call_id: CallId(check),
+                    },
+                    (None, Some(row)) => NominatedCheck::Pending {
                         source: BeadId(source),
                         set_aside: row.get::<_, Option<&str>>(0) == Some("failed"),
                         problem: row.get(1),
                     },
-                    // The first check of that statement, after the read,
-                    // that showed the other bead.
-                    None => {
-                        settled_by = tx
-                            .query_opt(
-                                "SELECT r.call_id
-                                   FROM core_memory.judge_reads AS r
-                                  WHERE r.new_beads @> ARRAY[$1::uuid]
-                                    AND r.window_beads @> ARRAY[$2::uuid]
-                                    AND r.read_no = 2 AND r.workspace_id = $3 AND r.seq > $4
-                                  ORDER BY r.seq
-                                  LIMIT 1",
-                                &[&source, &head, &workspace, &read_seq],
-                            )
-                            .map_err(backend)?
-                            .map(|row| row.get(0));
-                        match settled_by {
-                            Some(check) => NominatedCheck::Made {
-                                call_id: CallId(check),
-                            },
-                            None => NominatedCheck::Dropped,
-                        }
-                    }
+                    (None, None) => NominatedCheck::Dropped,
                 }
             }
             // What the read said went with an erased bead, and with it
