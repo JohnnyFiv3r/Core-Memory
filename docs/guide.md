@@ -714,6 +714,99 @@ All of it is exported, as `verdict`, `bead`, `edge` and `name_link` records.
 `export --scope` leaves out what joins that scope's memories to another
 scope's.
 
+### Having the judge read a pair you name
+
+Two statements that lie further apart than the judge's list reaches, with
+other talk between them, are never read together. The engine does not go
+looking for such pairs. If you know of one, name it:
+
+```bash
+core-memory read pair --workspace demo --request review-1 <bead> <other>
+```
+
+`<bead>` is read as the new memory and `<other>` is shown beside it. No
+other memory is shown. A memory's bead ID is its chunk's ID, or for a tool
+call its event's ID, as an export and a recall give them. `--request` is
+your own name for the request: up to 128 letters, digits, `.`, `_`, `:`
+and `-`, beginning with a letter or a digit. It names these two memories
+for good.
+
+Everything else is the judge's, as in every read: its model and
+instructions, the consent of each memory's scope, the day's budget, and
+the receipt written before anything is sent. You give no text, no verdict
+and no model. A replacement, a withdrawal or a contradiction waits for its
+check here even with `second_read = false`, because the two were read
+without what lay between them. The command makes the check when its turn
+has come. Otherwise `core-memory read run` or `serve` makes it, and the
+same command asked again gives it its turn. Until a check confirms it,
+the earlier statement stays current.
+
+The command does no other queued work. While a judge is reading in the
+workspace it sends nothing and says `judge_busy`; ask again.
+
+It prints one line:
+
+```json
+{"workspace":"demo","request":"review-1","bead":"0d1c…","other":"8a52…",
+ "state":"judged","final":true,"problem":null,"problem_bead":null,
+ "sent":["5b0e…","c7f1…"],
+ "bead_live":true,"other_live":true,"nominated_at":"2026-12-14T16:02:11.412903Z",
+ "calls":[
+   {"call_id":"5b0e…","purpose":"pair_read","attempt":1,"result":"accepted",
+    "input_tokens":812,"output_tokens":96,"reserved_tokens":1400,
+    "permitted_at":"…","finished_at":"…"},
+   {"call_id":"c7f1…","purpose":"second_read","attempt":1,"result":"accepted",
+    "input_tokens":391,"output_tokens":41,"reserved_tokens":1100,
+    "permitted_at":"…","finished_at":"…"}],
+ "verdicts":[{"record_kind":"verdict","verdict":"leadsto","arrow":"repl",
+              "note":"awaits_second_read","read_no":1,"call_id":"5b0e…","…":"…"},
+             {"record_kind":"verdict","verdict":"leadsto","arrow":"repl",
+              "read_no":2,"call_id":"c7f1…","…":"…"}],
+ "check":{"state":"made","call_id":"c7f1…"},
+ "effects":{"edges":[{"record_kind":"edge","arrow":"repl","from_bead":"0d1c…",
+                      "to_bead":"8a52…","call_id":"c7f1…","…":"…"}],
+            "name_links":0}}
+```
+
+(Wrapped and shortened here.) Verdicts and edges are the records
+`core-memory export` writes for them, whole and under the same
+`record_key`, so they are met again in an export and can be matched
+there. `calls` holds the read's call and the one repair of its reply, then
+the check that settled the pair. `sent` lists the calls this run made
+itself. A check that was tried and settled nothing is under `sent` in the
+run that made it and not under `calls`; its receipt is kept like any
+other.
+
+| `state` | What it means |
+|---|---|
+| `refused` | Nothing is kept under this name. `problem` says why. |
+| `not_read` | The request is kept and nothing was sent. `problem` says why: `no_consent`, `scope_not_active`, `over_budget`, `nothing_to_show` (a tool call no model has read yet) or `lease_lost`. Ask again once it is put right. |
+| `reading` | Another run of the command holds it now. |
+| `judged` | What the judge said of the pair is stored. `check` says where the check of it stands. |
+| `in_doubt` | A call was permitted and how it ended is not known. Its text may have been sent, so the request is not read again. |
+| `not_stored` | The judge answered and nothing could be stored: a memory was erased or its scope stopped being active meanwhile. |
+| `failed` | A call was made and gave nothing to store. The last call's `result` says how it ended. |
+
+`final` is true once the request has had its read: asked again, it sends
+nothing for the pair and prints what is stored, whatever became of the
+read. To have the two read once more, give the request a new name. That
+sends their text again, which is why it is yours to decide.
+
+`check.state` is `not_needed`, `pending` (with the `problem` that last
+kept it from being made, and `set_aside` once its attempts are spent),
+`made` (with its call), `dropped` (it could no longer be written when its
+turn came) or `erased` (a memory of the pair was erased, and what was said
+of the pair went with it).
+
+The command exits 0 once the pair is judged, 75 when nothing was sent and
+the same command may do it later (`judge_busy`, `over_budget`,
+`lease_lost`, or another run is reading it), 3 when the workspace or a
+bead is not known, and 1 otherwise.
+
+The engine keeps no verdict of yours. If you record one of your own
+beside the judge's, it is yours to put first: a named pair only adds the
+judge's rows to what is stored.
+
 ## Recalling
 
 ```bash
@@ -1334,6 +1427,13 @@ source replaced, and an export has `revision` records that a reader paging
 by `seq` meets as new. Every table, view and function that was there before
 is as it was, `bead_state` included, so what a host already reads or calls
 is untouched.
+
+Migration 8, which no release holds yet, adds the `nominations` table for
+[pairs you name](#having-the-judge-read-a-pair-you-name) and lets the
+queue and the receipts hold their reads. It changes no table, view or
+function that was there before, and reads `work` and `outbound_calls` once
+each to re-check a rule. A build that holds it prints one more line in
+`read status`, `pair_read`.
 
 Migration 7 changes four rules on two tables and adds one index, so that a
 contradiction can wait for its check as a replacement does: a statement
