@@ -12,14 +12,14 @@ use core_memory_contract::{
 use serde::Deserialize;
 
 use crate::clock::Clock;
-use crate::content::{accept_content, event_hash};
+use crate::content::{AcceptedContent, accept_content, event_hash};
 use crate::embed::{CompiledEmbedder, EmbedderConfig};
 use crate::error::{ConfigError, EngineError, StoreError};
 use crate::facets::chunk_facets;
 use crate::judge::JudgeConfig;
 use crate::judging::CompiledJudge;
 use crate::model::BindingConfig;
-use crate::profile::{CompiledChunker, ProfileRegistry, SourceProfile};
+use crate::profile::{CompiledChunker, CompiledProfile, ProfileRegistry, SourceProfile};
 use crate::read::ReaderConfig;
 use crate::reader::CompiledReader;
 use crate::store::{
@@ -211,6 +211,180 @@ impl Engine {
         Ok(())
     }
 
+    /// The refusal `admit` gives an event that is new to the store,
+    /// whatever else the store holds: the event is malformed, its profile
+    /// is not known or takes other content, or it is larger than its
+    /// profile and the limits allow. `None` when there is none. An event
+    /// that passes may still be refused for its scope, or be a replay or a
+    /// conflict: those are for the store to say. Reads no store and
+    /// writes nothing.
+    pub fn refusal_before_store(
+        &self,
+        event: &SourceEvent,
+    ) -> Result<Option<AdmissionOutcome>, EngineError> {
+        let prepared = match self.prepare(event)? {
+            Ok(prepared) => prepared,
+            Err(outcome) => return Ok(Some(outcome)),
+        };
+        Ok(self.spans(prepared.profile, &prepared.content).err())
+    }
+
+    /// What admission works out of an event before it reads the store, or
+    /// the refusal it gives without reading it.
+    fn prepare(
+        &self,
+        event: &SourceEvent,
+    ) -> Result<Result<Prepared<'_>, AdmissionOutcome>, EngineError> {
+        use AdmissionOutcome as A;
+        use RefusalReason as R;
+
+        if let Err(problems) = event.validate() {
+            return Ok(Err(A::Refused {
+                reason: R::Malformed,
+                problems,
+            }));
+        }
+        let Some(profile) = self.registry.get(&event.profile_id) else {
+            return Ok(Err(A::refused_with(
+                R::InvalidProfile,
+                "profile_id",
+                "no such profile",
+            )));
+        };
+        if event.content.kind() != profile.def.content {
+            return Ok(Err(A::refused_with(
+                R::Malformed,
+                "content",
+                format!(
+                    "profile `{}` takes {:?} content",
+                    profile.def.id, profile.def.content
+                ),
+            )));
+        }
+        let max_bytes = profile.def.max_event_bytes;
+        let raw_len = match &event.content {
+            core_memory_contract::Content::Text(t) => t.len(),
+            core_memory_contract::Content::Json(raw) => raw.get().len(),
+            core_memory_contract::Content::ToolCall(call) => {
+                call.input.get().len() + 1 + call.output.len()
+            }
+        };
+        if raw_len as u64 > max_bytes {
+            return Ok(Err(oversize(
+                "content",
+                format!("content exceeds {max_bytes} bytes"),
+            )));
+        }
+        let content = match accept_content(&event.content) {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(A::refused_with(R::Malformed, "content", e.0))),
+        };
+        if content.text.len() as u64 > max_bytes {
+            return Ok(Err(oversize(
+                "content",
+                format!("canonical content exceeds {max_bytes} bytes"),
+            )));
+        }
+        // The store keeps content exactly or not at all, and PostgreSQL text
+        // cannot hold U+0000.
+        if content.text.contains('\0') {
+            return Ok(Err(A::refused_with(
+                R::Malformed,
+                "content",
+                "content contains U+0000, which cannot be stored",
+            )));
+        }
+        let details = EventDetails {
+            content_kind: content.kind,
+            source_type: profile.def.source_type,
+            source_system: profile.source_system(event).to_string(),
+            media_type: event.media_type.clone(),
+            occurred_at: event.occurred_at.clone(),
+            actor: event.actor.clone(),
+            structure: event.structure.clone(),
+            attributes: event.attributes.clone(),
+            tool_call: content.tool_call.clone(),
+            extra: event.extra.clone(),
+            parser_contract_version: event.parser_contract_version.clone(),
+        };
+        let details_json = serde_json::to_value(&details)?;
+        if has_nul(&details_json) {
+            return Ok(Err(A::refused_with(
+                R::Malformed,
+                "event",
+                "a field contains U+0000, which cannot be stored",
+            )));
+        }
+        let metadata_bytes = details_json.to_string().len();
+        if metadata_bytes > self.limits.max_metadata_bytes as usize {
+            return Ok(Err(oversize(
+                "event",
+                format!(
+                    "the event's metadata is {metadata_bytes} bytes; the limit is {}",
+                    self.limits.max_metadata_bytes
+                ),
+            )));
+        }
+        let hash = event_hash(event, &content)?;
+        Ok(Ok(Prepared {
+            profile,
+            content,
+            details,
+            hash,
+        }))
+    }
+
+    /// Where an event's content is cut into chunks, or the refusal of
+    /// content that cannot be cut within the limits.
+    fn spans(
+        &self,
+        profile: &CompiledProfile,
+        content: &AcceptedContent,
+    ) -> Result<Vec<Range<usize>>, AdmissionOutcome> {
+        use AdmissionOutcome as A;
+        use RefusalReason as R;
+
+        let spans: Vec<Range<usize>> = match profile.chunker {
+            CompiledChunker::Text(cfg) => match chunk_text(&content.text, &cfg) {
+                Ok(spans) => spans,
+                Err(ChunkError::Empty) => {
+                    return Err(A::refused_with(
+                        R::Malformed,
+                        "content",
+                        "content is empty or only whitespace",
+                    ));
+                }
+                Err(ChunkError::InvalidConfig(e)) => {
+                    return Err(A::refused_with(R::InvalidProfile, "profile_id", e));
+                }
+            },
+            CompiledChunker::JsonWhole { max, unit } => {
+                let len = match unit {
+                    LengthUnit::Bytes => content.text.len(),
+                    LengthUnit::CodePoints => content.text.chars().count(),
+                };
+                if len > max as usize {
+                    return Err(oversize(
+                        "content",
+                        format!("record exceeds the chunker's {max} {unit:?} limit"),
+                    ));
+                }
+                std::iter::once(0..content.text.len()).collect()
+            }
+        };
+        if spans.len() > self.limits.max_chunks_per_event as usize {
+            return Err(oversize(
+                "content",
+                format!(
+                    "event yields {} chunks; the limit is {}",
+                    spans.len(),
+                    self.limits.max_chunks_per_event
+                ),
+            ));
+        }
+        Ok(spans)
+    }
+
     /// Admits one event. Returns `Err` only for store or serialization
     /// failures; every judgment about the event is a typed outcome.
     ///
@@ -228,94 +402,15 @@ impl Engine {
         if !grants.allows(&event.scope) {
             return Ok(A::refused(R::ScopeDenied));
         }
-        if let Err(problems) = event.validate() {
-            return Ok(A::Refused {
-                reason: R::Malformed,
-                problems,
-            });
-        }
-        let Some(profile) = self.registry.get(&event.profile_id) else {
-            return Ok(A::refused_with(
-                R::InvalidProfile,
-                "profile_id",
-                "no such profile",
-            ));
+        let Prepared {
+            profile,
+            content,
+            details,
+            hash,
+        } = match self.prepare(event)? {
+            Ok(prepared) => prepared,
+            Err(outcome) => return Ok(outcome),
         };
-        if event.content.kind() != profile.def.content {
-            return Ok(A::refused_with(
-                R::Malformed,
-                "content",
-                format!(
-                    "profile `{}` takes {:?} content",
-                    profile.def.id, profile.def.content
-                ),
-            ));
-        }
-        let max_bytes = profile.def.max_event_bytes;
-        let raw_len = match &event.content {
-            core_memory_contract::Content::Text(t) => t.len(),
-            core_memory_contract::Content::Json(raw) => raw.get().len(),
-            core_memory_contract::Content::ToolCall(call) => {
-                call.input.get().len() + 1 + call.output.len()
-            }
-        };
-        if raw_len as u64 > max_bytes {
-            return Ok(oversize(
-                "content",
-                format!("content exceeds {max_bytes} bytes"),
-            ));
-        }
-        let content = match accept_content(&event.content) {
-            Ok(c) => c,
-            Err(e) => return Ok(A::refused_with(R::Malformed, "content", e.0)),
-        };
-        if content.text.len() as u64 > max_bytes {
-            return Ok(oversize(
-                "content",
-                format!("canonical content exceeds {max_bytes} bytes"),
-            ));
-        }
-        // The store keeps content exactly or not at all, and PostgreSQL text
-        // cannot hold U+0000.
-        if content.text.contains('\0') {
-            return Ok(A::refused_with(
-                R::Malformed,
-                "content",
-                "content contains U+0000, which cannot be stored",
-            ));
-        }
-        let details = EventDetails {
-            content_kind: content.kind,
-            source_type: profile.def.source_type,
-            source_system: profile.source_system(event).to_string(),
-            media_type: event.media_type.clone(),
-            occurred_at: event.occurred_at.clone(),
-            actor: event.actor.clone(),
-            structure: event.structure.clone(),
-            attributes: event.attributes.clone(),
-            tool_call: content.tool_call.clone(),
-            extra: event.extra.clone(),
-            parser_contract_version: event.parser_contract_version.clone(),
-        };
-        let details_json = serde_json::to_value(&details)?;
-        if has_nul(&details_json) {
-            return Ok(A::refused_with(
-                R::Malformed,
-                "event",
-                "a field contains U+0000, which cannot be stored",
-            ));
-        }
-        let metadata_bytes = details_json.to_string().len();
-        if metadata_bytes > self.limits.max_metadata_bytes as usize {
-            return Ok(oversize(
-                "event",
-                format!(
-                    "the event's metadata is {metadata_bytes} bytes; the limit is {}",
-                    self.limits.max_metadata_bytes
-                ),
-            ));
-        }
-        let hash = event_hash(event, &content)?;
 
         let Some(scope) = store.scope(&event.scope)? else {
             return Ok(not_active(None));
@@ -344,44 +439,10 @@ impl Engine {
             },
         };
 
-        let spans = match profile.chunker {
-            CompiledChunker::Text(cfg) => match chunk_text(&content.text, &cfg) {
-                Ok(spans) => spans,
-                Err(ChunkError::Empty) => {
-                    return Ok(A::refused_with(
-                        R::Malformed,
-                        "content",
-                        "content is empty or only whitespace",
-                    ));
-                }
-                Err(ChunkError::InvalidConfig(e)) => {
-                    return Ok(A::refused_with(R::InvalidProfile, "profile_id", e));
-                }
-            },
-            CompiledChunker::JsonWhole { max, unit } => {
-                let len = match unit {
-                    LengthUnit::Bytes => content.text.len(),
-                    LengthUnit::CodePoints => content.text.chars().count(),
-                };
-                if len > max as usize {
-                    return Ok(oversize(
-                        "content",
-                        format!("record exceeds the chunker's {max} {unit:?} limit"),
-                    ));
-                }
-                std::iter::once(0..content.text.len()).collect()
-            }
+        let spans = match self.spans(profile, &content) {
+            Ok(spans) => spans,
+            Err(outcome) => return Ok(outcome),
         };
-        if spans.len() > self.limits.max_chunks_per_event as usize {
-            return Ok(oversize(
-                "content",
-                format!(
-                    "event yields {} chunks; the limit is {}",
-                    spans.len(),
-                    self.limits.max_chunks_per_event
-                ),
-            ));
-        }
 
         let captured_at = self.clock.now().truncated_to_micros();
         let (time_at, time_basis) = ordering_time(event.occurred_at.as_ref(), captured_at);
@@ -637,6 +698,14 @@ fn not_active(state: Option<ScopeState>) -> AdmissionOutcome {
     }
 }
 
+/// What admission works out of an event before it reads the store.
+struct Prepared<'a> {
+    profile: &'a CompiledProfile,
+    content: AcceptedContent,
+    details: EventDetails,
+    hash: Sha256Digest,
+}
+
 fn checkpoint_conflict(event: &SourceEvent, stored: CheckpointState) -> AdmissionOutcome {
     AdmissionOutcome::CheckpointConflict {
         key: event
@@ -736,6 +805,74 @@ mod tests {
             raw: Some("as the source wrote it".into()),
             timezone: None,
         }
+    }
+
+    fn said(text: &str) -> SourceEvent {
+        serde_json::from_value(serde_json::json!({
+            "scope": "acme",
+            "source_ns": "chat/one",
+            "external_id": "m-1",
+            "profile_id": "core.chat_transcript",
+            "media_type": "text/plain",
+            "content": {"text": text},
+            "parser_contract_version": "chat-export/1",
+        }))
+        .unwrap()
+    }
+
+    /// What admission refuses of an event without reading a store can be
+    /// asked for on its own, by a caller that has no store.
+    #[test]
+    fn an_events_own_refusal_is_known_without_a_store() {
+        let engine = Engine::new(EngineConfig::default(), Arc::new(crate::SystemClock)).unwrap();
+        let reason = |event: &SourceEvent| match engine.refusal_before_store(event).unwrap() {
+            None => None,
+            Some(AdmissionOutcome::Refused { reason, .. }) => Some(reason),
+            Some(other) => panic!("not a refusal: {other:?}"),
+        };
+        assert_eq!(reason(&said("The page size is unbounded.")), None);
+
+        // The profile takes 1 MiB, and not a byte more.
+        let most = 1 << 20;
+        assert_eq!(reason(&said(&"x".repeat(most))), None);
+        assert_eq!(
+            reason(&said(&"x".repeat(most + 1))),
+            Some(RefusalReason::Oversize)
+        );
+        assert_eq!(
+            reason(&said("cut\u{0}short")),
+            Some(RefusalReason::Malformed)
+        );
+        assert_eq!(reason(&said(" \n ")), Some(RefusalReason::Malformed));
+
+        let mut unknown = said("hello");
+        unknown.profile_id = "acme.none".into();
+        assert_eq!(reason(&unknown), Some(RefusalReason::InvalidProfile));
+        let mut unnamed = said("hello");
+        unnamed.external_id = String::new();
+        assert_eq!(reason(&unnamed), Some(RefusalReason::Malformed));
+
+        // More chunks than the limits allow.
+        let few = Engine::new(
+            EngineConfig {
+                limits: Limits {
+                    max_chunks_per_event: 1,
+                    ..Limits::default()
+                },
+                ..EngineConfig::default()
+            },
+            Arc::new(crate::SystemClock),
+        )
+        .unwrap();
+        let long = said(&"A sentence of some words. ".repeat(4_000));
+        assert!(matches!(
+            few.refusal_before_store(&long).unwrap(),
+            Some(AdmissionOutcome::Refused {
+                reason: RefusalReason::Oversize,
+                ..
+            })
+        ));
+        assert_eq!(reason(&long), None);
     }
 
     #[test]

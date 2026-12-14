@@ -301,12 +301,20 @@ Claude Code 2.1.332 to 2.1.346. `--dry-run` reads files from their start,
 opens no database and prints the counts:
 
 ```json
-{"transcript":"s1.jsonl","dry_run":true,"statements":{"assistant":1,"user":2},"would_be_refused":0,"left_out":{"no_text":1,"tool_result":1},"read_to":1661,"file_bytes":1661}
+{"transcript":"s1.jsonl","dry_run":true,"statements":{"assistant":1,"user":2},"would_be_refused":{},"left_out":{"no_text":1,"tool_result":1},"read_to":1661,"file_bytes":1661}
 ```
 
 If `user` is missing or far below the prompts that were typed, or
 `unrecognised` and `unreadable` are not small, the files are written in a
 way this reader does not know.
+
+`would_be_refused` counts, by reason, the statements a capture would pass
+over in any database: `oversize` for one larger than the profile takes,
+which is 1 MiB, and `malformed` for one the store cannot hold, such as text
+with the character U+0000 in it. They are not counted under `statements`.
+A dry run reads no config, so it goes by the engine's default limits and
+not by a config's own `[limits]`. What depends on the database it cannot
+say: a statement stored already, or one that was erased.
 
 ## Versions of one thing
 

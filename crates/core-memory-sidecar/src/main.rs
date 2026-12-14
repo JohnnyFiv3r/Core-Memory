@@ -17,7 +17,8 @@ use core_memory_contract::{
 };
 use core_memory_core::store::{Change, Purpose, ScopeState, Store};
 use core_memory_core::{
-    Clock, EngineError, RecallQuery, ScopeGrants, Search, SearchQuery, StoreError, SystemClock,
+    Clock, Engine, EngineConfig, EngineError, RecallQuery, ScopeGrants, Search, SearchQuery,
+    StoreError, SystemClock,
 };
 use core_memory_sidecar::config::Loaded;
 use core_memory_sidecar::login;
@@ -116,8 +117,9 @@ enum CaptureCommand {
         #[arg(long, conflicts_with_all = ["transcripts", "dry_run"])]
         hook: bool,
         /// Store nothing and open no database. Print, for each file read
-        /// from its start, how many statements would be offered and how
-        /// many lines are left out, by reason.
+        /// from its start, how many statements would be offered, how many
+        /// of them the engine would refuse in any database, and how many
+        /// lines are left out, each by reason.
         #[arg(long)]
         dry_run: bool,
     },
@@ -966,17 +968,22 @@ fn capture_claude_code(
     } else {
         transcripts
     };
-    let mut rt = if dry_run {
-        None
+    // A dry run reads no config. It asks the engine as it is built in:
+    // the profile a statement is admitted under is not a config's to
+    // change, and the limits are the defaults.
+    let mut how = if dry_run {
+        let engine = Engine::new(EngineConfig::default(), Arc::new(SystemClock))
+            .map_err(|e| Stop::Failed(format!("the engine's built-in configuration: {e}")))?;
+        Err(engine)
     } else {
-        Some(Runtime::open(config_path)?)
+        Ok(Runtime::open(config_path)?)
     };
     let mut all_read = true;
     for transcript in &transcripts {
         let shown = transcript.display().to_string();
-        let result = match &mut rt {
-            None => try_transcript(scope, transcript),
-            Some(rt) => capture_transcript(rt, scope, transcript),
+        let result = match &mut how {
+            Err(engine) => try_transcript(engine, scope, transcript),
+            Ok(rt) => capture_transcript(rt, scope, transcript),
         };
         let line = match result {
             Ok(TranscriptRead::Tried(line)) => line,
@@ -1032,8 +1039,23 @@ enum TranscriptRead {
     NotRead(String),
 }
 
-/// Reads a transcript from its start and counts, storing nothing.
-fn try_transcript(scope: &str, transcript: &Path) -> Result<TranscriptRead, Stop> {
+/// The name a statement's refusal is counted under.
+fn refusal_name(reason: RefusalReason) -> &'static str {
+    match reason {
+        RefusalReason::Tombstoned => "tombstoned",
+        RefusalReason::ScopeDenied => "scope_denied",
+        RefusalReason::ScopeNotActive => "scope_not_active",
+        RefusalReason::Oversize => "oversize",
+        RefusalReason::InvalidProfile => "invalid_profile",
+        RefusalReason::Malformed => "malformed",
+    }
+}
+
+/// Reads a transcript from its start and counts, storing nothing. A
+/// statement is counted as one the engine would refuse by the checks
+/// admission makes before it reads a store, so the count is what a
+/// capture into an empty scope would pass over.
+fn try_transcript(engine: &Engine, scope: &str, transcript: &Path) -> Result<TranscriptRead, Stop> {
     let file = match File::open(transcript) {
         Ok(file) => file,
         Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be opened: {e}"))),
@@ -1042,7 +1064,7 @@ fn try_transcript(scope: &str, transcript: &Path) -> Result<TranscriptRead, Stop
     let mut reader = Transcript::new(BufReader::new(file), scope);
     let mut statements: BTreeMap<String, u64> = BTreeMap::new();
     let mut left_out: BTreeMap<&'static str, u64> = BTreeMap::new();
-    let mut would_be_refused = 0u64;
+    let mut would_be_refused: BTreeMap<&'static str, u64> = BTreeMap::new();
     for item in reader.by_ref() {
         match item {
             Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be read: {e}"))),
@@ -1050,8 +1072,10 @@ fn try_transcript(scope: &str, transcript: &Path) -> Result<TranscriptRead, Stop
                 *left_out.entry(why.name()).or_default() += 1;
             }
             Ok(claude_code::Item::Statement { event, .. }) => {
-                if event.validate().is_err() {
-                    would_be_refused += 1;
+                if let Some(AdmissionOutcome::Refused { reason, .. }) =
+                    engine.refusal_before_store(&event)?
+                {
+                    *would_be_refused.entry(refusal_name(reason)).or_default() += 1;
                     continue;
                 }
                 let role = event.actor.and_then(|actor| actor.role).unwrap_or_default();
@@ -1143,9 +1167,9 @@ fn capture_transcript(
         let outcome = admit_waiting(rt, &event, "transcript_byte", end)?;
         let name = match &outcome {
             AdmissionOutcome::Refused { reason, .. } => match reason {
-                RefusalReason::Tombstoned => "tombstoned",
-                RefusalReason::Oversize => "oversize",
-                RefusalReason::Malformed => "malformed",
+                RefusalReason::Tombstoned | RefusalReason::Oversize | RefusalReason::Malformed => {
+                    refusal_name(*reason)
+                }
                 // Nothing is captured for a scope that is not enrolled,
                 // or is paused or revoked, and no later statement would
                 // fare better.
