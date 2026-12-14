@@ -163,7 +163,7 @@ fn a_dry_run_counts_what_would_be_offered_and_opens_no_database() {
         read[0]["left_out"],
         json!({"other_record": 1, "no_text": 1, "tool_result": 1})
     );
-    assert_eq!(read[0]["would_be_refused"], 0);
+    assert_eq!(read[0]["would_be_refused"], json!({}));
     // The unfinished line was not read.
     let finished = bytes_of(&rows).len() as u64;
     assert_eq!(read[0]["read_to"], finished);
@@ -244,6 +244,46 @@ fn the_hook_form_fails_with_1_and_prints_nothing_on_standard_output() {
         stderr(&output).contains("nothing was captured"),
         "{}",
         stderr(&output)
+    );
+}
+
+/// Rows a capture would refuse whatever its database holds: one larger
+/// than the profile takes, and one that holds a character PostgreSQL text
+/// cannot.
+fn refused_anywhere() -> [Value; 4] {
+    [
+        typed("u-1", "kept"),
+        said("a-1", &"x".repeat((1 << 20) + 1)),
+        typed("u-2", "cut\u{0}short"),
+        said("a-2", "kept too"),
+    ]
+}
+
+/// A dry run is how a capture is checked before it is relied on. What it
+/// says would be stored is what would be.
+#[test]
+fn a_dry_run_counts_what_a_capture_would_refuse() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("s1.jsonl"), &refused_anywhere());
+    let output = run_in(
+        dir.path(),
+        None,
+        &[
+            "capture",
+            "claude-code",
+            "--scope",
+            "work",
+            "--dry-run",
+            "s1.jsonl",
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let read = lines(&output);
+    assert_eq!(read[0]["statements"], json!({"user": 1, "assistant": 1}));
+    assert_eq!(
+        read[0]["would_be_refused"],
+        json!({"oversize": 1, "malformed": 1})
     );
 }
 
@@ -614,6 +654,36 @@ mod with_a_store {
         assert_eq!(
             install.stored(),
             vec![pair("a-1", "kept"), pair("u-2", "new")]
+        );
+    }
+
+    /// What a dry run says a capture would refuse is what one refuses.
+    #[test]
+    fn a_dry_run_and_a_capture_refuse_the_same_statements() {
+        let install = Install::new();
+        let rows = refused_anywhere();
+        write(&install.path("s1.jsonl"), &rows);
+        let tried = lines(&install.run(&[
+            "capture",
+            "claude-code",
+            "--scope",
+            "work",
+            "--dry-run",
+            "s1.jsonl",
+        ]));
+        let read = install.capture("s1.jsonl");
+        assert_eq!(
+            read["statements"],
+            json!({"accepted": 2, "oversize": 1, "malformed": 1})
+        );
+        assert_eq!(
+            tried[0]["would_be_refused"],
+            json!({"oversize": 1, "malformed": 1})
+        );
+        assert_eq!(tried[0]["statements"], json!({"user": 1, "assistant": 1}));
+        assert_eq!(
+            install.stored(),
+            vec![pair("u-1", "kept"), pair("a-2", "kept too")]
         );
     }
 

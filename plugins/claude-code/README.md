@@ -69,7 +69,8 @@ newer. The [guide](../../docs/guide.md#install) covers both.
    ```
 
    Each line counts the statements by who said them and the lines left
-   out, by reason. If `user` is missing, or far below the number of prompts
+   out, by reason. `would_be_refused` counts statements a capture would
+   pass over, such as one larger than 1 MiB. If `user` is missing, or far below the number of prompts
    you typed, your build of Claude Code writes its transcript in a way this
    reader does not know: do not rely on the capture, and report it.
 
