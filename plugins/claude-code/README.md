@@ -31,9 +31,8 @@ allow its destination for the scope: see
 
 ## Set up
 
-You need the `core-memory` command, in a version that has
-`core-memory capture`, and PostgreSQL 15 or newer. The
-[guide](../../docs/guide.md#install) covers both.
+You need the `core-memory` command, 2.7.0 or newer, and PostgreSQL 15 or
+newer. The [guide](../../docs/guide.md#install) covers both.
 
 1. Keep a config file where every session can find it, and say where it and
    the database are. An empty config file is enough to store and to recall
@@ -111,7 +110,7 @@ hold up the session. The usual causes:
 
 - `core-memory: command not found`, or `unrecognized subcommand 'capture'`:
   the command is not installed where Claude Code can find it, or is older
-  than this plugin needs.
+  than 2.7.0.
 - `core-memory.toml: No such file`: `CORE_MEMORY_CONFIG` is not set in the
   environment Claude Code runs in.
 - `scope ... is not enrolled`: run the `scope add` line above.
