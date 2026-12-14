@@ -294,6 +294,46 @@ the store to hold, the next sequence, and a hash of its own position.
 A checkpoint advances only with an `accepted` or `replay` outcome. A reader
 that restarts asks the engine for its checkpoint and resumes from there.
 
+### Reading a harness's transcript
+
+`core-memory-source-claude-code` reads the file Claude Code keeps of a
+session, and `core-memory capture claude-code` admits what it reads. It is a
+source like any other: it builds SourceEvents and offers them to the
+engine, and has no way into the store of its own.
+
+- **One record, one event.** An event is a function of its own record and
+  of nothing else: not the file's name, the line's place in it, or the
+  records around it. Its `external_id` is the record's own ID. The same
+  record read from a copy of the file, or read again after a crash, is a
+  replay.
+- **What was said, not what was done.** The person's prompts and the
+  assistant's words become events. What a tool returned is most of a
+  transcript and holds whatever was on the machine: file contents, command
+  output, at times a credential. None of it is copied into the store. The
+  model's thinking, a subagent's records and a compaction's summary are
+  left out as well: the first two are not what was said to the person, and
+  the third restates what is already stored.
+- **Strict about a format that is not a contract.** A record with a known
+  field of another type is unreadable, and one marked as the person's or
+  the assistant's in an unknown shape is counted as such. Neither is
+  guessed at. One row is given the benefit of the doubt: a prompt that
+  does not say who entered it is taken as typed, because earlier builds
+  say nothing, and leaving out what the person typed is the worse mistake.
+- **A position names a record, not its text.** The checkpoint's sequence
+  is the byte where the last stored statement's line ends, and its hash
+  covers that byte and that record's ID. A reading that starts there finds
+  the line that ends at the byte and checks it is that record. Nothing in
+  the hash is derived from what was said, so erasing a statement leaves
+  nothing of it in `checkpoints`.
+- **The position moves only with a stored statement.** Lines left out
+  after the last statement are read again next time, which costs little
+  and needs no write of its own.
+- **A file that does not hold its stored position is not read.** It is
+  another file under the same name, or was written over. Reading it from
+  its start would be safe, since each statement is known by its record,
+  but reading on from the position would store part of a session as the
+  whole, and the two cannot be told apart from inside.
+
 ## Erasing
 
 `core_memory.erase_event(event_id, reason, actor)` erases one whole message.
@@ -1973,7 +2013,7 @@ there is anything to compare it with.
 
 ```
 core-memory-contract -> core-memory-chunker -> core-memory-core
-    -> core-memory-store-postgres / core-memory-source-jsonl / core-memory-model-*
+    -> core-memory-store-postgres / core-memory-source-* / core-memory-model-*
     -> core-memory-sidecar, core-memory (facade)
 ```
 

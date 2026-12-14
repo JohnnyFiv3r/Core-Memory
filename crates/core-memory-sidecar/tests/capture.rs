@@ -98,13 +98,18 @@ fn run_in(dir: &Path, database: Option<&str>, args: &[&str], stdin: Option<&str>
     if let Some(url) = database {
         command.env("CORE_MEMORY_DATABASE_URL", url);
     }
+    finish(command, stdin.unwrap_or_default().as_bytes())
+}
+
+/// Runs a command with `input` on its standard input. One that ends
+/// without reading it, as a command that is missing does, has closed the
+/// pipe by then or has not: neither is a failure of the test.
+fn finish(mut command: Command, input: &[u8]) -> Output {
     let mut child = command.spawn().unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.unwrap_or_default().as_bytes())
-        .unwrap();
+    match child.stdin.take().unwrap().write_all(input) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => panic!("standard input: {e}"),
+        _ => {}
+    }
     child.wait_with_output().unwrap()
 }
 
@@ -222,10 +227,56 @@ fn the_hook_form_fails_with_1_and_prints_nothing_on_standard_output() {
         dir.path(),
         None,
         &hook,
-        Some(r#"{"hook_event_name": "SessionStart", "transcript_path": "/nowhere/s.jsonl"}"#),
+        Some(r#"{"hook_event_name": "SessionEnd", "transcript_path": "/nowhere/s.jsonl"}"#),
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    // A turn that ended has one. Silence would pass for having stored it.
+    let output = run_in(
+        dir.path(),
+        None,
+        &hook,
+        Some(r#"{"hook_event_name": "Stop", "transcript_path": "/nowhere/s.jsonl"}"#),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        stderr(&output).contains("nothing was captured"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// Claude Code's own examples write the path from the home directory.
+#[test]
+#[cfg(unix)]
+fn a_hooks_path_from_the_home_directory_is_found() {
+    let home = tempfile::tempdir().unwrap();
+    write(
+        &home.path().join("sessions/s1.jsonl"),
+        &[typed("u-1", "hello")],
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_core-memory"));
+    command
+        .args(["capture", "claude-code", "--scope", "work", "--hook"])
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env_remove("CORE_MEMORY_CONFIG")
+        .env_remove("CORE_MEMORY_DATABASE_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = finish(
+        command,
+        br#"{"hook_event_name": "Stop", "transcript_path": "~/sessions/s1.jsonl"}"#,
+    );
+    // The file was found: the command went on to look for its config.
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("core-memory.toml"),
+        "{}",
+        stderr(&output)
+    );
 }
 
 #[cfg(feature = "postgres-tests")]
@@ -593,6 +644,104 @@ mod with_a_store {
             install.capture("s1.jsonl")["statements"],
             json!({"accepted": 1})
         );
+    }
+
+    /// The plugin's hook lines, run the way Claude Code runs them: by a
+    /// shell, in the project's directory, with the hook's JSON on standard
+    /// input.
+    #[test]
+    #[cfg(unix)]
+    fn the_plugins_hooks_store_a_session_and_never_hold_a_turn_open() {
+        let install = Install::new();
+        let hooks: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../plugins/claude-code/hooks/hooks.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let events: Vec<&String> = hooks["hooks"].as_object().unwrap().keys().collect();
+        assert_eq!(events, ["SessionEnd", "Stop"]);
+        let line = |event: &str| {
+            let entries = hooks["hooks"][event].as_array().unwrap();
+            assert_eq!(entries.len(), 1, "{event}");
+            let hook = &entries[0]["hooks"][0];
+            assert_eq!(hook["type"], "command");
+            hook["command"].as_str().unwrap().to_owned()
+        };
+
+        let project = tempfile::tempdir().unwrap();
+        let transcript = project.path().join("s1.jsonl");
+        let built = Path::new(env!("CARGO_BIN_EXE_core-memory"))
+            .parent()
+            .unwrap();
+        let config = install.path("core-memory.toml");
+        let run = |event: &str, path: &Path, scope: Option<&str>| {
+            let input = json!({
+                "session_id": SESSION,
+                "transcript_path": transcript,
+                "cwd": project.path(),
+                "hook_event_name": event,
+            });
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", &line(event)])
+                .current_dir(project.path())
+                .env("PATH", path)
+                .env("CORE_MEMORY_CONFIG", &config)
+                .env("CORE_MEMORY_DATABASE_URL", &install.db.url)
+                .env_remove("CORE_MEMORY_SCOPE")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(scope) = scope {
+                command.env("CORE_MEMORY_SCOPE", scope);
+            }
+            finish(command, input.to_string().as_bytes())
+        };
+
+        write(&transcript, &[typed("u-1", "one"), said("a-1", "two")]);
+        let output = run("Stop", built, Some("work"));
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            install.stored(),
+            vec![pair("u-1", "one"), pair("a-1", "two")]
+        );
+
+        append(&transcript, &bytes_of(&[typed("u-2", "three")]));
+        let output = run("SessionEnd", built, Some("work"));
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(install.stored().len(), 3);
+
+        // Without a scope named, the plugin's own: not enrolled here.
+        let output = run("Stop", built, None);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            stderr(&output).contains("scope add claude-code"),
+            "{}",
+            stderr(&output)
+        );
+
+        // Exit status 2 from a Stop hook makes Claude Code carry the turn
+        // on. No failure of the command comes out as that: not a command
+        // that is missing, nor one too old to know `capture`, which fails
+        // as wrong usage does.
+        let nowhere = tempfile::tempdir().unwrap();
+        for event in ["Stop", "SessionEnd"] {
+            let output = run(event, nowhere.path(), Some("work"));
+            assert_eq!(output.status.code(), Some(1), "{event}");
+        }
+        let old = nowhere.path().join("core-memory");
+        std::fs::write(&old, "#!/bin/sh\nexit 2\n").unwrap();
+        std::fs::set_permissions(&old, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        for event in ["Stop", "SessionEnd"] {
+            let output = run(event, nowhere.path(), Some("work"));
+            assert_eq!(output.status.code(), Some(1), "{event}");
+        }
+        assert_eq!(install.stored().len(), 3);
     }
 
     /// Two hooks of one session can fire together. Whichever way their

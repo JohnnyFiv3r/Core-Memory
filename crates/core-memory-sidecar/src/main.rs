@@ -83,8 +83,11 @@ struct Cli {
 
 /// A scope's name, by the contract's rule for an identifier.
 fn scope_name(value: &str) -> Result<String, String> {
-    if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
-        return Err("a scope is 1 to 512 bytes with no control characters".into());
+    let most = core_memory_contract::event::MAX_IDENTIFIER_BYTES;
+    if value.is_empty() || value.len() > most || value.chars().any(char::is_control) {
+        return Err(format!(
+            "a scope is 1 to {most} bytes with no control characters"
+        ));
     }
     Ok(value.to_owned())
 }
@@ -107,8 +110,9 @@ enum CaptureCommand {
         transcripts: Vec<PathBuf>,
         /// Read the transcript a Claude Code hook names. The hook's JSON
         /// input is read from standard input and its `transcript_path`
-        /// taken. Prints nothing on standard output, and a transcript
-        /// that is not there yet is nothing to do.
+        /// taken. Prints nothing on standard output. A session that has
+        /// said nothing has no transcript yet, which is nothing to do,
+        /// except for a `Stop` hook: a turn that ended has one.
         #[arg(long, conflicts_with_all = ["transcripts", "dry_run"])]
         hook: bool,
         /// Store nothing and open no database. Print, for each file read
@@ -875,27 +879,45 @@ fn admit_waiting(
     }
 }
 
-/// The transcript a Claude Code hook names in the JSON it is given.
-fn hook_transcript() -> Result<PathBuf, Stop> {
+/// The transcript a Claude Code hook names in the JSON it is given, or
+/// `None` when there is none to read yet.
+fn hook_transcript() -> Result<Option<PathBuf>, Stop> {
     let mut input = String::new();
     io::stdin()
         .lock()
         .take(1 << 20)
         .read_to_string(&mut input)
         .map_err(|e| format!("the hook's input: {e}"))?;
-    serde_json::from_str::<serde_json::Value>(&input)
-        .ok()
-        .and_then(|hook| {
-            let path = hook.get("transcript_path")?.as_str()?;
-            (!path.is_empty()).then(|| PathBuf::from(path))
-        })
-        .ok_or_else(|| {
-            Stop::Failed(
-                "--hook reads the JSON a Claude Code hook is given on standard input, \
-                 and takes its `transcript_path`: there was none"
-                    .into(),
-            )
-        })
+    let hook = serde_json::from_str::<serde_json::Value>(&input).unwrap_or_default();
+    let Some(named) = hook
+        .get("transcript_path")
+        .and_then(|path| path.as_str())
+        .filter(|path| !path.is_empty())
+    else {
+        return Err(Stop::Failed(
+            "--hook reads the JSON a Claude Code hook is given on standard input, \
+             and takes its `transcript_path`: there was none"
+                .into(),
+        ));
+    };
+    // A path given from the home directory is read as a shell reads it.
+    let transcript = match (named.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => PathBuf::from(named),
+    };
+    if transcript.exists() {
+        return Ok(Some(transcript));
+    }
+    // A session that has said nothing yet has no file. A turn that ended
+    // has one: without it nothing was captured, and saying nothing would
+    // pass for having stored it.
+    if hook.get("hook_event_name").and_then(|event| event.as_str()) == Some("Stop") {
+        return Err(Stop::Failed(format!(
+            "the transcript the hook names is not there, so nothing was captured: {}",
+            transcript.display()
+        )));
+    }
+    Ok(None)
 }
 
 /// The name a transcript's position is stored under in its scope: the
@@ -937,12 +959,10 @@ fn capture_claude_code(
     dry_run: bool,
 ) -> Result<ExitCode, Stop> {
     let transcripts = if hook {
-        let transcript = hook_transcript()?;
-        // A session that has said nothing yet has no file.
-        if !transcript.exists() {
-            return Ok(ExitCode::SUCCESS);
+        match hook_transcript()? {
+            Some(transcript) => vec![transcript],
+            None => return Ok(ExitCode::SUCCESS),
         }
-        vec![transcript]
     } else {
         transcripts
     };
@@ -959,8 +979,8 @@ fn capture_claude_code(
             Some(rt) => capture_transcript(rt, scope, transcript),
         };
         let line = match result {
-            Ok(OfTranscript::Tried(line)) => line,
-            Ok(OfTranscript::Captured(captured)) => {
+            Ok(TranscriptRead::Tried(line)) => line,
+            Ok(TranscriptRead::Captured(captured)) => {
                 let busy = captured.stopped == Some("busy");
                 let line = json!({
                     "transcript": shown,
@@ -983,7 +1003,7 @@ fn capture_claude_code(
                 }
                 line
             }
-            Ok(OfTranscript::NotRead(problem)) => {
+            Ok(TranscriptRead::NotRead(problem)) => {
                 all_read = false;
                 if hook {
                     return Err(Stop::Failed(format!("{shown}: {problem}")));
@@ -1004,7 +1024,7 @@ fn capture_claude_code(
 }
 
 /// How one transcript's reading ended, when the run goes on to the next.
-enum OfTranscript {
+enum TranscriptRead {
     Captured(Captured),
     /// What a dry run prints.
     Tried(serde_json::Value),
@@ -1013,10 +1033,10 @@ enum OfTranscript {
 }
 
 /// Reads a transcript from its start and counts, storing nothing.
-fn try_transcript(scope: &str, transcript: &Path) -> Result<OfTranscript, Stop> {
+fn try_transcript(scope: &str, transcript: &Path) -> Result<TranscriptRead, Stop> {
     let file = match File::open(transcript) {
         Ok(file) => file,
-        Err(e) => return Ok(OfTranscript::NotRead(format!("cannot be opened: {e}"))),
+        Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be opened: {e}"))),
     };
     let file_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut reader = Transcript::new(BufReader::new(file), scope);
@@ -1025,7 +1045,7 @@ fn try_transcript(scope: &str, transcript: &Path) -> Result<OfTranscript, Stop> 
     let mut would_be_refused = 0u64;
     for item in reader.by_ref() {
         match item {
-            Err(e) => return Ok(OfTranscript::NotRead(format!("cannot be read: {e}"))),
+            Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be read: {e}"))),
             Ok(claude_code::Item::LeftOut { why, .. }) => {
                 *left_out.entry(why.name()).or_default() += 1;
             }
@@ -1039,7 +1059,7 @@ fn try_transcript(scope: &str, transcript: &Path) -> Result<OfTranscript, Stop> 
             }
         }
     }
-    Ok(OfTranscript::Tried(json!({
+    Ok(TranscriptRead::Tried(json!({
         "transcript": transcript.display().to_string(),
         "dry_run": true,
         "statements": statements,
@@ -1055,14 +1075,14 @@ fn capture_transcript(
     rt: &mut Runtime,
     scope: &str,
     transcript: &Path,
-) -> Result<OfTranscript, Stop> {
+) -> Result<TranscriptRead, Stop> {
     let key = match position_key(transcript) {
         Ok(key) => key,
-        Err(problem) => return Ok(OfTranscript::NotRead(problem)),
+        Err(problem) => return Ok(TranscriptRead::NotRead(problem)),
     };
     let mut file = match File::open(transcript) {
         Ok(file) => file,
-        Err(e) => return Ok(OfTranscript::NotRead(format!("cannot be opened: {e}"))),
+        Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be opened: {e}"))),
     };
     let stored = rt.store.checkpoint(scope, &key)?;
     let from = match stored {
@@ -1078,21 +1098,21 @@ fn capture_transcript(
             };
             match holds {
                 Ok(true) => state.sequence,
-                // OfTranscript on from a position this file does not have
+                // Reading on from a position this file does not have
                 // would store part of a session and call it the whole.
                 Ok(false) => {
-                    return Ok(OfTranscript::NotRead(format!(
+                    return Ok(TranscriptRead::NotRead(format!(
                         "is not the file the position stored as `{key}` was taken from, \
                          or was written over since. Nothing was read"
                     )));
                 }
-                Err(e) => return Ok(OfTranscript::NotRead(format!("cannot be read: {e}"))),
+                Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be read: {e}"))),
             }
         }
         _ => 0,
     };
     if let Err(e) = file.seek(SeekFrom::Start(from)) {
-        return Ok(OfTranscript::NotRead(format!("cannot be read: {e}")));
+        return Ok(TranscriptRead::NotRead(format!("cannot be read: {e}")));
     }
     let mut captured = Captured {
         from,
@@ -1101,7 +1121,7 @@ fn capture_transcript(
     };
     for item in Transcript::from_position(BufReader::new(file), scope, from) {
         let (end, position, mut event) = match item {
-            Err(e) => return Ok(OfTranscript::NotRead(format!("cannot be read: {e}"))),
+            Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be read: {e}"))),
             Ok(claude_code::Item::LeftOut { why, .. }) => {
                 *captured.left_out.entry(why.name()).or_default() += 1;
                 continue;
@@ -1170,7 +1190,7 @@ fn capture_transcript(
             AdmissionOutcome::IdentityConflict { .. } | AdmissionOutcome::Refused { .. } => {}
         }
     }
-    Ok(OfTranscript::Captured(captured))
+    Ok(TranscriptRead::Captured(captured))
 }
 
 fn outcome_name(o: &AdmissionOutcome) -> &'static str {
