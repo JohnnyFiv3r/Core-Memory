@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
@@ -281,6 +281,8 @@ fn a_hooks_path_from_the_home_directory_is_found() {
 
 #[cfg(feature = "postgres-tests")]
 mod with_a_store {
+    use std::path::PathBuf;
+
     use core_memory_store_postgres::testing::TestDb;
 
     use super::*;
