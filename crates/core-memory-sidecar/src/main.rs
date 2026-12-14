@@ -1,7 +1,8 @@
 //! `core-memory`: run the Core Memory engine over JSON Lines or HTTP.
 
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -10,9 +11,9 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use core_memory_contract::schema::Contract;
 use core_memory_contract::{
-    AdmissionOutcome, BusyCause, ChunkId, EventId, EventKey, FieldError, RECALL_DEFAULT_FOLLOW,
-    RECALL_DEFAULT_LIMIT, RecallMatch, RecallRequest, RecallSearch, Record, RecordKind,
-    RefusalReason, SEARCH_DEFAULT_DEPTH, SearchRequest, Sha256Digest,
+    AdmissionOutcome, BusyCause, Checkpoint, ChunkId, EventId, EventKey, FieldError,
+    RECALL_DEFAULT_FOLLOW, RECALL_DEFAULT_LIMIT, RecallMatch, RecallRequest, RecallSearch, Record,
+    RecordKind, RefusalReason, SEARCH_DEFAULT_DEPTH, SearchRequest, Sha256Digest, SourceEvent,
 };
 use core_memory_core::store::{Change, Purpose, ScopeState, Store};
 use core_memory_core::{
@@ -27,6 +28,7 @@ use core_memory_sidecar::runtime::{
     open_question_transport, open_store,
 };
 use core_memory_sidecar::{openapi, server};
+use core_memory_source_claude_code::{self as claude_code, Transcript};
 use core_memory_source_jsonl::{JsonlSource, SourceItem};
 use core_memory_store_postgres::{Enrollment, EraseOutcome, QueuedReads, Reread};
 use serde_json::json;
@@ -65,11 +67,60 @@ const EXIT_BUSY: u8 = 75;
                   that ID; 75 the store was busy or unreachable, run the command again."
 )]
 struct Cli {
-    /// The config file.
-    #[arg(long, global = true, default_value = "core-memory.toml")]
+    /// The config file. A command run from a directory that is not the
+    /// config's own, such as a hook of an agent harness, finds it by the
+    /// environment variable.
+    #[arg(
+        long,
+        global = true,
+        env = "CORE_MEMORY_CONFIG",
+        default_value = "core-memory.toml"
+    )]
     config: PathBuf,
     #[command(subcommand)]
     command: Command,
+}
+
+/// A scope's name, by the contract's rule for an identifier.
+fn scope_name(value: &str) -> Result<String, String> {
+    let most = core_memory_contract::event::MAX_IDENTIFIER_BYTES;
+    if value.is_empty() || value.len() > most || value.chars().any(char::is_control) {
+        return Err(format!(
+            "a scope is 1 to {most} bytes with no control characters"
+        ));
+    }
+    Ok(value.to_owned())
+}
+
+#[derive(Subcommand)]
+enum CaptureCommand {
+    /// Admit what the person and the assistant said in Claude Code
+    /// transcripts: one event for each thing said, under the record's own
+    /// ID, so a file read again stores nothing twice. Tool calls and what
+    /// they returned, thinking, a subagent's records and the summary of a
+    /// compaction are left out. Each file is read on from where its last
+    /// reading ended; that position is kept in the database, and moves
+    /// only with what was admitted. Prints one JSON line per file.
+    ClaudeCode {
+        /// The scope the statements are admitted to.
+        #[arg(long, allow_hyphen_values = true, value_parser = scope_name)]
+        scope: String,
+        /// Transcript files: `~/.claude/projects/<project>/<session>.jsonl`.
+        #[arg(required_unless_present = "hook")]
+        transcripts: Vec<PathBuf>,
+        /// Read the transcript a Claude Code hook names. The hook's JSON
+        /// input is read from standard input and its `transcript_path`
+        /// taken. Prints nothing on standard output. A session that has
+        /// said nothing has no transcript yet, which is nothing to do,
+        /// except for a `Stop` hook: a turn that ended has one.
+        #[arg(long, conflicts_with_all = ["transcripts", "dry_run"])]
+        hook: bool,
+        /// Store nothing and open no database. Print, for each file read
+        /// from its start, how many statements would be offered and how
+        /// many lines are left out, by reason.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -103,6 +154,12 @@ enum Command {
         /// Input file, or `-` for standard input.
         #[arg(long, default_value = "-")]
         input: String,
+    },
+    /// Read what was said in an agent harness's own record of a session,
+    /// and admit it.
+    Capture {
+        #[command(subcommand)]
+        command: CaptureCommand,
     },
     /// Write what is stored as JSON Lines records, workspace by workspace,
     /// each in the order it was committed: events with their chunks, what
@@ -406,6 +463,15 @@ fn main() -> ExitCode {
         Command::Scope { command } => scope(config, command),
         Command::Read { command } => read(config, command),
         Command::Ingest { input } => ingest(config, &input),
+        Command::Capture {
+            command:
+                CaptureCommand::ClaudeCode {
+                    scope,
+                    transcripts,
+                    hook,
+                    dry_run,
+                },
+        } => capture_claude_code(config, &scope, transcripts, hook, dry_run),
         Command::Export {
             workspace,
             scope,
@@ -759,25 +825,7 @@ fn ingest(config_path: &Path, input: &str) -> Result<ExitCode, Stop> {
                 },
             ),
             SourceItem::Event { line, event } => {
-                let mut attempt = 0;
-                let outcome = loop {
-                    // The operator who holds the database may write any scope.
-                    match rt.engine.admit(&mut rt.store, &ScopeGrants::All, &event) {
-                        Ok(outcome) => break outcome,
-                        Err(EngineError::Store(StoreError::Unavailable(cause))) => {
-                            attempt += 1;
-                            report::log(json!({"store_unavailable": cause, "line": line}));
-                            if attempt >= BUSY_ATTEMPTS {
-                                break AdmissionOutcome::Busy {
-                                    retry_after_ms: BUSY_WAIT.as_millis() as u64,
-                                    cause: BusyCause::Capacity,
-                                };
-                            }
-                            std::thread::sleep(BUSY_WAIT);
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                };
+                let outcome = admit_waiting(&mut rt, &event, "line", line)?;
                 (line, Some(event.external_id.clone()), outcome)
             }
         };
@@ -800,6 +848,349 @@ fn ingest(config_path: &Path, input: &str) -> Result<ExitCode, Stop> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// Admits `event`, trying again for a while when the store cannot take it
+/// now. `place` and `at` say in the log which piece of the input it was.
+fn admit_waiting(
+    rt: &mut Runtime,
+    event: &SourceEvent,
+    place: &'static str,
+    at: u64,
+) -> Result<AdmissionOutcome, Stop> {
+    let mut attempt = 0;
+    loop {
+        // The operator who holds the database may write any scope.
+        match rt.engine.admit(&mut rt.store, &ScopeGrants::All, event) {
+            Ok(outcome) => return Ok(outcome),
+            Err(EngineError::Store(StoreError::Unavailable(cause))) => {
+                attempt += 1;
+                report::log(json!({"store_unavailable": cause, place: at}));
+                if attempt >= BUSY_ATTEMPTS {
+                    return Ok(AdmissionOutcome::Busy {
+                        retry_after_ms: BUSY_WAIT.as_millis() as u64,
+                        cause: BusyCause::Capacity,
+                    });
+                }
+                std::thread::sleep(BUSY_WAIT);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// The transcript a Claude Code hook names in the JSON it is given, or
+/// `None` when there is none to read yet.
+fn hook_transcript() -> Result<Option<PathBuf>, Stop> {
+    let mut input = String::new();
+    io::stdin()
+        .lock()
+        .take(1 << 20)
+        .read_to_string(&mut input)
+        .map_err(|e| format!("the hook's input: {e}"))?;
+    let hook = serde_json::from_str::<serde_json::Value>(&input).unwrap_or_default();
+    let Some(named) = hook
+        .get("transcript_path")
+        .and_then(|path| path.as_str())
+        .filter(|path| !path.is_empty())
+    else {
+        return Err(Stop::Failed(
+            "--hook reads the JSON a Claude Code hook is given on standard input, \
+             and takes its `transcript_path`: there was none"
+                .into(),
+        ));
+    };
+    // A path given from the home directory is read as a shell reads it.
+    let transcript = match (named.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => PathBuf::from(named),
+    };
+    if transcript.exists() {
+        return Ok(Some(transcript));
+    }
+    // A session that has said nothing yet has no file. A turn that ended
+    // has one: without it nothing was captured, and saying nothing would
+    // pass for having stored it.
+    if hook.get("hook_event_name").and_then(|event| event.as_str()) == Some("Stop") {
+        return Err(Stop::Failed(format!(
+            "the transcript the hook names is not there, so nothing was captured: {}",
+            transcript.display()
+        )));
+    }
+    Ok(None)
+}
+
+/// The name a transcript's position is stored under in its scope: the
+/// file's own name, which is its session's ID, so the position is found
+/// again wherever the file is moved to.
+fn position_key(transcript: &Path) -> Result<String, String> {
+    let key = transcript
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(|stem| format!("claude-code/{stem}"))
+        .filter(|key| {
+            key.len() <= core_memory_contract::event::MAX_CHECKPOINT_KEY_BYTES
+                && !key.chars().any(char::is_control)
+        });
+    key.ok_or_else(|| {
+        "the file's name cannot name a stored position: it is not text, or is too long".into()
+    })
+}
+
+/// What reading one transcript came to.
+#[derive(Default)]
+struct Captured {
+    /// The byte the reading started from, and the byte the stored
+    /// position stands at after it.
+    from: u64,
+    to: u64,
+    /// Statements by how their admission ended.
+    statements: BTreeMap<&'static str, u64>,
+    left_out: BTreeMap<&'static str, u64>,
+    /// Why the reading ended before the file did, when it did.
+    stopped: Option<&'static str>,
+}
+
+fn capture_claude_code(
+    config_path: &Path,
+    scope: &str,
+    transcripts: Vec<PathBuf>,
+    hook: bool,
+    dry_run: bool,
+) -> Result<ExitCode, Stop> {
+    let transcripts = if hook {
+        match hook_transcript()? {
+            Some(transcript) => vec![transcript],
+            None => return Ok(ExitCode::SUCCESS),
+        }
+    } else {
+        transcripts
+    };
+    let mut rt = if dry_run {
+        None
+    } else {
+        Some(Runtime::open(config_path)?)
+    };
+    let mut all_read = true;
+    for transcript in &transcripts {
+        let shown = transcript.display().to_string();
+        let result = match &mut rt {
+            None => try_transcript(scope, transcript),
+            Some(rt) => capture_transcript(rt, scope, transcript),
+        };
+        let line = match result {
+            Ok(TranscriptRead::Tried(line)) => line,
+            Ok(TranscriptRead::Captured(captured)) => {
+                let busy = captured.stopped == Some("busy");
+                let line = json!({
+                    "transcript": shown,
+                    "from": captured.from,
+                    "to": captured.to,
+                    "statements": captured.statements,
+                    "left_out": captured.left_out,
+                    "stopped": captured.stopped,
+                });
+                if busy {
+                    if !hook {
+                        report::print(line)?;
+                    }
+                    // The same command reads on from here when it is run
+                    // again: the position moved with what was stored.
+                    return Err(Stop::StoreBusy(
+                        "the store could not take a statement now. Nothing after it was read"
+                            .into(),
+                    ));
+                }
+                line
+            }
+            Ok(TranscriptRead::NotRead(problem)) => {
+                all_read = false;
+                if hook {
+                    return Err(Stop::Failed(format!("{shown}: {problem}")));
+                }
+                json!({"transcript": shown, "problem": problem})
+            }
+            Err(stop) => return Err(stop),
+        };
+        if !hook {
+            report::print(line)?;
+        }
+    }
+    Ok(if all_read {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// How one transcript's reading ended, when the run goes on to the next.
+enum TranscriptRead {
+    Captured(Captured),
+    /// What a dry run prints.
+    Tried(serde_json::Value),
+    /// The file was not read, and why. The message holds nothing of it.
+    NotRead(String),
+}
+
+/// Reads a transcript from its start and counts, storing nothing.
+fn try_transcript(scope: &str, transcript: &Path) -> Result<TranscriptRead, Stop> {
+    let file = match File::open(transcript) {
+        Ok(file) => file,
+        Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be opened: {e}"))),
+    };
+    let file_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut reader = Transcript::new(BufReader::new(file), scope);
+    let mut statements: BTreeMap<String, u64> = BTreeMap::new();
+    let mut left_out: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut would_be_refused = 0u64;
+    for item in reader.by_ref() {
+        match item {
+            Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be read: {e}"))),
+            Ok(claude_code::Item::LeftOut { why, .. }) => {
+                *left_out.entry(why.name()).or_default() += 1;
+            }
+            Ok(claude_code::Item::Statement { event, .. }) => {
+                if event.validate().is_err() {
+                    would_be_refused += 1;
+                    continue;
+                }
+                let role = event.actor.and_then(|actor| actor.role).unwrap_or_default();
+                *statements.entry(role).or_default() += 1;
+            }
+        }
+    }
+    Ok(TranscriptRead::Tried(json!({
+        "transcript": transcript.display().to_string(),
+        "dry_run": true,
+        "statements": statements,
+        "would_be_refused": would_be_refused,
+        "left_out": left_out,
+        "read_to": reader.end(),
+        "file_bytes": file_bytes,
+    })))
+}
+
+/// Admits what was said in a transcript since its stored position.
+fn capture_transcript(
+    rt: &mut Runtime,
+    scope: &str,
+    transcript: &Path,
+) -> Result<TranscriptRead, Stop> {
+    let key = match position_key(transcript) {
+        Ok(key) => key,
+        Err(problem) => return Ok(TranscriptRead::NotRead(problem)),
+    };
+    let mut file = match File::open(transcript) {
+        Ok(file) => file,
+        Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be opened: {e}"))),
+    };
+    let stored = rt.store.checkpoint(scope, &key)?;
+    let from = match stored {
+        Some(state) if state.sequence > 0 => {
+            let holds = match state.hash {
+                Some(hash) => claude_code::position_holds(
+                    &mut file,
+                    state.sequence,
+                    &hash,
+                    claude_code::DEFAULT_MAX_LINE_BYTES,
+                ),
+                None => Ok(false),
+            };
+            match holds {
+                Ok(true) => state.sequence,
+                // Reading on from a position this file does not have
+                // would store part of a session and call it the whole.
+                Ok(false) => {
+                    return Ok(TranscriptRead::NotRead(format!(
+                        "is not the file the position stored as `{key}` was taken from, \
+                         or was written over since. Nothing was read"
+                    )));
+                }
+                Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be read: {e}"))),
+            }
+        }
+        _ => 0,
+    };
+    if let Err(e) = file.seek(SeekFrom::Start(from)) {
+        return Ok(TranscriptRead::NotRead(format!("cannot be read: {e}")));
+    }
+    let mut captured = Captured {
+        from,
+        to: from,
+        ..Captured::default()
+    };
+    for item in Transcript::from_position(BufReader::new(file), scope, from) {
+        let (end, position, mut event) = match item {
+            Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be read: {e}"))),
+            Ok(claude_code::Item::LeftOut { why, .. }) => {
+                *captured.left_out.entry(why.name()).or_default() += 1;
+                continue;
+            }
+            Ok(claude_code::Item::Statement {
+                end,
+                position,
+                event,
+            }) => (end, position, event),
+        };
+        // The position moves in the transaction that stores the
+        // statement, and past the lines before it that were left out.
+        event.checkpoint = Some(Checkpoint {
+            key: key.clone(),
+            expected_sequence: captured.to,
+            next_sequence: end,
+            hash: position,
+        });
+        let outcome = admit_waiting(rt, &event, "transcript_byte", end)?;
+        let name = match &outcome {
+            AdmissionOutcome::Refused { reason, .. } => match reason {
+                RefusalReason::Tombstoned => "tombstoned",
+                RefusalReason::Oversize => "oversize",
+                RefusalReason::Malformed => "malformed",
+                // Nothing is captured for a scope that is not enrolled,
+                // or is paused or revoked, and no later statement would
+                // fare better.
+                RefusalReason::ScopeDenied => {
+                    return Err(Stop::Failed(format!(
+                        "scope `{scope}` is not enrolled. Enroll it with \
+                         `core-memory scope add {scope} --workspace <workspace>`"
+                    )));
+                }
+                RefusalReason::ScopeNotActive => {
+                    return Err(Stop::Failed(format!(
+                        "scope `{scope}` is paused or revoked: nothing is captured for it"
+                    )));
+                }
+                RefusalReason::InvalidProfile => {
+                    return Err(Stop::Failed(format!(
+                        "the profile `{}` cannot admit a transcript's statements",
+                        claude_code::PROFILE_ID
+                    )));
+                }
+            },
+            other => outcome_name(other),
+        };
+        *captured.statements.entry(name).or_default() += 1;
+        match outcome {
+            AdmissionOutcome::Accepted { .. } | AdmissionOutcome::Replay { .. } => {
+                captured.to = end;
+            }
+            // Another reading of this file is ahead of this one, and
+            // stores what this one would.
+            AdmissionOutcome::CheckpointConflict { .. } => {
+                captured.stopped = Some("checkpoint_conflict");
+                break;
+            }
+            AdmissionOutcome::Busy { .. } => {
+                captured.stopped = Some("busy");
+                break;
+            }
+            // Passed over: a statement that was erased, is too large, or
+            // is stored already with other content. The position moves
+            // past it with the next statement that is stored.
+            AdmissionOutcome::IdentityConflict { .. } | AdmissionOutcome::Refused { .. } => {}
+        }
+    }
+    Ok(TranscriptRead::Captured(captured))
 }
 
 fn outcome_name(o: &AdmissionOutcome) -> &'static str {

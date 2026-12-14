@@ -10,6 +10,7 @@ version; [architecture.md](architecture.md) is the design behind it.
 - [Workspaces and scopes](#workspaces-and-scopes)
 - [Over HTTP](#over-http)
 - [Checkpoints](#checkpoints)
+- [Capturing Claude Code sessions](#capturing-claude-code-sessions)
 - [Reading with a model](#reading-with-a-model)
   ([your ChatGPT plan](#using-your-chatgpt-plan), [tool calls](#tool-calls))
 - [Judging how memories relate](#judging-how-memories-relate)
@@ -190,6 +191,122 @@ The position advances in the same transaction as the event, and only from
 `expected_sequence`. If another reader moved it first, the outcome is
 `checkpoint_conflict` with the stored sequence, and the event is not stored.
 After a restart the reader asks `GET /v1/checkpoints` where to resume.
+
+## Capturing Claude Code sessions
+
+Claude Code keeps each session as a JSON Lines file,
+`~/.claude/projects/<project>/<session>.jsonl`, and appends to it as the
+session runs. `core-memory capture claude-code` reads those files and admits
+what was said in them: what the person typed and what the assistant
+answered, one event each.
+
+```bash
+core-memory capture claude-code --scope work --dry-run ~/.claude/projects/*/*.jsonl   # count, store nothing
+core-memory capture claude-code --scope work ~/.claude/projects/*/*.jsonl             # store
+```
+
+It calls no model. A reader, a judge or an embedder reads what was captured
+later, as it reads anything else that is stored, and only for a scope that
+allows its destination.
+
+**What an event holds.** Each is made from one record of the file and from
+nothing else, so a file read again gives the same events.
+
+| Field | Value |
+|---|---|
+| `source_ns` | `claude-code/sessions` |
+| `external_id` | The record's `uuid`. |
+| `profile_id` | `core.chat_transcript` |
+| `content` | The text, byte for byte. A reply's text blocks are joined by a blank line. |
+| `actor` | `user`, a `human`, for what the person typed. `claude-code`, an `agent` with the role `assistant`, for a reply. |
+| `occurred_at` | The record's `timestamp`. |
+| `structure.session` | The record's `sessionId`, so a judge is told which statements belong to one session. |
+| `attributes.cwd` | The directory the session was working in. |
+| `parser_contract_version` | `claude-code-transcript/1` |
+
+A statement is known by its record's ID, whichever file it is found in. A
+session's file copied or moved is read as the same statements, and they
+come back as replays.
+
+**What is left out.** Every line that gives no event is counted under one
+of these names. A line is never quoted, in the answer or in a log.
+
+| Name | What it was |
+|---|---|
+| `tool_result` | What a tool returned. No file's contents and no command's output are stored. |
+| `no_text` | The model's thinking, a tool call, or pictures with no words. |
+| `other_record` | The harness's own bookkeeping. |
+| `subagent` | A subagent's record. |
+| `harness` | A row the harness wrote itself: an interruption, the echo of a local command, an error from the API. |
+| `compact_summary` | The summary that stands in for earlier turns after a compaction. |
+| `not_typed` | Entered by something other than the person, such as a notification. |
+| `unrecognised` | Marked as the person's or the assistant's, in a shape this reader does not know. |
+| `no_identity` | A statement with no usable `uuid`. |
+| `unreadable` | Not JSON, or a known field of another type. |
+| `too_long` | A line over 64 MiB. |
+
+**Where a reading ends.** The position in each file is a
+[checkpoint](#checkpoints) of the scope, named `claude-code/<file name>`:
+the byte where the last stored statement's line ends. It moves in the
+transaction that stores a statement, so a reading that is cut short loses
+nothing and repeats nothing, and two readings of one file at once store
+each statement once. A line counts once it ends in a line feed: one that
+Claude Code is still writing waits for the next reading.
+
+For each file the command prints one line:
+
+```json
+{"transcript":"s1.jsonl","from":0,"to":1661,"statements":{"accepted":3},"left_out":{"no_text":1,"tool_result":1},"stopped":null}
+```
+
+`statements` counts by outcome. Beside `accepted` and `replay`, a statement
+may be passed over: `tombstoned` (it was erased, and stays erased),
+`oversize` (over the profile's 1 MiB), `malformed`, or `identity_conflict`
+(a record with this ID is stored with other content). The position moves
+past it with the next statement that is stored. `stopped` is
+`checkpoint_conflict` when another reading of the file was ahead of this
+one and stores what this one would.
+
+A file is not read, and the command says so and ends with status 1 after
+the other files, when its stored position is not in it: it is another file
+under the same name, or was written over. Reading on would store part of a
+session as if it were the whole. Nothing is captured for a scope that is
+not enrolled, or is paused or revoked: the command stops and says which.
+
+**From a hook.** With `--hook` the command reads the JSON that Claude Code
+gives a hook on standard input, and takes the transcript it names:
+
+```bash
+core-memory capture claude-code --scope work --hook
+```
+
+It prints nothing on standard output, and fails with status 1 or 75, never
+2, which from a `Stop` hook would make Claude Code carry the turn on. A
+session that has said nothing has no transcript yet, and that is nothing
+to do; a `Stop` hook whose transcript is not there fails, because a turn
+that ended has one. A hook runs in
+the project's directory, not the config's: name the config file in
+`CORE_MEMORY_CONFIG`, which every command reads when `--config` is not
+given.
+
+The [Claude Code plugin](../plugins/claude-code/README.md) in this
+repository is that line as a `Stop` and a `SessionEnd` hook, and a skill
+that tells Claude how to recall. Run on a file by hand, the same command
+stores sessions from before the plugin was installed, or one whose hooks
+did not run.
+
+**Before relying on it.** The transcript's format is Claude Code's own, not
+a published contract, and this reader was checked against the files of
+Claude Code 2.1.332 to 2.1.346. `--dry-run` reads files from their start,
+opens no database and prints the counts:
+
+```json
+{"transcript":"s1.jsonl","dry_run":true,"statements":{"assistant":1,"user":2},"would_be_refused":0,"left_out":{"no_text":1,"tool_result":1},"read_to":1661,"file_bytes":1661}
+```
+
+If `user` is missing or far below the prompts that were typed, or
+`unrecognised` and `unreadable` are not small, the files are written in a
+way this reader does not know.
 
 ## Versions of one thing
 

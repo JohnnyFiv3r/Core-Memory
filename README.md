@@ -285,6 +285,7 @@ crates/
 ├── core-memory-core/             the pipeline, and the Store and ModelTransport traits
 ├── core-memory-store-postgres/   the PostgreSQL store, its schema and migrations
 ├── core-memory-source-jsonl/     SourceEvents read from JSON Lines
+├── core-memory-source-claude-code/  what was said in a Claude Code session
 ├── core-memory-model-http/       what the model transports share
 ├── core-memory-model-anthropic/  Anthropic
 ├── core-memory-model-openai/     OpenAI and OpenAI-compatible servers
@@ -295,6 +296,7 @@ crates/
 Other useful folders:
 
 * examples/ the quickstart's events and config
+* plugins/claude-code/ the Claude Code plugin: capture on each turn, and a recall skill
 * eval/ the live-model evaluations and their results
 * fixtures/ golden exports the tests compare against
 * docs/ the guide, the architecture and what became of 1.x
