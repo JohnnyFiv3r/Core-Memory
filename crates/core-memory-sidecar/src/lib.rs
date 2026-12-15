@@ -4,6 +4,7 @@
 pub mod config;
 pub mod login;
 pub mod openapi;
+pub mod pair;
 pub mod reading;
 pub mod report;
 pub mod runtime;

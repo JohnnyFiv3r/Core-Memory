@@ -266,6 +266,23 @@ table name_links
   index name_links_b_idx (b_bead)
   primary key name_links_pkey (workspace_id, seq)
 
+table nominations
+  workspace_id text not null
+  seq bigint not null
+  request_id text not null
+  new_bead uuid not null
+  other_bead uuid not null
+  call_id uuid not null
+  nominated_at timestamp with time zone not null
+  may: engine select insert
+  row security: on; policies: engine (all to core_memory_engine)
+  trigger nominations_fixed BEFORE DELETE OR UPDATE FOR EACH ROW EXECUTE FUNCTION core_memory.refuse_change()
+  trigger nominations_no_truncate BEFORE TRUNCATE FOR EACH STATEMENT EXECUTE FUNCTION core_memory.refuse_change()
+  trigger nominations_shape BEFORE INSERT FOR EACH ROW EXECUTE FUNCTION core_memory.nominations_keep_their_shape()
+  unique nominations_call_id_key (call_id)
+  primary key nominations_pkey (workspace_id, seq)
+  unique nominations_workspace_id_request_id_key (workspace_id, request_id)
+
 table outbound_calls
   call_id uuid not null
   workspace_id text not null
@@ -287,7 +304,9 @@ table outbound_calls
   row security: on; policies: engine (all to core_memory_engine)
   trigger outbound_calls_fixed BEFORE DELETE OR UPDATE FOR EACH ROW EXECUTE FUNCTION core_memory.refuse_change()
   trigger outbound_calls_no_truncate BEFORE TRUNCATE FOR EACH STATEMENT EXECUTE FUNCTION core_memory.refuse_change()
+  trigger outbound_calls_pair BEFORE INSERT FOR EACH ROW WHEN ((new.purpose = 'pair_read'::text)) EXECUTE FUNCTION core_memory.pair_reads_are_nominated()
   index outbound_calls_budget_idx (workspace_id, binding_id, permitted_at)
+  unique outbound_calls_pair_repair_idx (repairs) partial
   primary key outbound_calls_pkey (call_id)
   unique outbound_calls_workspace_id_seq_key (workspace_id, seq)
 
@@ -578,6 +597,12 @@ function name_links_carry_scopes() returns trigger
   runs as its caller; search_path=pg_catalog, pg_temp
   may call: no role
 function name_links_within_their_chunks() returns trigger
+  runs as its caller; search_path=pg_catalog, pg_temp
+  may call: no role
+function nominations_keep_their_shape() returns trigger
+  runs as its caller; search_path=pg_catalog, pg_temp
+  may call: no role
+function pair_reads_are_nominated() returns trigger
   runs as its caller; search_path=pg_catalog, pg_temp
   may call: no role
 function refuse_change() returns trigger

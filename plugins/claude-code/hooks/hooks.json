@@ -1,0 +1,27 @@
+{
+  "description": "Stores what was said since the last reading, when a turn ends and when the session ends.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "core-memory capture claude-code --scope \"${CORE_MEMORY_SCOPE:-claude-code}\" --hook || exit 1",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "core-memory capture claude-code --scope \"${CORE_MEMORY_SCOPE:-claude-code}\" --hook || exit 1",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

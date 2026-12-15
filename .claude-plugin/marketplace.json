@@ -1,0 +1,14 @@
+{
+  "name": "core-memory",
+  "description": "The Claude Code plugin of the Core Memory engine.",
+  "owner": {
+    "name": "Core Memory"
+  },
+  "plugins": [
+    {
+      "name": "core-memory",
+      "source": "./plugins/claude-code",
+      "description": "Keeps what is said in Claude Code sessions in your own Core Memory database, and lets Claude look it up."
+    }
+  ]
+}

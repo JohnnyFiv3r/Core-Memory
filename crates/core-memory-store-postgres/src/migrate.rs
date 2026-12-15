@@ -55,8 +55,13 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 8,
+        name: "nominations",
+        sql: include_str!("../sql/0008_nominations.sql"),
+    },
+    Migration {
+        version: 9,
         name: "found",
-        sql: include_str!("../sql/0008_found.sql"),
+        sql: include_str!("../sql/0009_found.sql"),
     },
 ];
 

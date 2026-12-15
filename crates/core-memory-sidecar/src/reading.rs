@@ -177,7 +177,22 @@ pub fn describe(round: &Round) -> serde_json::Value {
             "reply_faults": report.reply_faults.iter().map(|fault| fault.as_str()).collect::<Vec<_>>(),
             "quotes_dropped": report.quotes_dropped,
         }}),
-        Round::Judged(report) => json!({"judged": {
+        Round::Judged(report) => describe_judged(report),
+        Round::Embedded(report) => json!({"embedded": {
+            "scope": report.scope,
+            "chunks": report.chunks,
+            "stored": report.stored,
+            "dropped": report.dropped,
+            "calls": report.calls,
+            "input_tokens": report.input_tokens,
+            "problem": report.problem,
+        }}),
+    }
+}
+
+/// One read by a judge as a log line.
+pub fn describe_judged(report: &JudgeReport) -> serde_json::Value {
+    json!({"judged": {
             "workspace": report.workspace,
             "second_read": report.second_read,
             "new_beads": report.new_beads,
@@ -200,17 +215,7 @@ pub fn describe(round: &Round) -> serde_json::Value {
             "cache_write_tokens": report.cache_write_tokens,
             "problem": report.problem,
             "reply_faults": report.reply_faults.iter().map(|fault| fault.as_str()).collect::<Vec<_>>(),
-        }}),
-        Round::Embedded(report) => json!({"embedded": {
-            "scope": report.scope,
-            "chunks": report.chunks,
-            "stored": report.stored,
-            "dropped": report.dropped,
-            "calls": report.calls,
-            "input_tokens": report.input_tokens,
-            "problem": report.problem,
-        }}),
-    }
+    }})
 }
 
 /// A judge as a log line: its binding, where it sends text, and the

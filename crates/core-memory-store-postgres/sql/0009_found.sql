@@ -1,4 +1,4 @@
--- Migration 8: a judge's read says which beads a search found for it.
+-- Migration 9: a judge's read says which beads a search found for it.
 --
 -- A read is shown the beads nearest in time to the new ones, and since
 -- this migration a few from further back that hold a new bead's words.
