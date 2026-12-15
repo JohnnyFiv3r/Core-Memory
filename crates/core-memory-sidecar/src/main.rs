@@ -1845,7 +1845,7 @@ fn check(config_path: &Path) -> Result<ExitCode, Stop> {
             "model": binding.model,
             "destination": binding.destination().map_err(|e| e.to_string())?,
             // The header each call carries its ID under, or null: its calls
-            // carry none and can never be accounted for afterwards.
+            // carry none, and one that never says how it ended stays open.
             "request_id_header": binding.request_id_header,
         }))?;
     }

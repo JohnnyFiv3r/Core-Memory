@@ -61,7 +61,8 @@ pub struct BindingConfig {
     /// be matched to the call's receipt after a call that never said how
     /// it ended. The ID is all that is added and it is never part of what
     /// the model reads. Written in lower case. Without it nothing is
-    /// added, and such a call can never be accounted for later.
+    /// added, and nobody can say later what became of such a call: only
+    /// its own result can.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id_header: Option<String>,
     /// Whether the binding's calls are made as one person's signed-in

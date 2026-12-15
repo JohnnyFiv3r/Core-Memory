@@ -29,7 +29,7 @@ silicon), so no Rust toolchain is needed:
 
 ```bash
 uv tool install core-memory     # or: pipx install core-memory
-core-memory --version           # core-memory 2.8.0
+core-memory --version           # core-memory 2.9.0
 ```
 
 The engine needs PostgreSQL 15 or newer. The package holds only the command:
@@ -923,9 +923,10 @@ your data. It is still something more sent to the provider, so it is sent
 only where a binding names it. The setting changes nothing a model is
 asked and no read's identity.
 
-A call that carried no ID can never be accounted for: a time or a lease
-that ran out does not say which request a record is of. That includes
-every call made before this setting was on.
+For a call that carried no ID, nobody can say afterwards what became of
+it: a time or a lease that ran out does not say which request a record is
+of. Only its own result can, and if that never comes the call stays open.
+That includes every call made before this setting was on.
 
 ### See the open calls
 
@@ -969,6 +970,16 @@ and `failed` set aside. `call open` prints up to `--limit` calls (100
 unless set, at most 1,000) in the order they were permitted; give
 `--after` the last `seq` printed to go on.
 
+A call with a result that says what happened is closed, and `call open`
+does not print it. That includes a check the provider declined: its
+`result` is `refused`, its token counts are null, what it reserved is
+still counted, and the check itself is set aside under `work.failed` for
+`core-memory read retry` to put back. There is nothing to find out about
+such a call, and `call resolve` answers `outcome_known`. To read one,
+give `call show` its ID: `read pair` prints the IDs of the calls a run
+made under `sent`, and the view `core_memory.call_outcomes` holds every
+call.
+
 ### Say what you found
 
 Look the call up by its ID in the provider's or the gateway's record, then
@@ -1004,12 +1015,18 @@ It prints one line, `{"workspace":…,"call_id":…,"result":…}`:
 |---|---|---|
 | `resolved` | The finding is recorded. | 0 |
 | `unchanged` | The same finding, evidence and reference were recorded already. Nothing was written. Asked again after an answer was lost, this is what you get. | 0 |
-| `in_flight` | The call is being made. Ask again once its lease has run out. | 75 |
+| `conflicts` | Something else is recorded for the call. It stands. | 1 |
 | `unknown_call` | The workspace has no call with that ID. | 3 |
 | `not_this_call` | The purpose, binding revision, destination or attempt is not the receipt's. | 1 |
-| `no_request_id` | The call carried no ID. | 1 |
-| `outcome_known` | The call has a result that says what happened. | 1 |
-| `conflicts` | Something else is recorded for the call. It stands. | 1 |
+| `outcome_known` | The call has a result that says what happened. Nothing is owed for it, whether or not it carried an ID. | 1 |
+| `no_request_id` | The call has not said how it ended, and it carried no ID. No finding can be recorded for it, now or later. Its own worker may still finish. | 1 |
+| `in_flight` | The call carried its ID and is being made. Ask again once its lease has run out. | 75 |
+
+The last three are asked in that order, so `no_request_id` is only ever
+said of a call that is open. It says what can be recorded from outside,
+and nothing of whether the call is over. A call with no result may still
+record its own, while it is `in_flight` or after: asked again then, the
+answer is `outcome_known`. `call show` says where the call stands now.
 
 The engine checks that what you say is about this permit and that the
 call's outcome is open. It cannot read the provider's record: the finding
@@ -1697,10 +1714,11 @@ the `links` view and changes no table, so it takes a moment on a store of
 any size. 2.4.0 and 2.5.0 added none, so each runs on a 2.3.0 database as
 it is. 2.6.0 released migrations 6 and 7: run `core-memory migrate` from
 the new build before its engines start. 2.6.1, 2.6.2 and 2.7.0 added none,
-so each runs on a 2.6.0 database as it is. 2.8.0 released migration 8: run
-`core-memory migrate` from the new build before its engines start.
-Migrations 9 and 10 follow 2.8.0 and are not released yet. A database
-created by a build from before 2.0.0 must be recreated, not migrated.
+so each runs on a 2.6.0 database as it is. 2.8.0 released migration 8 and
+2.9.0 migration 9: for each, run `core-memory migrate` from the new build
+before its engines start. Migration 10 follows 2.9.0 and is not released
+yet. A database created by a build from before 2.0.0 must be recreated,
+not migrated.
 
 Migration 9 adds what is needed to say
 [what became of a call](#what-became-of-a-call): the `call_resolutions`
