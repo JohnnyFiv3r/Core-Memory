@@ -29,7 +29,7 @@ silicon), so no Rust toolchain is needed:
 
 ```bash
 uv tool install core-memory     # or: pipx install core-memory
-core-memory --version           # core-memory 2.8.0
+core-memory --version           # core-memory 2.9.0
 ```
 
 The engine needs PostgreSQL 15 or newer. The package holds only the command:
@@ -1637,10 +1637,10 @@ the `links` view and changes no table, so it takes a moment on a store of
 any size. 2.4.0 and 2.5.0 added none, so each runs on a 2.3.0 database as
 it is. 2.6.0 released migrations 6 and 7: run `core-memory migrate` from
 the new build before its engines start. 2.6.1, 2.6.2 and 2.7.0 added none,
-so each runs on a 2.6.0 database as it is. 2.8.0 released migration 8: run
-`core-memory migrate` from the new build before its engines start.
-Migration 9 follows 2.8.0 and is not released yet. A database created by
-a build from before 2.0.0 must be recreated, not migrated.
+so each runs on a 2.6.0 database as it is. 2.8.0 released migration 8 and
+2.9.0 migration 9: for each, run `core-memory migrate` from the new build
+before its engines start. A database created by a build from before 2.0.0
+must be recreated, not migrated.
 
 Migration 9 adds what is needed to say
 [what became of a call](#what-became-of-a-call): the `call_resolutions`
