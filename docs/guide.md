@@ -10,6 +10,7 @@ version; [architecture.md](architecture.md) is the design behind it.
 - [Workspaces and scopes](#workspaces-and-scopes)
 - [Over HTTP](#over-http)
 - [Checkpoints](#checkpoints)
+- [Capturing Claude Code sessions](#capturing-claude-code-sessions)
 - [Reading with a model](#reading-with-a-model)
   ([your ChatGPT plan](#using-your-chatgpt-plan), [tool calls](#tool-calls))
 - [Judging how memories relate](#judging-how-memories-relate)
@@ -28,7 +29,7 @@ silicon), so no Rust toolchain is needed:
 
 ```bash
 uv tool install core-memory     # or: pipx install core-memory
-core-memory --version           # core-memory 2.6.2
+core-memory --version           # core-memory 2.8.0
 ```
 
 The engine needs PostgreSQL 15 or newer. The package holds only the command:
@@ -190,6 +191,130 @@ The position advances in the same transaction as the event, and only from
 `expected_sequence`. If another reader moved it first, the outcome is
 `checkpoint_conflict` with the stored sequence, and the event is not stored.
 After a restart the reader asks `GET /v1/checkpoints` where to resume.
+
+## Capturing Claude Code sessions
+
+Claude Code keeps each session as a JSON Lines file,
+`~/.claude/projects/<project>/<session>.jsonl`, and appends to it as the
+session runs. `core-memory capture claude-code` reads those files and admits
+what was said in them: what the person typed and what the assistant
+answered, one event each.
+
+```bash
+core-memory capture claude-code --scope work --dry-run ~/.claude/projects/*/*.jsonl   # count, store nothing
+core-memory capture claude-code --scope work ~/.claude/projects/*/*.jsonl             # store
+```
+
+It calls no model. A reader, a judge or an embedder reads what was captured
+later, as it reads anything else that is stored, and only for a scope that
+allows its destination.
+
+**What an event holds.** Each is made from one record of the file and from
+nothing else, so a file read again gives the same events.
+
+| Field | Value |
+|---|---|
+| `source_ns` | `claude-code/sessions` |
+| `external_id` | The record's `uuid`. |
+| `profile_id` | `core.chat_transcript` |
+| `content` | The text, byte for byte. A reply's text blocks are joined by a blank line. |
+| `actor` | `user`, a `human`, for what the person typed. `claude-code`, an `agent` with the role `assistant`, for a reply. |
+| `occurred_at` | The record's `timestamp`. |
+| `structure.session` | The record's `sessionId`, so a judge is told which statements belong to one session. |
+| `attributes.cwd` | The directory the session was working in. |
+| `parser_contract_version` | `claude-code-transcript/1` |
+
+A statement is known by its record's ID, whichever file it is found in. A
+session's file copied or moved is read as the same statements, and they
+come back as replays.
+
+**What is left out.** Every line that gives no event is counted under one
+of these names. A line is never quoted, in the answer or in a log.
+
+| Name | What it was |
+|---|---|
+| `tool_result` | What a tool returned. No file's contents and no command's output are stored. |
+| `no_text` | The model's thinking, a tool call, or pictures with no words. |
+| `other_record` | The harness's own bookkeeping. |
+| `subagent` | A subagent's record. |
+| `harness` | A row the harness wrote itself: an interruption, the echo of a local command, an error from the API. |
+| `compact_summary` | The summary that stands in for earlier turns after a compaction. |
+| `not_typed` | Entered by something other than the person, such as a notification. |
+| `unrecognised` | Marked as the person's or the assistant's, in a shape this reader does not know. |
+| `no_identity` | A statement with no usable `uuid`. |
+| `unreadable` | Not JSON, or a known field of another type. |
+| `too_long` | A line over 64 MiB. |
+
+**Where a reading ends.** The position in each file is a
+[checkpoint](#checkpoints) of the scope, named `claude-code/<file name>`:
+the byte where the last stored statement's line ends. It moves in the
+transaction that stores a statement, so a reading that is cut short loses
+nothing and repeats nothing, and two readings of one file at once store
+each statement once. A line counts once it ends in a line feed: one that
+Claude Code is still writing waits for the next reading.
+
+For each file the command prints one line:
+
+```json
+{"transcript":"s1.jsonl","from":0,"to":1661,"statements":{"accepted":3},"left_out":{"no_text":1,"tool_result":1},"stopped":null}
+```
+
+`statements` counts by outcome. Beside `accepted` and `replay`, a statement
+may be passed over: `tombstoned` (it was erased, and stays erased),
+`oversize` (over the profile's 1 MiB), `malformed`, or `identity_conflict`
+(a record with this ID is stored with other content). The position moves
+past it with the next statement that is stored. `stopped` is
+`checkpoint_conflict` when another reading of the file was ahead of this
+one and stores what this one would.
+
+A file is not read, and the command says so and ends with status 1 after
+the other files, when its stored position is not in it: it is another file
+under the same name, or was written over. Reading on would store part of a
+session as if it were the whole. Nothing is captured for a scope that is
+not enrolled, or is paused or revoked: the command stops and says which.
+
+**From a hook.** With `--hook` the command reads the JSON that Claude Code
+gives a hook on standard input, and takes the transcript it names:
+
+```bash
+core-memory capture claude-code --scope work --hook
+```
+
+It prints nothing on standard output, and fails with status 1 or 75, never
+2, which from a `Stop` hook would make Claude Code carry the turn on. A
+session that has said nothing has no transcript yet, and that is nothing
+to do; a `Stop` hook whose transcript is not there fails, because a turn
+that ended has one. A hook runs in
+the project's directory, not the config's: name the config file in
+`CORE_MEMORY_CONFIG`, which every command reads when `--config` is not
+given.
+
+The [Claude Code plugin](../plugins/claude-code/README.md) in this
+repository is that line as a `Stop` and a `SessionEnd` hook, and a skill
+that tells Claude how to recall. Run on a file by hand, the same command
+stores sessions from before the plugin was installed, or one whose hooks
+did not run.
+
+**Before relying on it.** The transcript's format is Claude Code's own, not
+a published contract, and this reader was checked against the files of
+Claude Code 2.1.332 to 2.1.346. `--dry-run` reads files from their start,
+opens no database and prints the counts:
+
+```json
+{"transcript":"s1.jsonl","dry_run":true,"statements":{"assistant":1,"user":2},"would_be_refused":{},"left_out":{"no_text":1,"tool_result":1},"read_to":1661,"file_bytes":1661}
+```
+
+If `user` is missing or far below the prompts that were typed, or
+`unrecognised` and `unreadable` are not small, the files are written in a
+way this reader does not know.
+
+`would_be_refused` counts, by reason, the statements a capture would pass
+over in any database: `oversize` for one larger than the profile takes,
+which is 1 MiB, and `malformed` for one the store cannot hold, such as text
+with the character U+0000 in it. They are not counted under `statements`.
+A dry run reads no config, so it goes by the engine's default limits and
+not by a config's own `[limits]`. What depends on the database it cannot
+say: a statement stored already, or one that was erased.
 
 ## Versions of one thing
 
@@ -610,6 +735,99 @@ no pair to read. Its pairs are read when memories near it arrive.
 All of it is exported, as `verdict`, `bead`, `edge` and `name_link` records.
 `export --scope` leaves out what joins that scope's memories to another
 scope's.
+
+### Having the judge read a pair you name
+
+Two statements that lie further apart than the judge's list reaches, with
+other talk between them, are never read together. The engine does not go
+looking for such pairs. If you know of one, name it:
+
+```bash
+core-memory read pair --workspace demo --request review-1 <bead> <other>
+```
+
+`<bead>` is read as the new memory and `<other>` is shown beside it. No
+other memory is shown. A memory's bead ID is its chunk's ID, or for a tool
+call its event's ID, as an export and a recall give them. `--request` is
+your own name for the request: up to 128 letters, digits, `.`, `_`, `:`
+and `-`, beginning with a letter or a digit. It names these two memories
+for good.
+
+Everything else is the judge's, as in every read: its model and
+instructions, the consent of each memory's scope, the day's budget, and
+the receipt written before anything is sent. You give no text, no verdict
+and no model. A replacement, a withdrawal or a contradiction waits for its
+check here even with `second_read = false`, because the two were read
+without what lay between them. The command makes the check when its turn
+has come. Otherwise `core-memory read run` or `serve` makes it, and the
+same command asked again gives it its turn. Until a check confirms it,
+the earlier statement stays current.
+
+The command does no other queued work. While a judge is reading in the
+workspace it sends nothing and says `judge_busy`; ask again.
+
+It prints one line:
+
+```json
+{"workspace":"demo","request":"review-1","bead":"0d1c…","other":"8a52…",
+ "state":"judged","final":true,"problem":null,"problem_bead":null,
+ "sent":["5b0e…","c7f1…"],
+ "bead_live":true,"other_live":true,"nominated_at":"2026-12-14T16:02:11.412903Z",
+ "calls":[
+   {"call_id":"5b0e…","purpose":"pair_read","attempt":1,"result":"accepted",
+    "input_tokens":812,"output_tokens":96,"reserved_tokens":1400,
+    "permitted_at":"…","finished_at":"…"},
+   {"call_id":"c7f1…","purpose":"second_read","attempt":1,"result":"accepted",
+    "input_tokens":391,"output_tokens":41,"reserved_tokens":1100,
+    "permitted_at":"…","finished_at":"…"}],
+ "verdicts":[{"record_kind":"verdict","verdict":"leadsto","arrow":"repl",
+              "note":"awaits_second_read","read_no":1,"call_id":"5b0e…","…":"…"},
+             {"record_kind":"verdict","verdict":"leadsto","arrow":"repl",
+              "read_no":2,"call_id":"c7f1…","…":"…"}],
+ "check":{"state":"made","call_id":"c7f1…"},
+ "effects":{"edges":[{"record_kind":"edge","arrow":"repl","from_bead":"0d1c…",
+                      "to_bead":"8a52…","call_id":"c7f1…","…":"…"}],
+            "name_links":0}}
+```
+
+(Wrapped and shortened here.) Verdicts and edges are the records
+`core-memory export` writes for them, whole and under the same
+`record_key`, so they are met again in an export and can be matched
+there. `calls` holds the read's call and the one repair of its reply, then
+the check that settled the pair. `sent` lists the calls this run made
+itself. A check that was tried and settled nothing is under `sent` in the
+run that made it and not under `calls`; its receipt is kept like any
+other.
+
+| `state` | What it means |
+|---|---|
+| `refused` | Nothing is kept under this name. `problem` says why. |
+| `not_read` | The request is kept and nothing was sent. `problem` says why: `no_consent`, `scope_not_active`, `over_budget`, `nothing_to_show` (a tool call no model has read yet) or `lease_lost`. Ask again once it is put right. |
+| `reading` | Another run of the command holds it now. |
+| `judged` | What the judge said of the pair is stored. `check` says where the check of it stands. |
+| `in_doubt` | A call was permitted and how it ended is not known. Its text may have been sent, so the request is not read again. |
+| `not_stored` | The judge answered and nothing could be stored: a memory was erased or its scope stopped being active meanwhile. |
+| `failed` | A call was made and gave nothing to store. The last call's `result` says how it ended. |
+
+`final` is true once the request has had its read: asked again, it sends
+nothing for the pair and prints what is stored, whatever became of the
+read. To have the two read once more, give the request a new name. That
+sends their text again, which is why it is yours to decide.
+
+`check.state` is `not_needed`, `pending` (with the `problem` that last
+kept it from being made, and `set_aside` once its attempts are spent),
+`made` (with its call), `dropped` (it could no longer be written when its
+turn came) or `erased` (a memory of the pair was erased, and what was said
+of the pair went with it).
+
+The command exits 0 once the pair is judged, 75 when nothing was sent and
+the same command may do it later (`judge_busy`, `over_budget`,
+`lease_lost`, or another run is reading it), 3 when the workspace or a
+bead is not known, and 1 otherwise.
+
+The engine keeps no verdict of yours. If you record one of your own
+beside the judge's, it is yours to put first: a named pair only adds the
+judge's rows to what is stored.
 
 ## Recalling
 
@@ -1217,9 +1435,11 @@ schema.
 the `links` view and changes no table, so it takes a moment on a store of
 any size. 2.4.0 and 2.5.0 added none, so each runs on a 2.3.0 database as
 it is. 2.6.0 released migrations 6 and 7: run `core-memory migrate` from
-the new build before its engines start. 2.6.1 and 2.6.2 added none, so
-each runs on a 2.6.0 database as it is. A database created by a build from
-before 2.0.0 must be recreated, not migrated.
+the new build before its engines start. 2.6.1, 2.6.2 and 2.7.0 added none,
+so each runs on a 2.6.0 database as it is. 2.8.0 released migration 8: run
+`core-memory migrate` from the new build before its engines start. A
+database created by a build from before 2.0.0 must be recreated, not
+migrated.
 
 Migration 6 adds the `revisions` table, the `revised_beads` view and two
 indexes on `events`, and records what the events already stored say of
@@ -1231,6 +1451,13 @@ source replaced, and an export has `revision` records that a reader paging
 by `seq` meets as new. Every table, view and function that was there before
 is as it was, `bead_state` included, so what a host already reads or calls
 is untouched.
+
+Migration 8 adds the `nominations` table for
+[pairs you name](#having-the-judge-read-a-pair-you-name) and lets the
+queue and the receipts hold their reads. It changes no table, view or
+function that was there before, and reads `work` and `outbound_calls` once
+each to re-check a rule. From 2.8.0, `read status` prints one more line,
+`pair_read`.
 
 Migration 7 changes four rules on two tables and adds one index, so that a
 contradiction can wait for its check as a replacement does: a statement
