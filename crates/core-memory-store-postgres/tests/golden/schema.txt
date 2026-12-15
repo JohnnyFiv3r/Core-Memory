@@ -39,6 +39,23 @@ table beads
   index beads_window_idx (workspace_id, time_at, seq)
   unique beads_workspace_id_seq_key (workspace_id, seq)
 
+table call_resolutions
+  workspace_id text not null
+  seq bigint not null
+  call_id uuid not null
+  finding text not null
+  evidence text not null
+  reference text not null
+  actor text not null
+  resolved_at timestamp with time zone not null
+  may: engine select
+  row security: on; policies: engine (select to core_memory_engine)
+  trigger call_resolutions_fixed BEFORE DELETE OR UPDATE FOR EACH ROW EXECUTE FUNCTION core_memory.refuse_change()
+  trigger call_resolutions_no_truncate BEFORE TRUNCATE FOR EACH STATEMENT EXECUTE FUNCTION core_memory.refuse_change()
+  trigger call_resolutions_shape BEFORE INSERT FOR EACH ROW EXECUTE FUNCTION core_memory.call_resolutions_keep_their_shape()
+  unique call_resolutions_call_id_key (call_id)
+  primary key call_resolutions_pkey (workspace_id, seq)
+
 table checkpoints
   scope text not null
   checkpoint_key text not null
@@ -299,6 +316,8 @@ table outbound_calls
   bytes_sent bigint not null
   reserved_tokens bigint not null
   permitted_at timestamp with time zone not null
+  held_until timestamp with time zone null
+  request_id_header text null
   may: engine select insert
   row security: on; policies: engine (all to core_memory_engine)
   trigger outbound_calls_fixed BEFORE DELETE OR UPDATE FOR EACH ROW EXECUTE FUNCTION core_memory.refuse_change()
@@ -518,6 +537,37 @@ view bead_text (reads as its reader)
   text text
   may: no role
 
+view call_outcomes (reads as its reader)
+  workspace_id text
+  seq bigint
+  call_id uuid
+  purpose text
+  attempt integer
+  repairs uuid
+  destination text
+  binding_id text
+  binding_rev bytea
+  model text
+  reserved_tokens bigint
+  permitted_at timestamp with time zone
+  held_until timestamp with time zone
+  request_id_header text
+  result text
+  input_tokens bigint
+  output_tokens bigint
+  finished_at timestamp with time zone
+  finding text
+  evidence text
+  reference text
+  resolved_by text
+  resolved_at timestamp with time zone
+  effective text
+  work_ready bigint
+  work_held bigint
+  work_lapsed bigint
+  work_failed bigint
+  may: engine select
+
 view links (reads as its reader)
   workspace_id text
   seq bigint
@@ -547,6 +597,9 @@ function begin_workspace_write(target_workspace text, engine_schema integer, tak
 function begin_write(target_scope text, engine_schema integer, take integer) returns TABLE(workspace_id text, state text, first_seq bigint)
   runs as its owner; search_path=pg_catalog, pg_temp
   may call: engine
+function call_resolutions_keep_their_shape() returns trigger
+  runs as its caller; search_path=pg_catalog, pg_temp
+  may call: no role
 function create_workspace(new_workspace_id text) returns boolean
   runs as its owner; search_path=pg_catalog, pg_temp
   may call: governor
@@ -607,6 +660,9 @@ function pair_reads_are_nominated() returns trigger
 function refuse_change() returns trigger
   runs as its caller; search_path=pg_catalog, pg_temp
   may call: no role
+function resolve_call(in_workspace text, target uuid, of_purpose text, of_binding_rev bytea, of_destination text, of_attempt integer, new_finding text, new_evidence text, new_reference text, new_actor text) returns text
+  runs as its owner; search_path=pg_catalog, pg_temp
+  may call: governor
 function revisions_keep_their_shape() returns trigger
   runs as its caller; search_path=pg_catalog, pg_temp
   may call: no role

@@ -519,6 +519,8 @@ fn reading_waits_for_a_migration_holding_nothing_else() {
         },
         budget: None,
         at: now,
+        lease: now.plus_millis(60_000),
+        request_id_header: None,
     };
     let permit = behind_a_migration(db, "permit", || store.permit(&request));
     let Permit::Granted { call_id, .. } = permit.unwrap() else {
@@ -960,6 +962,8 @@ fn the_end_of_a_call_is_recorded_once_and_a_wild_token_count_is_no_obstacle() {
             },
             budget: None,
             at: now,
+            lease: now.plus_millis(60_000),
+            request_id_header: None,
         })
         .unwrap()
     else {
@@ -1350,6 +1354,8 @@ fn a_permit_covers_only_the_text_of_its_own_scope() {
             },
             budget: None,
             at: w.clock.now(),
+            lease: w.clock.now().plus_millis(60_000),
+            request_id_header: None,
         })
         .unwrap();
     let Permit::Granted { chunks, .. } = permit else {
@@ -1464,4 +1470,40 @@ fn the_engine_role_reads_but_cannot_grant_itself_consent_or_rewrite_receipts() {
     admin
         .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
         .unwrap();
+}
+
+#[test]
+fn a_read_whose_worker_died_is_found_by_the_id_it_carried_and_its_chunks_stay_owed() {
+    let config = reader_config(&format!("request_id_header = \"{}\"\n", common::ID_HEADER));
+    let mut w = World::with_config(&config);
+    w.db.connect()
+        .batch_execute(&format!(
+            "SELECT core_memory.grant_destination('acme', '{DESTINATION}')"
+        ))
+        .unwrap();
+    w.accept(&chat("C1/1", "We decided to go with the phased cutover."));
+    w.accept(&chat("C1/2", "The cutover is on November 3."));
+    let model = common::TakenIn::default();
+    common::dies(|| {
+        round(&mut w, &model);
+    });
+    let call = common::a_dead_call_is_found_and_its_work_stays_owed(
+        &mut w,
+        &config,
+        &model,
+        Purpose::ChunkRead,
+        2,
+    );
+    // The queue reads both chunks again by its own rules, in a call with
+    // a receipt of its own. What was found of the first call stays.
+    w.clock.advance_millis(3_600_000);
+    let report = handled(round(&mut w, &FnTransport(decide_all)));
+    assert_eq!((report.calls, report.stored), (1, 2));
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.outbound_calls"),
+        2
+    );
+    let found = w.store.call_outcome("w1", call).unwrap().expect("the call");
+    assert_eq!(found.effective.as_str(), "processed");
+    assert_eq!(found.work, core_memory_store_postgres::WorkOwed::default());
 }
