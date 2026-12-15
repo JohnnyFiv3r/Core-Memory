@@ -3355,6 +3355,8 @@ fn permit_request<'a>(
         sending,
         budget: None,
         at,
+        lease: at.plus_millis(60_000),
+        request_id_header: None,
     }
 }
 
@@ -6895,4 +6897,1563 @@ fn the_engine_role_reads_a_named_pair_and_the_tables_keep_what_was_asked() {
         message.contains("outbound_calls_pair_repair_idx"),
         "{message}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// What became of a call that never said how it ended (schema version 9)
+// ---------------------------------------------------------------------------
+
+use common::{Died, ID_HEADER, dies};
+use core_memory_store_postgres::{
+    CallEvidence, CallOutcome, Effective, Evidence, Finding, Resolution, WorkOwed,
+};
+
+/// The config of a judging world whose binding has every call carry its
+/// own ID, with `extra` more lines for the binding.
+fn accountable_config(judge: &str, extra: &str) -> String {
+    let judge = if judge.contains("second_read") {
+        judge.to_string()
+    } else {
+        format!("second_read = false\n{judge}")
+    };
+    judge_config(
+        &judge,
+        &format!("request_id_header = \"{ID_HEADER}\"\n{extra}"),
+    )
+}
+
+/// A judging world whose calls carry their IDs, and its config, for the
+/// engine a restart builds.
+fn accountable(judge: &str, extra: &str) -> (World, String) {
+    let config = accountable_config(judge, extra);
+    let w = World::with_config(&config);
+    allow(&w, "acme");
+    (w, config)
+}
+
+type Reply = Box<dyn Fn(&ModelRequest) -> Result<ModelResponse, TransportError> + Send + Sync>;
+
+/// What happens to the next request a worker hands the responder.
+enum Act {
+    /// The worker dies with its call permitted and nothing sent.
+    DieBeforeDispatch,
+    /// The responder takes the request in, and the worker dies before it
+    /// has kept anything of the reply.
+    DieAfterReceipt,
+    /// The responder takes the request in and answers.
+    Reply(Reply),
+}
+
+/// A local stand-in for a model behind a gateway that keeps a record of
+/// the requests it took in: of each, the ID it carried under the header
+/// the binding names. Afterwards that record is all there is to say which
+/// calls arrived.
+struct Responder {
+    acts: Mutex<std::collections::VecDeque<Act>>,
+    record: Mutex<Vec<Option<String>>>,
+}
+
+impl Responder {
+    fn new(acts: impl IntoIterator<Item = Act>) -> Self {
+        Self {
+            acts: Mutex::new(acts.into_iter().collect()),
+            record: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// How many requests it took in.
+    fn received(&self) -> usize {
+        self.record.lock().unwrap().len()
+    }
+
+    /// What its record shows of a call: a request that carried the call's
+    /// ID, or none. A request that carried no ID is no call's.
+    fn finding(&self, call: core_memory_contract::CallId) -> Finding {
+        let id = call.to_string();
+        let held = self.record.lock().unwrap();
+        if held.iter().flatten().any(|carried| *carried == id) {
+            Finding::Processed
+        } else {
+            Finding::NotProcessed
+        }
+    }
+}
+
+impl std::fmt::Debug for Responder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Responder")
+    }
+}
+
+impl ModelTransport for Responder {
+    fn send(
+        &self,
+        binding: &core_memory_core::model::BindingConfig,
+        request: &ModelRequest,
+        call: Option<core_memory_contract::CallId>,
+    ) -> Result<ModelResponse, TransportError> {
+        let act = self.acts.lock().unwrap().pop_front();
+        let Some(act) = act else {
+            panic!("a call the test did not expect");
+        };
+        if matches!(act, Act::DieBeforeDispatch) {
+            std::panic::resume_unwind(Box::new(Died));
+        }
+        // The ID arrives beside the request, as a header would: the
+        // responder never looks for it in what the model reads.
+        let carried = binding.request_id(call).map(|(header, id)| {
+            assert_eq!(header, ID_HEADER);
+            id
+        });
+        self.record.lock().unwrap().push(carried);
+        match act {
+            Act::Reply(reply) => reply(request),
+            _ => std::panic::resume_unwind(Box::new(Died)),
+        }
+    }
+}
+
+/// A new process: a store and an engine that know only what was committed.
+fn restart(w: &mut World, config: &str) {
+    w.store = w.db.store();
+    w.engine = common::engine_with(config, &w.clock);
+}
+
+/// How long the judge of a world holds its work, in milliseconds.
+fn lease_of(w: &World) -> i64 {
+    i64::try_from(w.engine.judge().unwrap().settings.lease_ms).unwrap()
+}
+
+/// Evidence about a call, bound to the permit that `call show` gives for
+/// it: its workspace, purpose, binding revision, destination and attempt.
+fn evidence<'a>(of: &'a CallOutcome, finding: Finding, reference: &'a str) -> CallEvidence<'a> {
+    CallEvidence {
+        workspace: &of.workspace,
+        call_id: of.call_id,
+        purpose: of.purpose,
+        binding_rev: of.binding_rev,
+        destination: &of.destination,
+        attempt: of.attempt,
+        finding,
+        evidence: Evidence::GatewayRecord,
+        reference,
+        actor: "operator@host",
+    }
+}
+
+/// Everything a resolution must leave as it was: each receipt and what it
+/// reserved, each result, the queue, every request for a pair, what scopes
+/// allow, and all that a judge wrote.
+fn untouched(w: &World) -> Vec<Vec<String>> {
+    [
+        "SELECT 'call', call_id::text, seq::text, purpose, attempt::text, repairs::text,
+                reserved_tokens::text, permitted_at::text, held_until::text, request_id_header
+           FROM core_memory.outbound_calls ORDER BY seq",
+        "SELECT 'result', call_id::text, result, input_tokens::text, output_tokens::text,
+                finished_at::text
+           FROM core_memory.outbound_results ORDER BY call_id",
+        "SELECT 'work', kind, item_id::text, state, attempts::text, alone::text,
+                not_before::text, leased_until::text, problem
+           FROM core_memory.work ORDER BY kind, item_id",
+        "SELECT 'request', request_id, call_id::text FROM core_memory.nominations ORDER BY seq",
+        "SELECT 'consent', scope, destination, state FROM core_memory.scope_destinations
+          ORDER BY scope, destination",
+        "SELECT 'verdicts', count(*)::text FROM core_memory.verdicts",
+        "SELECT 'edges', count(*)::text FROM core_memory.edges",
+        "SELECT 'held arrows', count(*)::text FROM core_memory.pending_chains",
+        "SELECT 'judge reads', count(*)::text FROM core_memory.judge_reads",
+        "SELECT 'name links', count(*)::text FROM core_memory.name_links",
+        "SELECT 'beads', count(*)::text FROM core_memory.beads",
+    ]
+    .iter()
+    .flat_map(|sql| rows(w, sql))
+    .collect()
+}
+
+/// What every receipt of the store has reserved, and how many there are.
+fn reserved(w: &World) -> (i64, i64) {
+    (
+        w.count("SELECT count(*) FROM core_memory.outbound_calls"),
+        w.count("SELECT coalesce(sum(reserved_tokens), 0)::bigint FROM core_memory.outbound_calls"),
+    )
+}
+
+fn outcome(w: &mut World, call: core_memory_contract::CallId) -> CallOutcome {
+    w.store
+        .call_outcome("w1", call)
+        .unwrap()
+        .expect("the call's receipt")
+}
+
+fn open_calls(w: &mut World) -> Vec<CallOutcome> {
+    w.store.open_calls("w1", 0, 100).unwrap()
+}
+
+#[test]
+fn a_named_pair_whose_worker_died_is_accounted_for_from_the_record_of_the_id_its_call_carried() {
+    use core_memory_core::store::NominatedState;
+
+    let (mut w, config) = accountable("", "");
+    let lease_ms = lease_of(&w);
+    let first = bead(&mut w, &said("1", 0, THURSDAY));
+    let second = bead(&mut w, &said("2", 9, FRIDAY));
+
+    // Two requests for one pair. The worker of the first dies with its
+    // read permitted and nothing sent. The worker of the second dies after
+    // the responder took the request in, before anything of a reply was
+    // kept. Each time a new process starts, and the lease runs out.
+    let responder = Responder::new([Act::DieBeforeDispatch, Act::DieAfterReceipt]);
+    for request in ["r-1", "r-2"] {
+        dies(|| {
+            nominate(&mut w, &responder, request, second, first);
+        });
+        restart(&mut w, &config);
+        w.clock.advance_millis(lease_ms + 1);
+    }
+    assert_eq!(responder.received(), 1);
+    // Neither request is read again, and both say a call may have been
+    // made: the engine cannot tell the two apart.
+    for request in ["r-1", "r-2"] {
+        let asked = nominate(&mut w, &FnTransport(unasked), request, second, first);
+        assert!(asked.made.is_empty());
+        let record = asked.record.expect("a record");
+        assert_eq!(record.state, NominatedState::InDoubt);
+        assert_eq!(
+            record
+                .calls
+                .iter()
+                .map(|call| call.result)
+                .collect::<Vec<_>>(),
+            [None]
+        );
+    }
+
+    // What an operator is shown: two calls nobody has accounted for, each
+    // with the ID it carried, the lease it was made under and what it
+    // reserved. Nothing is known of what either used.
+    let open = open_calls(&mut w);
+    assert_eq!(open.len(), 2);
+    for call in &open {
+        assert_eq!(
+            (call.purpose, call.attempt, call.repairs),
+            (Purpose::PairRead, 1, None)
+        );
+        assert_eq!(call.effective, Effective::Unresolved);
+        assert!(call.effective.open());
+        assert_eq!(
+            (
+                call.result,
+                call.input_tokens,
+                call.output_tokens,
+                call.finished_at
+            ),
+            (None, None, None, None)
+        );
+        assert_eq!(call.resolution, None);
+        assert_eq!(call.request_id_header.as_deref(), Some(ID_HEADER));
+        assert_eq!(
+            call.held_until,
+            Some(call.permitted_at.plus_millis(lease_ms.unsigned_abs()))
+        );
+        assert_eq!(call.destination, DESTINATION);
+        assert!(call.reserved_tokens > 0);
+        // The request is over: the engine owes it no more work.
+        assert_eq!(call.work, WorkOwed::default());
+    }
+    assert!(open[0].seq < open[1].seq);
+
+    // The responder's record is looked up by each call's own ID. It holds
+    // the second and not the first.
+    let found: Vec<Finding> = open
+        .iter()
+        .map(|call| responder.finding(call.call_id))
+        .collect();
+    assert_eq!(found, [Finding::NotProcessed, Finding::Processed]);
+    let before = untouched(&w);
+    let counted = reserved(&w);
+    let references = ["gateway-log:2026-12-15:0001", "gateway-log:2026-12-15:0002"];
+    for ((call, finding), reference) in open.iter().zip(&found).zip(references) {
+        let said = evidence(call, *finding, reference);
+        assert_eq!(w.store.resolve_call(&said).unwrap(), Resolution::Resolved);
+    }
+
+    // Each call now has both: how it ended as the engine knows it, which
+    // is not at all, and what was found. The outcome follows from the two.
+    let after: Vec<CallOutcome> = open
+        .iter()
+        .map(|call| outcome(&mut w, call.call_id))
+        .collect();
+    for (((was, now), finding), reference) in open.iter().zip(&after).zip(&found).zip(references) {
+        assert_eq!(now.effective, Effective::Found(*finding));
+        assert!(!now.effective.open());
+        let resolution = now.resolution.as_ref().expect("a resolution");
+        assert_eq!(
+            (
+                resolution.finding,
+                resolution.evidence,
+                resolution.reference.as_str(),
+                resolution.actor.as_str()
+            ),
+            (
+                *finding,
+                Evidence::GatewayRecord,
+                reference,
+                "operator@host"
+            )
+        );
+        // Nothing else about the call is different. What it used is still
+        // not known, and is not made up.
+        let mut unresolved = now.clone();
+        unresolved.resolution = None;
+        unresolved.effective = Effective::Unresolved;
+        assert_eq!(&unresolved, was);
+        assert_eq!(
+            (now.result, now.input_tokens, now.output_tokens),
+            (None, None, None)
+        );
+    }
+    assert!(open_calls(&mut w).is_empty());
+
+    // Nothing was sent and nothing permitted. What the two calls reserved
+    // is counted as before, and nothing was judged, written, queued,
+    // retried or released because of it.
+    assert_eq!(responder.received(), 1);
+    assert_eq!(reserved(&w), counted);
+    assert_eq!(untouched(&w), before);
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.call_resolutions"),
+        2
+    );
+    for request in ["r-1", "r-2"] {
+        let asked = nominate(&mut w, &FnTransport(unasked), request, second, first);
+        assert!(asked.made.is_empty());
+        assert_eq!(
+            asked.record.map(|record| record.state),
+            Some(NominatedState::InDoubt)
+        );
+    }
+
+    // The answer was lost on its way back, and the same finding is given
+    // again: by a process that has just started, and by someone else.
+    // Nothing is written, and the resolution is the one first recorded.
+    let mut another = w.db.store();
+    let mut again = evidence(&open[1], Finding::Processed, references[1]);
+    again.actor = "someone-else@host";
+    assert_eq!(another.resolve_call(&again).unwrap(), Resolution::Unchanged);
+    assert!(Resolution::Unchanged.stands() && Resolution::Resolved.stands());
+    assert_eq!(
+        another
+            .call_outcome("w1", open[1].call_id)
+            .unwrap()
+            .as_ref(),
+        Some(&after[1])
+    );
+    // Evidence that says otherwise, or points somewhere else, is refused,
+    // and what is recorded stands.
+    for said in [
+        evidence(&open[1], Finding::NotProcessed, references[1]),
+        evidence(&open[1], Finding::Processed, "gateway-log:2026-12-15:0009"),
+        CallEvidence {
+            evidence: Evidence::ProviderRecord,
+            ..evidence(&open[1], Finding::Processed, references[1])
+        },
+    ] {
+        assert_eq!(w.store.resolve_call(&said).unwrap(), Resolution::Conflicts);
+        assert!(!Resolution::Conflicts.stands());
+    }
+    assert_eq!(outcome(&mut w, open[1].call_id), after[1]);
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.call_resolutions"),
+        2
+    );
+    assert_eq!(untouched(&w), before);
+}
+
+/// Each call of the store as the read view gives it, in the order the
+/// calls were permitted: purpose, attempt, whether it repairs another,
+/// result, tokens in and out, and the outcome that follows.
+fn outcomes(w: &World) -> Vec<Vec<String>> {
+    rows(
+        w,
+        "SELECT purpose, attempt::text, (repairs IS NOT NULL)::text, coalesce(result, '-'),
+                coalesce(input_tokens::text, '-'), coalesce(output_tokens::text, '-'), effective
+           FROM core_memory.call_outcomes ORDER BY seq",
+    )
+}
+
+#[test]
+fn evidence_is_taken_only_for_the_permit_it_names_and_only_while_the_outcome_is_open() {
+    use core_memory_core::store::{CallResult, NominatedState};
+
+    let (mut w, config) = accountable("", "");
+    let lease_ms = lease_of(&w);
+    let first = bead(&mut w, &said("1", 0, THURSDAY));
+    let second = bead(&mut w, &said("2", 9, FRIDAY));
+    let declined = |_: &ModelRequest| {
+        Err(TransportError::Refused {
+            message: "the model declined".into(),
+        })
+    };
+    let timed_out = |_: &ModelRequest| {
+        Err(TransportError::InDoubt {
+            message: "timed out".into(),
+        })
+    };
+    let unanswered = |_: &ModelRequest| answer(json!({"new": [], "names": []}));
+    let responder = Responder::new([
+        // r-1: the read is answered, and its check is declined.
+        Act::Reply(Box::new(judge_saying(&[(
+            "moves to Friday",
+            "is on Thursday",
+            "repl",
+        )]))),
+        Act::Reply(Box::new(declined)),
+        // r-2: the transport says it does not know.
+        Act::Reply(Box::new(timed_out)),
+        // r-3: a reply that breaks the rules, and a worker that dies once
+        // the repair has been taken in.
+        Act::Reply(Box::new(unanswered)),
+        Act::DieAfterReceipt,
+    ]);
+    let checked = nominate(&mut w, &responder, "r-1", second, first);
+    assert_eq!(
+        checked.record.map(|record| record.state),
+        Some(NominatedState::Judged)
+    );
+    w.clock.advance_millis(lease_ms + 1);
+    let doubted = nominate(&mut w, &responder, "r-2", second, first);
+    assert_eq!(
+        doubted.record.map(|record| record.state),
+        Some(NominatedState::InDoubt)
+    );
+    w.clock.advance_millis(lease_ms + 1);
+    dies(|| {
+        nominate(&mut w, &responder, "r-3", second, first);
+    });
+    restart(&mut w, &config);
+    w.clock.advance_millis(lease_ms + 1);
+    let repaired = nominate(&mut w, &FnTransport(unasked), "r-3", second, first);
+    assert_eq!(
+        repaired.record.map(|record| record.state),
+        Some(NominatedState::InDoubt)
+    );
+    assert_eq!(responder.received(), 5);
+
+    // Five calls. Three say how they ended, and one of those is a check
+    // that was declined: it used nothing anyone counted, and it is not an
+    // unanswered call. Two are open.
+    assert_eq!(
+        outcomes(&w),
+        [
+            row(&[
+                "pair_read",
+                "1",
+                "false",
+                "accepted",
+                "500",
+                "40",
+                "accepted"
+            ]),
+            row(&["second_read", "1", "false", "refused", "-", "-", "refused"]),
+            row(&[
+                "pair_read",
+                "1",
+                "false",
+                "in_doubt",
+                "-",
+                "-",
+                "unresolved"
+            ]),
+            row(&[
+                "pair_read",
+                "1",
+                "false",
+                "rejected",
+                "500",
+                "40",
+                "rejected"
+            ]),
+            row(&["pair_read", "2", "true", "-", "-", "-", "unresolved"]),
+        ]
+    );
+    let ids: Vec<core_memory_contract::CallId> =
+        w.db.connect()
+            .query(
+                "SELECT call_id FROM core_memory.outbound_calls ORDER BY seq",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| core_memory_contract::CallId(row.get(0)))
+            .collect();
+    let calls: Vec<CallOutcome> = ids.iter().map(|id| outcome(&mut w, *id)).collect();
+    let (read, check, doubt, rejected, repair) =
+        (&calls[0], &calls[1], &calls[2], &calls[3], &calls[4]);
+    assert_eq!(
+        open_calls(&mut w)
+            .iter()
+            .map(|call| call.call_id)
+            .collect::<Vec<_>>(),
+        [doubt.call_id, repair.call_id]
+    );
+    let before = untouched(&w);
+    let counted = reserved(&w);
+
+    // A call that said how it ended takes no finding, whatever a record
+    // shows: the read that was answered, the reply that was rejected, and
+    // the check that was declined.
+    for known in [read, check, rejected] {
+        let said = evidence(known, Finding::Processed, "gateway-log:0001");
+        assert_eq!(
+            w.store.resolve_call(&said).unwrap(),
+            Resolution::OutcomeKnown
+        );
+    }
+    // The declined check keeps what it is: a result, no count of tokens,
+    // what it reserved, and the check the engine set aside for an
+    // operator to put back. A request's own ID never named it: the
+    // request holds the ID of its read.
+    assert_eq!(
+        (check.result, check.input_tokens, check.output_tokens),
+        (Some(CallResult::Refused), None, None)
+    );
+    assert_eq!(check.effective, Effective::Ended(CallResult::Refused));
+    assert!(!check.effective.open() && check.reserved_tokens > 0);
+    assert_eq!(
+        check.work,
+        WorkOwed {
+            failed: 1,
+            ..WorkOwed::default()
+        }
+    );
+    assert_ne!(check.call_id, read.call_id);
+
+    // The repair is a call of its own, under its own ID, and evidence
+    // about it is taken for that permit only. Said of the reply it
+    // repairs, of another attempt, of a check, of the queue's read, of
+    // another binding or of another destination, it is evidence about
+    // some other call.
+    assert_eq!(
+        (repair.purpose, repair.attempt, repair.repairs),
+        (Purpose::PairRead, 2, Some(rejected.call_id))
+    );
+    let found = responder.finding(repair.call_id);
+    assert_eq!(found, Finding::Processed);
+    let right = evidence(repair, found, "gateway-log:0005");
+    for wrong in [
+        CallEvidence {
+            call_id: rejected.call_id,
+            ..right
+        },
+        CallEvidence {
+            attempt: 1,
+            ..right
+        },
+        CallEvidence {
+            purpose: Purpose::SecondRead,
+            ..right
+        },
+        CallEvidence {
+            purpose: Purpose::Judge,
+            ..right
+        },
+        CallEvidence {
+            binding_rev: core_memory_contract::Sha256Digest::of(b"another binding"),
+            ..right
+        },
+        CallEvidence {
+            destination: "elsewhere.test:8080",
+            ..right
+        },
+    ] {
+        assert_eq!(
+            w.store.resolve_call(&wrong).unwrap(),
+            Resolution::NotThisCall
+        );
+    }
+    // A call is a workspace's. Asked of another, or of one that does not
+    // exist, or by an ID no receipt has, there is no such call.
+    w.db.connect()
+        .batch_execute(
+            "INSERT INTO core_memory.workspaces (workspace_id, id_key, created_at)
+             VALUES ('w2', decode(repeat('08', 32), 'hex'), clock_timestamp());
+             INSERT INTO core_memory.workspace_seq (workspace_id, last_seq) VALUES ('w2', 0);",
+        )
+        .unwrap();
+    for unknown in [
+        CallEvidence {
+            workspace: "w2",
+            ..right
+        },
+        CallEvidence {
+            workspace: "w9",
+            ..right
+        },
+        CallEvidence {
+            call_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            ..right
+        },
+    ] {
+        assert_eq!(
+            w.store.resolve_call(&unknown).unwrap(),
+            Resolution::UnknownCall
+        );
+    }
+    assert_eq!(w.store.call_outcome("w2", repair.call_id).unwrap(), None);
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.call_resolutions"),
+        0
+    );
+    assert_eq!(outcome(&mut w, repair.call_id), *repair);
+
+    // Said of the right permit, each open call takes what the record
+    // shows. The responder took both in. A call the transport put in
+    // doubt keeps that result beside what was found.
+    assert_eq!(w.store.resolve_call(&right).unwrap(), Resolution::Resolved);
+    let said = evidence(doubt, responder.finding(doubt.call_id), "gateway-log:0003");
+    assert_eq!(w.store.resolve_call(&said).unwrap(), Resolution::Resolved);
+    let (doubt, repair) = (
+        outcome(&mut w, doubt.call_id),
+        outcome(&mut w, repair.call_id),
+    );
+    assert_eq!(
+        (doubt.result, doubt.input_tokens, doubt.effective),
+        (
+            Some(CallResult::InDoubt),
+            None,
+            Effective::Found(Finding::Processed)
+        )
+    );
+    assert_eq!(
+        (repair.result, repair.input_tokens, repair.effective),
+        (None, None, Effective::Found(Finding::Processed))
+    );
+    assert!(open_calls(&mut w).is_empty());
+
+    // Nothing was sent, permitted, judged or put back: the check is still
+    // set aside, and every request is as it was.
+    assert_eq!(responder.received(), 5);
+    assert_eq!(reserved(&w), counted);
+    assert_eq!(untouched(&w), before);
+}
+
+/// A reply that names nothing for the one new bead it was shown.
+const UNRELATED: &str = r#"{"new": [{"id": "N1", "related": [], "unsure": []}], "names": []}"#;
+
+#[test]
+fn a_reply_that_arrives_after_a_finding_is_stored_as_ever_and_one_that_says_otherwise_stays_open() {
+    use core_memory_core::judge::{Names, Recording, judgment, validate};
+    use core_memory_core::store::{CallResult, JudgmentFinish};
+
+    let (mut w, _) = accountable("", "");
+    let reader = w.engine.judge().unwrap().reader_ref.clone();
+    // A bead from before, settled without a call, so that each read below
+    // has a pair.
+    bead(&mut w, &said("w", 0, "Said first."));
+    handled(round(&mut w, &FnTransport(nothing)));
+
+    // A worker claims what is due and is permitted to show it, with a
+    // call that carries its ID. It is not heard from while its lease
+    // lasts.
+    let permitted = |w: &mut World| {
+        let wanted = claim(w, 4);
+        let batch = w.store.claim_judgment(&wanted).unwrap().unwrap();
+        let JudgeWork::Window(leased) = &batch.work else {
+            panic!("not a window read");
+        };
+        let new: Vec<BeadId> = leased.iter().map(|leased| leased.bead_id).collect();
+        let mut request = permit_request(w.clock.now(), &reader, &new, &some_cost);
+        request.lease = wanted.lease_until;
+        request.request_id_header = Some(ID_HEADER);
+        let JudgePermit::Granted { call_id, shown, .. } =
+            w.store.permit_judgment(&request).unwrap()
+        else {
+            panic!("not permitted");
+        };
+        w.clock.advance_millis(60_001);
+        (call_id, shown, batch.id_key, wanted.lease_until)
+    };
+    // Its reply, when it comes after all: from a process that never heard
+    // of any finding.
+    let late = |w: &World, call_id, shown: &core_memory_core::store::Shown, id_key, lease| {
+        let judged = validate(UNRELATED, shown, Names::MustBeFound).unwrap();
+        let write = judgment(
+            shown,
+            &judged,
+            Recording {
+                id_key,
+                hold: false,
+            },
+        );
+        w.db.store()
+            .finish_judgment(&JudgmentFinish {
+                call_id,
+                workspace: "w1",
+                lease,
+                result: CallResult::Accepted,
+                usage: Some(Usage {
+                    input_tokens: 500,
+                    output_tokens: 40,
+                    ..Usage::default()
+                }),
+                judgment: Some(&write),
+                settles: None,
+                reader: &reader,
+                work: &[],
+                at: w.clock.now(),
+                check_not_before: w.clock.now(),
+            })
+            .unwrap()
+    };
+
+    // An operator finds no record of the first call, and says so.
+    bead(&mut w, &said("x", 10, "X was said at ten past."));
+    let (call, shown, id_key, lease) = permitted(&mut w);
+    let open = outcome(&mut w, call);
+    assert_eq!(open.effective, Effective::Unresolved);
+    assert_eq!(
+        open.work,
+        WorkOwed {
+            lapsed: 1,
+            ..WorkOwed::default()
+        }
+    );
+    let said_of = evidence(&open, Finding::NotProcessed, "provider-ticket:4411");
+    assert_eq!(
+        w.store.resolve_call(&said_of).unwrap(),
+        Resolution::Resolved
+    );
+    // The reply arrives. Nobody else took the work, so it is stored as it
+    // would have been: a finding takes nothing from a call that is still
+    // being made.
+    let finished = late(&w, call, &shown, &id_key, lease);
+    assert_eq!((finished.judged, finished.verdicts), (1, 1));
+    assert_eq!(w.count("SELECT count(*) FROM core_memory.work"), 0);
+    // A reply came from a request that was found not processed. Neither
+    // is taken back: both are shown, and the call is open again.
+    let now = outcome(&mut w, call);
+    assert_eq!(
+        (now.result, now.input_tokens, now.output_tokens),
+        (Some(CallResult::Accepted), Some(500), Some(40))
+    );
+    assert_eq!(
+        now.resolution.as_ref().map(|found| found.finding),
+        Some(Finding::NotProcessed)
+    );
+    assert_eq!(now.effective, Effective::Contradicted);
+    assert!(now.effective.open());
+    assert_eq!(
+        open_calls(&mut w)
+            .iter()
+            .map(|call| call.call_id)
+            .collect::<Vec<_>>(),
+        [call]
+    );
+    // Nothing settles it from here. The finding given again is the one on
+    // record, and another is refused.
+    assert_eq!(
+        w.store.resolve_call(&said_of).unwrap(),
+        Resolution::Unchanged
+    );
+    let other = evidence(&open, Finding::Processed, "provider-ticket:4412");
+    assert_eq!(w.store.resolve_call(&other).unwrap(), Resolution::Conflicts);
+    assert_eq!(outcome(&mut w, call), now);
+
+    // The second call is found processed, and then its reply arrives:
+    // the two agree, and how the call ended is its own result.
+    bead(&mut w, &said("y", 20, "Y was said at twenty past."));
+    let (call, shown, id_key, lease) = permitted(&mut w);
+    let open = outcome(&mut w, call);
+    let said_of = evidence(&open, Finding::Processed, "provider-ticket:4413");
+    assert_eq!(
+        w.store.resolve_call(&said_of).unwrap(),
+        Resolution::Resolved
+    );
+    assert_eq!(late(&w, call, &shown, &id_key, lease).judged, 1);
+    let now = outcome(&mut w, call);
+    assert_eq!(now.effective, Effective::Ended(CallResult::Accepted));
+    assert!(!now.effective.open());
+    assert!(now.resolution.is_some());
+
+    // A reply that arrives first leaves nothing to find out.
+    bead(&mut w, &said("z", 30, "Z was said at half past."));
+    let (call, shown, id_key, lease) = permitted(&mut w);
+    let open = outcome(&mut w, call);
+    assert_eq!(late(&w, call, &shown, &id_key, lease).judged, 1);
+    let said_of = evidence(&open, Finding::NotProcessed, "provider-ticket:4414");
+    assert_eq!(
+        w.store.resolve_call(&said_of).unwrap(),
+        Resolution::OutcomeKnown
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.call_resolutions"),
+        2
+    );
+}
+
+#[test]
+fn a_finding_waits_for_a_result_being_written_and_what_follows_from_the_two_is_fixed() {
+    use std::time::{Duration, Instant};
+
+    let (mut w, config) = accountable("", "");
+    let lease_ms = lease_of(&w);
+    let first = bead(&mut w, &said("1", 0, THURSDAY));
+    let second = bead(&mut w, &said("2", 9, FRIDAY));
+    // What was found, the result that arrived after it, and what follows.
+    // A reply cannot come from a request that was not processed, and one
+    // the model processed was neither turned away nor left unsent. A
+    // refusal goes with either, and a result that is itself in doubt
+    // leaves what was found.
+    let cases = [
+        ("not_processed", "accepted", "contradicted"),
+        ("not_processed", "rejected", "contradicted"),
+        ("not_processed", "refused", "refused"),
+        ("not_processed", "not_sent", "not_sent"),
+        ("not_processed", "failed", "failed"),
+        ("not_processed", "in_doubt", "not_processed"),
+        ("processed", "accepted", "accepted"),
+        ("processed", "rejected", "rejected"),
+        ("processed", "refused", "refused"),
+        ("processed", "not_sent", "contradicted"),
+        ("processed", "failed", "contradicted"),
+        ("processed", "in_doubt", "processed"),
+    ];
+    // A call for each, and one more: every worker dies with its call made.
+    let responder = Responder::new((0..=cases.len()).map(|_| Act::DieAfterReceipt));
+    for n in 0..=cases.len() {
+        dies(|| {
+            nominate(&mut w, &responder, &format!("r-{n}"), second, first);
+        });
+        restart(&mut w, &config);
+        w.clock.advance_millis(lease_ms + 1);
+    }
+    let open = open_calls(&mut w);
+    assert_eq!(open.len(), cases.len() + 1);
+    let mut admin = w.db.connect();
+    let late = "INSERT INTO core_memory.outbound_results (call_id, result, finished_at)
+                VALUES ($1, $2, clock_timestamp())";
+    for (call, (finding, result, effective)) in open.iter().zip(cases) {
+        let said_of = evidence(
+            call,
+            Finding::from_name(finding).unwrap(),
+            "gateway-log:0001",
+        );
+        assert_eq!(
+            w.store.resolve_call(&said_of).unwrap(),
+            Resolution::Resolved
+        );
+        admin.execute(late, &[&call.call_id.0, &result]).unwrap();
+        let now = outcome(&mut w, call.call_id);
+        assert_eq!(
+            now.effective.as_str(),
+            effective,
+            "{finding}, then {result}"
+        );
+        assert_eq!(now.effective.open(), effective == "contradicted");
+        // Whatever follows, both are kept as they were given.
+        assert_eq!(now.result.map(|result| result.as_str()), Some(result));
+        assert_eq!(
+            now.resolution.map(|found| found.finding.as_str()),
+            Some(finding)
+        );
+    }
+    let last = &open[cases.len()];
+    assert_eq!(
+        open_calls(&mut w)
+            .iter()
+            .map(|call| call.call_id)
+            .collect::<Vec<_>>(),
+        [
+            open[0].call_id,
+            open[1].call_id,
+            open[9].call_id,
+            open[10].call_id,
+            last.call_id
+        ]
+    );
+
+    // A result is written with the workspace held. A finding given
+    // meanwhile waits for the workspace, and then reads what was written:
+    // it is never decided from what was true before.
+    let mut holder = w.db.connect();
+    let mut writing = holder.transaction().unwrap();
+    writing
+        .batch_execute("SELECT core_memory.lock_workspace('w1')")
+        .unwrap();
+    let said_of = evidence(last, Finding::NotProcessed, "gateway-log:0002");
+    let resolved = std::thread::scope(|s| {
+        let mut store = w.db.store();
+        let waiting = s.spawn(move || store.resolve_call(&said_of).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let held_up: i64 = admin
+                .query_one(
+                    "SELECT count(*) FROM pg_catalog.pg_stat_activity
+                      WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    &[],
+                )
+                .unwrap()
+                .get(0);
+            if held_up > 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the finding did not wait for the workspace"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        writing
+            .execute(late, &[&last.call_id.0, &"accepted"])
+            .unwrap();
+        writing.commit().unwrap();
+        waiting.join().unwrap()
+    });
+    assert_eq!(resolved, Resolution::OutcomeKnown);
+    assert_eq!(outcome(&mut w, last.call_id).resolution, None);
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.call_resolutions"),
+        i64::try_from(cases.len()).unwrap()
+    );
+}
+
+#[test]
+fn a_call_that_carried_no_id_stays_unresolved_and_a_belief_is_not_evidence() {
+    use core_memory_core::error::StoreError;
+
+    // A binding that names no header, as every binding was before schema
+    // version 9: nothing leaves the engine that could find a call again.
+    let config = judge_config("second_read = false\n", "");
+    let mut w = World::with_config(&config);
+    allow(&w, "acme");
+    let lease_ms = lease_of(&w);
+    let first = bead(&mut w, &said("1", 0, THURSDAY));
+    let second = bead(&mut w, &said("2", 9, FRIDAY));
+    let responder = Responder::new([Act::DieAfterReceipt]);
+    dies(|| {
+        nominate(&mut w, &responder, "r-1", second, first);
+    });
+    restart(&mut w, &config);
+    w.clock.advance_millis(lease_ms + 1);
+
+    // The responder took a request in, and its record cannot say whose.
+    // Looked up by the call's ID it shows nothing, which would be wrong:
+    // so no finding is taken for such a call, either way.
+    assert_eq!(responder.received(), 1);
+    let open = open_calls(&mut w);
+    assert_eq!(open.len(), 1);
+    let call = &open[0];
+    assert_eq!(call.request_id_header, None);
+    assert_eq!(responder.finding(call.call_id), Finding::NotProcessed);
+    for finding in [Finding::NotProcessed, Finding::Processed] {
+        for kind in [Evidence::ProviderRecord, Evidence::GatewayRecord] {
+            let said_of = CallEvidence {
+                evidence: kind,
+                ..evidence(call, finding, "gateway-log:0001")
+            };
+            assert_eq!(
+                w.store.resolve_call(&said_of).unwrap(),
+                Resolution::NoRequestId
+            );
+        }
+    }
+
+    // What an operator believes, what a clock shows, and a sentence where
+    // a reference belongs are not evidence of anything, for any call.
+    let mut admin = w.db.connect();
+    let mut refused = |finding: &str, kind: &str, reference: &str, actor: &str| -> String {
+        let asked = admin.query_one(
+            "SELECT core_memory.resolve_call('w1', $1, 'pair_read', $2, $3, 1, $4, $5, $6, $7)",
+            &[
+                &call.call_id.0,
+                &call.binding_rev.as_bytes().as_slice(),
+                &call.destination,
+                &finding,
+                &kind,
+                &reference,
+                &actor,
+            ],
+        );
+        match asked {
+            Ok(row) => panic!("taken: {}", row.get::<_, String>(0)),
+            Err(e) => e
+                .as_db_error()
+                .map_or(e.to_string(), |d| d.message().to_string()),
+        }
+    };
+    for kind in [
+        "operator_assertion",
+        "timeout",
+        "lease_expired",
+        "bead_ids",
+        "",
+    ] {
+        let message = refused("not_processed", kind, "gateway-log:0001", "operator@host");
+        assert!(
+            message.contains("evidence is a provider_record or a gateway_record"),
+            "{kind}: {message}"
+        );
+    }
+    for reference in [
+        "the provider says it never arrived",
+        "",
+        "-leading",
+        &"r".repeat(129),
+    ] {
+        let message = refused(
+            "not_processed",
+            "gateway_record",
+            reference,
+            "operator@host",
+        );
+        assert!(message.contains("a reference is one token"), "{message}");
+    }
+    for finding in ["unknown", "accepted", "resolved", ""] {
+        let message = refused(
+            finding,
+            "gateway_record",
+            "gateway-log:0001",
+            "operator@host",
+        );
+        assert!(message.contains("a finding is"), "{finding}: {message}");
+    }
+    for actor in ["", "   ", &"a".repeat(257)] {
+        let message = refused("not_processed", "gateway_record", "gateway-log:0001", actor);
+        assert!(message.contains("an actor is"), "{message}");
+    }
+    // The store says the same as a refusal, not as a failure of its own.
+    let said_of = evidence(call, Finding::NotProcessed, "two words");
+    assert!(matches!(
+        w.store.resolve_call(&said_of),
+        Err(StoreError::Rejected(_))
+    ));
+
+    // The call is as it was: open, and nobody's guess.
+    assert_eq!(open_calls(&mut w), open);
+    assert_eq!(open[0].effective, Effective::Unresolved);
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.call_resolutions"),
+        0
+    );
+}
+
+#[test]
+fn a_call_that_is_being_made_takes_no_finding_until_its_lease_has_run_out() {
+    use std::time::{Duration, Instant};
+
+    let (mut w, _) = accountable("", "");
+    let reader = w.engine.judge().unwrap().reader_ref.clone();
+    bead(&mut w, &said("w", 0, "Said first."));
+    handled(round(&mut w, &FnTransport(nothing)));
+    bead(&mut w, &said("x", 10, "X was said at ten past."));
+
+    // The engine's clock and the database's agree here, as they do outside
+    // a test: a lease that is running is running for both.
+    let really: i64 = w.count("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint");
+    w.clock.advance_millis(really - common::T0);
+    let now = w.clock.now();
+    let wanted = JudgeClaim {
+        lease_until: now.plus_millis(4_000),
+        ..claim(&w, 4)
+    };
+    let batch = w.store.claim_judgment(&wanted).unwrap().unwrap();
+    let JudgeWork::Window(leased) = &batch.work else {
+        panic!("not a window read");
+    };
+    let new: Vec<BeadId> = leased.iter().map(|leased| leased.bead_id).collect();
+    let mut request = permit_request(now, &reader, &new, &some_cost);
+    request.lease = wanted.lease_until;
+    request.request_id_header = Some(ID_HEADER);
+    let JudgePermit::Granted { call_id, .. } = w.store.permit_judgment(&request).unwrap() else {
+        panic!("not permitted");
+    };
+
+    // While the lease runs the worker may yet say how its call ended.
+    // Whatever a record shows, it is not taken.
+    let during = outcome(&mut w, call_id);
+    assert_eq!(during.effective, Effective::InFlight);
+    assert!(during.effective.open());
+    assert_eq!(during.held_until, Some(wanted.lease_until));
+    assert_eq!(
+        during.work,
+        WorkOwed {
+            held: 1,
+            ..WorkOwed::default()
+        }
+    );
+    let said_of = evidence(&during, Finding::NotProcessed, "gateway-log:0001");
+    assert_eq!(
+        w.store.resolve_call(&said_of).unwrap(),
+        Resolution::InFlight
+    );
+    assert_eq!(open_calls(&mut w), std::slice::from_ref(&during));
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.call_resolutions"),
+        0
+    );
+
+    // Once it has run out, nothing more is coming that the engine waits
+    // for, and the call is one nobody has accounted for.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let after = loop {
+        let seen = outcome(&mut w, call_id);
+        if seen.effective != Effective::InFlight {
+            break seen;
+        }
+        assert!(Instant::now() < deadline, "the lease did not run out");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(after.effective, Effective::Unresolved);
+    assert_eq!(
+        after.work,
+        WorkOwed {
+            lapsed: 1,
+            ..WorkOwed::default()
+        }
+    );
+    assert_eq!(
+        w.store.resolve_call(&said_of).unwrap(),
+        Resolution::Resolved
+    );
+    assert_eq!(
+        outcome(&mut w, call_id).effective,
+        Effective::Found(Finding::NotProcessed)
+    );
+}
+
+#[test]
+fn a_call_found_not_processed_still_counts_against_the_days_budget() {
+    use core_memory_core::store::NominatedState;
+
+    let (mut w, config) = accountable(
+        "max_new_beads = 1",
+        "[binding.budget]\nmax_requests_per_day = 1\nmax_tokens_per_day = 1000000\n",
+    );
+    let lease_ms = lease_of(&w);
+    let first = bead(&mut w, &said("0", 0, "Said first."));
+    let second = bead(&mut w, &said("1", 1, "Said second."));
+    // The day's one call is permitted, and its worker dies before sending.
+    let responder = Responder::new([Act::DieBeforeDispatch]);
+    dies(|| {
+        nominate(&mut w, &responder, "r-1", second, first);
+    });
+    restart(&mut w, &config);
+    w.clock.advance_millis(lease_ms + 1);
+    let open = open_calls(&mut w);
+    assert_eq!(open.len(), 1);
+    let counted = reserved(&w);
+    let said_of = evidence(
+        &open[0],
+        responder.finding(open[0].call_id),
+        "gateway-log:0001",
+    );
+    assert_eq!(said_of.finding, Finding::NotProcessed);
+    assert_eq!(
+        w.store.resolve_call(&said_of).unwrap(),
+        Resolution::Resolved
+    );
+
+    // Nothing was sent, and it is known. The call was permitted all the
+    // same, and what a permit reserved is spent: no other call is made
+    // that day, for a request or for the queue.
+    let refused = nominate(&mut w, &FnTransport(unasked), "r-2", second, first);
+    assert_eq!(refusal(&refused), Some(("over_budget", None)));
+    let quiet = FnTransport(unasked);
+    assert_eq!(handled(round(&mut w, &quiet)).calls, 0);
+    let report = handled(round(&mut w, &quiet));
+    assert_eq!((report.calls, report.problem), (0, Some("over_budget")));
+    assert_eq!(reserved(&w), counted);
+    assert_eq!(counted.0, 1);
+
+    // T0 is 07:33 UTC. Past midnight the budget is whole again, as after
+    // any call.
+    w.clock.advance_millis(17 * 3_600_000);
+    let read = nominate(&mut w, &FnTransport(nothing), "r-2", second, first);
+    assert_eq!(
+        read.record.map(|record| record.state),
+        Some(NominatedState::Judged)
+    );
+}
+
+#[test]
+fn a_finding_about_a_read_of_the_queues_changes_nothing_of_the_work_it_was_for() {
+    use core_memory_core::store::CallResult;
+
+    let (mut w, config) = accountable("", "");
+    let lease_ms = lease_of(&w);
+    bead(&mut w, &said("0", 0, "Zero."));
+    assert_eq!(handled(round(&mut w, &FnTransport(nothing))).calls, 0);
+    bead(&mut w, &said("1", 1, "One."));
+    bead(&mut w, &said("2", 2, "Two."));
+
+    // The queue's judge reads the two new beads, and its worker dies with
+    // the call made.
+    let responder = Responder::new([Act::DieAfterReceipt, Act::Reply(Box::new(nothing))]);
+    dies(|| {
+        round(&mut w, &responder);
+    });
+    restart(&mut w, &config);
+    w.clock.advance_millis(lease_ms + 1);
+
+    // The call is open, and it says what the engine still owes for what
+    // it read: both beads, under a lease that ran out.
+    let open = open_calls(&mut w);
+    assert_eq!(open.len(), 1);
+    let call = &open[0];
+    assert_eq!((call.purpose, call.attempt), (Purpose::Judge, 1));
+    assert_eq!(call.effective, Effective::Unresolved);
+    assert_eq!(
+        call.work,
+        WorkOwed {
+            lapsed: 2,
+            ..WorkOwed::default()
+        }
+    );
+    let before = untouched(&w);
+    let said_of = evidence(call, responder.finding(call.call_id), "gateway-log:0001");
+    assert_eq!(said_of.finding, Finding::Processed);
+    assert_eq!(
+        w.store.resolve_call(&said_of).unwrap(),
+        Resolution::Resolved
+    );
+    // The finding is about the call. The beads are owed their read as
+    // before, and it is neither made nor put off because of it.
+    assert_eq!(untouched(&w), before);
+    assert_eq!(outcome(&mut w, call.call_id).work, call.work);
+    assert_eq!(responder.received(), 1);
+
+    // The queue hands them out again by its own rules, in a call with a
+    // receipt of its own. What was found of the first call stays.
+    let report = handled(round(&mut w, &responder));
+    assert_eq!((report.calls, report.judged), (1, 2));
+    assert_eq!(responder.received(), 2);
+    assert_eq!(
+        outcomes(&w),
+        [
+            row(&["judge", "1", "false", "-", "-", "-", "processed"]),
+            row(&["judge", "1", "false", "accepted", "500", "40", "accepted"]),
+        ]
+    );
+    let first = outcome(&mut w, call.call_id);
+    assert_eq!(first.work, WorkOwed::default());
+    assert_eq!(first.result, None::<CallResult>);
+    assert!(open_calls(&mut w).is_empty());
+}
+
+#[test]
+fn only_a_governor_says_what_became_of_a_call_and_nobody_changes_what_was_said() {
+    use core_memory_core::error::StoreError;
+
+    let (mut w, config) = accountable("", "");
+    let lease_ms = lease_of(&w);
+    let first = bead(&mut w, &said("1", 0, THURSDAY));
+    let second = bead(&mut w, &said("2", 9, FRIDAY));
+    // Two calls nobody has accounted for, and one that was answered.
+    let responder = Responder::new([
+        Act::DieAfterReceipt,
+        Act::DieAfterReceipt,
+        Act::Reply(Box::new(nothing)),
+    ]);
+    for request in ["r-1", "r-2"] {
+        dies(|| {
+            nominate(&mut w, &responder, request, second, first);
+        });
+        restart(&mut w, &config);
+        w.clock.advance_millis(lease_ms + 1);
+    }
+    let answered = nominate(&mut w, &responder, "r-3", second, first).calls[0];
+    let open = open_calls(&mut w);
+    assert_eq!(open.len(), 2);
+
+    let mut admin = w.db.connect();
+    let login = |admin: &mut postgres::Client, name: &str, of: &str| -> String {
+        let role = unique_name(name);
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {role} LOGIN PASSWORD 'synthetic'; GRANT {of} TO {role};"
+            ))
+            .unwrap();
+        let (scheme, rest) = w.db.url.split_once("://").unwrap();
+        let (_, host) = rest.split_once('@').unwrap();
+        format!("{scheme}://{role}:synthetic@{host}")
+    };
+    let engine_url = login(&mut admin, "cm_t_call_engine", "core_memory_engine");
+    let governor_url = login(&mut admin, "cm_t_call_governor", "core_memory_governor");
+    let mut engine = PostgresStore::new(&ConnectConfig::new(engine_url.clone())).unwrap();
+    let mut governor = PostgresStore::new(&ConnectConfig::new(governor_url)).unwrap();
+    let said_of = evidence(&open[0], Finding::Processed, "gateway-log:0001");
+
+    // The engine's role reads what became of a call. It cannot say.
+    assert_eq!(engine.open_calls("w1", 0, 100).unwrap(), open);
+    assert_eq!(
+        engine.call_outcome("w1", open[0].call_id).unwrap().as_ref(),
+        Some(&open[0])
+    );
+    match engine.resolve_call(&said_of) {
+        Err(StoreError::Rejected(message)) => {
+            assert!(message.contains("permission denied"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // A governor says, through the function, and reads nothing.
+    assert_eq!(
+        governor.resolve_call(&said_of).unwrap(),
+        Resolution::Resolved
+    );
+    assert!(governor.call_outcome("w1", open[0].call_id).is_err());
+    assert!(governor.open_calls("w1", 0, 100).is_err());
+    let found = engine
+        .call_outcome("w1", open[0].call_id)
+        .unwrap()
+        .expect("the call");
+    assert_eq!(found.effective, Effective::Found(Finding::Processed));
+
+    let refused = |client: &mut postgres::Client, sql: &str| -> String {
+        match client.batch_execute(sql) {
+            Ok(()) => panic!("`{sql}` was allowed"),
+            Err(e) => e
+                .as_db_error()
+                .map_or(e.to_string(), |d| d.message().to_string()),
+        }
+    };
+    let row_for = |call: core_memory_contract::CallId, seq: u32, workspace: &str| -> String {
+        format!(
+            "INSERT INTO core_memory.call_resolutions
+                    (workspace_id, seq, call_id, finding, evidence, reference, actor, resolved_at)
+             VALUES ('{workspace}', {seq}, '{}', 'processed', 'gateway_record', 'gateway-log:0002',
+                     'someone', clock_timestamp())",
+            call.0
+        )
+    };
+    // The engine's role reads the table and writes nothing to it.
+    let mut raw = postgres::Client::connect(&engine_url, postgres::NoTls).unwrap();
+    assert_eq!(
+        raw.query_one("SELECT count(*) FROM core_memory.call_resolutions", &[])
+            .unwrap()
+            .get::<_, i64>(0),
+        1
+    );
+    for sql in [
+        row_for(open[1].call_id, 900_001, "w1"),
+        "UPDATE core_memory.call_resolutions SET finding = 'not_processed'".to_string(),
+        "DELETE FROM core_memory.call_resolutions".to_string(),
+        "TRUNCATE core_memory.call_resolutions".to_string(),
+    ] {
+        let message = refused(&mut raw, &sql);
+        assert!(message.contains("permission denied"), "{sql}: {message}");
+    }
+    // Nobody takes back or rewrites what was said, the owner included.
+    for (sql, why) in [
+        (
+            "UPDATE core_memory.call_resolutions SET finding = 'not_processed'",
+            "cannot be changed",
+        ),
+        (
+            "DELETE FROM core_memory.call_resolutions",
+            "cannot be deleted",
+        ),
+        (
+            "TRUNCATE core_memory.call_resolutions",
+            "cannot be truncated",
+        ),
+    ] {
+        let message = refused(&mut admin, sql);
+        assert!(message.contains(why), "{sql}: {message}");
+    }
+    // The table keeps its rules whoever writes to it. A receipt like the
+    // open one's, of a call that carried no ID:
+    admin
+        .batch_execute(&format!(
+            "INSERT INTO core_memory.outbound_calls
+                    (call_id, workspace_id, seq, purpose, scope, destination, binding_id,
+                     binding_rev, model, attempt, repairs, chunk_ids, bead_ids, bytes_sent,
+                     reserved_tokens, permitted_at, held_until)
+             SELECT '00000000-0000-4000-8000-000000000009', o.workspace_id, 900000, 'judge',
+                    o.scope, o.destination, o.binding_id, o.binding_rev, o.model, 1, NULL,
+                    o.chunk_ids, o.bead_ids, o.bytes_sent, o.reserved_tokens, o.permitted_at,
+                    o.held_until
+               FROM core_memory.outbound_calls AS o WHERE o.call_id = '{}'",
+            open[1].call_id.0
+        ))
+        .unwrap();
+    let unmarked: core_memory_contract::CallId =
+        "00000000-0000-4000-8000-000000000009".parse().unwrap();
+    admin
+        .batch_execute(
+            "INSERT INTO core_memory.workspaces (workspace_id, id_key, created_at)
+             VALUES ('w2', decode(repeat('08', 32), 'hex'), clock_timestamp());
+             INSERT INTO core_memory.workspace_seq (workspace_id, last_seq) VALUES ('w2', 0);",
+        )
+        .unwrap();
+    let shape = "takes a row only for a call of its workspace that carried its ID and has no \
+                 known outcome";
+    for (sql, why) in [
+        // A call that said how it ended.
+        (row_for(answered, 900_002, "w1"), shape),
+        // A call that carried no ID.
+        (row_for(unmarked, 900_003, "w1"), shape),
+        // A call of another workspace.
+        (row_for(open[1].call_id, 1, "w2"), shape),
+        // A second word about a call that has one.
+        (row_for(open[0].call_id, 900_004, "w1"), "duplicate key"),
+        // A call that is not there.
+        (
+            row_for(
+                "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+                900_005,
+                "w1",
+            ),
+            shape,
+        ),
+        // Evidence, a finding and a reference from outside their sets.
+        (
+            row_for(open[1].call_id, 900_006, "w1")
+                .replace("'gateway_record'", "'operator_assertion'"),
+            "call_resolutions_evidence_check",
+        ),
+        (
+            row_for(open[1].call_id, 900_007, "w1").replace("'processed'", "'accepted'"),
+            "call_resolutions_finding_check",
+        ),
+        (
+            row_for(open[1].call_id, 900_008, "w1")
+                .replace("'gateway-log:0002'", "'it never arrived'"),
+            "call_resolutions_reference_check",
+        ),
+    ] {
+        let message = refused(&mut admin, &sql);
+        assert!(message.contains(why), "{sql}: {message}");
+    }
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.call_resolutions"),
+        1
+    );
+    // The planner keeps no sample of what an operator wrote.
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT a.attname::text FROM pg_catalog.pg_attribute AS a
+              WHERE a.attrelid = 'core_memory.call_resolutions'::regclass
+                AND a.attnum > 0 AND a.attstattarget = 0 ORDER BY 1"
+        ),
+        [row(&["actor"]), row(&["reference"])]
+    );
+}
+
+#[test]
+fn version_9_adds_call_resolutions_and_changes_nothing_else_a_host_sees() {
+    let db = core_memory_store_postgres::testing::TestDb::create_at(8);
+    let mut client = db.connect();
+    // A receipt as the released engine wrote it: a call that was permitted
+    // and never said how it ended.
+    client
+        .batch_execute(
+            "INSERT INTO core_memory.workspaces (workspace_id, id_key, created_at)
+             VALUES ('w1', decode(repeat('07', 32), 'hex'), clock_timestamp());
+             INSERT INTO core_memory.workspace_seq (workspace_id, last_seq) VALUES ('w1', 1);
+             INSERT INTO core_memory.outbound_calls
+                    (call_id, workspace_id, seq, purpose, destination, binding_id, binding_rev,
+                     model, attempt, chunk_ids, bead_ids, bytes_sent, reserved_tokens,
+                     permitted_at)
+             VALUES ('00000000-0000-4000-8000-000000000008', 'w1', 1, 'judge',
+                     'judge.test:8080', 'careful', decode(repeat('0a', 32), 'hex'), 'stand-in-1',
+                     1, '{}', ARRAY['00000000-0000-4000-8000-0000000000b1'::uuid], 10, 7345,
+                     clock_timestamp() - interval '1 day');",
+        )
+        .unwrap();
+    let names: Vec<String> = client
+        .query(
+            "SELECT c.relname::text FROM pg_catalog.pg_class AS c
+              WHERE c.relnamespace = 'core_memory'::regnamespace AND c.relkind IN ('r', 'v')
+             UNION
+             SELECT p.proname::text FROM pg_catalog.pg_proc AS p
+              WHERE p.pronamespace = 'core_memory'::regnamespace",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let before = common::fingerprint(&mut client, &names);
+    assert!(before.len() > 200, "{}", before.len());
+
+    core_memory_store_postgres::testing::migrate_to(&mut client, 9);
+
+    let after = common::fingerprint(&mut client, &names);
+    let named = |lines: Vec<&String>| -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| line.split(' ').take(3).collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    // Nothing a host reads or calls is taken away or given another shape.
+    assert_eq!(
+        named(before.iter().filter(|line| !after.contains(line)).collect()),
+        Vec::<String>::new()
+    );
+    // A receipt has two more columns, and one rule for what the second
+    // may hold.
+    assert_eq!(
+        named(after.iter().filter(|line| !before.contains(line)).collect()),
+        [
+            "column outbound_calls.held_until timestamp",
+            "column outbound_calls.request_id_header text",
+            "constraint outbound_calls outbound_calls_request_id_header_check",
+        ]
+    );
+    let added = |client: &mut postgres::Client, sql: &str| -> Vec<String> {
+        client
+            .query(sql, &[&names])
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+    };
+    assert_eq!(
+        added(
+            &mut client,
+            "SELECT c.relname::text || ' ' || c.relkind::text FROM pg_catalog.pg_class AS c
+              WHERE c.relnamespace = 'core_memory'::regnamespace AND c.relkind IN ('r', 'v')
+                AND NOT c.relname = ANY ($1) ORDER BY 1",
+        ),
+        ["call_outcomes v", "call_resolutions r"]
+    );
+    assert_eq!(
+        added(
+            &mut client,
+            "SELECT p.proname::text FROM pg_catalog.pg_proc AS p
+              WHERE p.pronamespace = 'core_memory'::regnamespace
+                AND NOT p.proname = ANY ($1) ORDER BY 1",
+        ),
+        ["call_resolutions_keep_their_shape", "resolve_call"]
+    );
+
+    // The receipt from before carried no ID and names no lease. It is
+    // shown as a call nobody has accounted for, with what it reserved, and
+    // it stays one: nothing can be known to be a record of it.
+    let old = client
+        .query_one(
+            "SELECT (held_until IS NULL)::text, (request_id_header IS NULL)::text, effective,
+                    reserved_tokens::text, coalesce(result, '-')
+               FROM core_memory.call_outcomes",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        (0..5)
+            .map(|column| old.get::<_, String>(column))
+            .collect::<Vec<_>>(),
+        ["true", "true", "unresolved", "7345", "-"]
+    );
+    let answer: String = client
+        .query_one(
+            "SELECT core_memory.resolve_call(
+                 'w1', '00000000-0000-4000-8000-000000000008', 'judge',
+                 decode(repeat('0a', 32), 'hex'), 'judge.test:8080', 1, 'not_processed',
+                 'provider_record', 'ticket:1', 'operator@host')",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(answer, "no_request_id");
 }

@@ -144,8 +144,15 @@ impl Engine {
                     + tokens_in(instructions_bytes() + shown.user.len() as u64),
             })
         };
-        let Some((call_id, chunks)) =
-            self.permit_tool(store, reader, &call, 1, None, &sending, &mut report)?
+        let Some((call_id, chunks)) = self.permit_tool(
+            store,
+            reader,
+            (&call, lease_until),
+            1,
+            None,
+            &sending,
+            &mut report,
+        )?
         else {
             return Ok(ReadRound::Handled(report));
         };
@@ -169,7 +176,7 @@ impl Engine {
         };
         let request = render(&shown, reader.binding.max_output_tokens);
         report.calls += 1;
-        let response = match transport.send(&reader.binding, &request) {
+        let response = match transport.send(&reader.binding, &request, Some(call_id)) {
             Ok(response) => response,
             Err(e) => {
                 let failed = failure(&e, reader.settings.retry_backoff_ms);
@@ -221,7 +228,7 @@ impl Engine {
         let Some((repair_call, again)) = self.permit_tool(
             store,
             reader,
-            &call,
+            (&call, lease_until),
             2,
             Some(call_id),
             &|_| Some(repair_sends),
@@ -234,7 +241,7 @@ impl Engine {
         // gone, and a permit for text that is gone is not granted.
         debug_assert_eq!(again.len(), chunks.len());
         report.calls += 1;
-        let response = match transport.send(&reader.binding, &repair_request) {
+        let response = match transport.send(&reader.binding, &repair_request, Some(repair_call)) {
             Ok(response) => response,
             Err(e) => {
                 let failed = failure(&e, reader.settings.retry_backoff_ms).after_a_call();
@@ -278,14 +285,14 @@ impl Engine {
         }
     }
 
-    /// Asks for a permit. `None` means it was not granted: the work was
-    /// put off and the report says why.
+    /// Asks for a permit for a call held under `lease`. `None` means it
+    /// was not granted: the work was put off and the report says why.
     #[allow(clippy::too_many_arguments)]
     fn permit_tool(
         &self,
         store: &mut dyn Store,
         reader: &CompiledToolReader,
-        call: &LeasedToolCall,
+        (call, lease): (&LeasedToolCall, Timestamp),
         attempt: u8,
         repairs: Option<CallId>,
         sending: &(dyn Fn(&[PermittedChunk]) -> Option<Sending> + Sync),
@@ -304,6 +311,8 @@ impl Engine {
             sending,
             budget: reader.binding.budget,
             at: now,
+            lease,
+            request_id_header: reader.binding.request_id_header.as_deref(),
         };
         // A permit the store could not give for a moment, as when another
         // transaction held the workspace past the lock timeout, wrote
