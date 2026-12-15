@@ -958,13 +958,19 @@ It answers with one word:
 | `unknown_call` | The workspace has no call with that ID. |
 | `not_this_call` | The receipt's purpose, binding revision, destination or attempt is not what was said. Evidence about a repair, a check or a call through another binding is not taken for this one. |
 | `outcome_known` | The call has a result that says what happened. Nothing is owed for it, whether or not it carried an ID. |
-| `no_request_id` | The call's outcome is not known, and it carried no ID. No record can be known to be of it, now or later. |
+| `no_request_id` | The call has not said how it ended, and it carried no ID. No record can be known to be of it, so no finding is taken, now or later. |
 | `in_flight` | The call carried its ID, has no result yet, and the lease its work was held under has not run out: it is being made. |
 
 The last three are asked in that order, so each means one thing. A call
-that said how it ended is never answered as one nobody can account for,
-and an answer that will not change (`outcome_known`, `no_request_id`)
-comes before one that will (`in_flight`).
+that said how it ended is never answered as one nobody can account for.
+`no_request_id` comes before `in_flight` because asking again later would
+not get a finding taken. It says what can be recorded from outside, and
+nothing of whether the call is over: a call with no result may still
+record its own, while its lease runs or after it, and is then answered
+`outcome_known`. `effective` says where an open call stands: `in_flight`
+while its worker may yet be heard from within its lease, `unresolved`
+once that has run out. A host that lets an owner set an open call aside
+reads `effective` for that, never this answer.
 
 The engine checks that the evidence is bound to the right permit and that
 the call's outcome is open. It cannot check what a provider's record

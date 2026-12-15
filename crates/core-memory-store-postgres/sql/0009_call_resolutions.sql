@@ -38,9 +38,10 @@
 -- Whatever the engine still owes for what the call was reading, it owes
 -- as before.
 --
--- A call that carried no ID is never resolved: a time, a bead or an
+-- A call that carried no ID takes no finding: a time, a bead or an
 -- operator's word alone does not identify it. Every receipt written
--- before this version is such a call.
+-- before this version is such a call. Only its own result can say what
+-- became of it.
 --
 -- Nothing a host reads changes shape, except that `outbound_calls` has two
 -- more columns. Both are NULL on every receipt written before.
@@ -257,13 +258,17 @@ GRANT SELECT ON core_memory.call_outcomes TO core_memory_engine;
 --   outcome_known   the call has a result that says what happened, so
 --                   nothing is owed for it, whether or not it carried an
 --                   ID.
---   no_request_id   the call's outcome is not known, and it carried no
---                   ID: no record can be known to be of it, now or later.
+--   no_request_id   the call has not said how it ended, and it carried
+--                   no ID: no record can be known to be of it, so no
+--                   finding is taken, now or later.
 --   in_flight       the call carried its ID and is being made.
 --
 -- The last three are asked in that order, so each means one thing. A call
--- that said how it ended is never answered as one nobody can account for,
--- and an answer that would not change is given before one that would.
+-- that said how it ended is never answered as one nobody can account for.
+-- no_request_id comes before in_flight because asking again later would
+-- not get a finding taken. It says nothing of whether the call is over:
+-- one with no result may still record its own, while its lease runs or
+-- after, and is then answered outcome_known.
 --
 -- It takes the workspace, as the write that records a call's own result
 -- does, so the two never interleave: a result that arrives late is

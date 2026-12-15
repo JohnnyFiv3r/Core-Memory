@@ -855,9 +855,10 @@ your data. It is still something more sent to the provider, so it is sent
 only where a binding names it. The setting changes nothing a model is
 asked and no read's identity.
 
-A call that carried no ID can never be accounted for: a time or a lease
-that ran out does not say which request a record is of. That includes
-every call made before this setting was on.
+For a call that carried no ID, nobody can say afterwards what became of
+it: a time or a lease that ran out does not say which request a record is
+of. Only its own result can, and if that never comes the call stays open.
+That includes every call made before this setting was on.
 
 ### See the open calls
 
@@ -950,11 +951,14 @@ It prints one line, `{"workspace":…,"call_id":…,"result":…}`:
 | `unknown_call` | The workspace has no call with that ID. | 3 |
 | `not_this_call` | The purpose, binding revision, destination or attempt is not the receipt's. | 1 |
 | `outcome_known` | The call has a result that says what happened. Nothing is owed for it, whether or not it carried an ID. | 1 |
-| `no_request_id` | What became of the call is not known, and it carried no ID. It can never be accounted for. | 1 |
+| `no_request_id` | The call has not said how it ended, and it carried no ID. No finding can be recorded for it, now or later. Its own worker may still finish. | 1 |
 | `in_flight` | The call carried its ID and is being made. Ask again once its lease has run out. | 75 |
 
 The last three are asked in that order, so `no_request_id` is only ever
-said of a call that is open.
+said of a call that is open. It says what can be recorded from outside,
+and nothing of whether the call is over. A call with no result may still
+record its own, while it is `in_flight` or after: asked again then, the
+answer is `outcome_known`. `call show` says where the call stands now.
 
 The engine checks that what you say is about this permit and that the
 call's outcome is open. It cannot read the provider's record: the finding
