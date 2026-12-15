@@ -26,6 +26,23 @@ fn receipt(key: &str, sequence: u64) -> Option<CheckpointReceipt> {
 }
 
 /// The database's message for a statement that must fail.
+/// A finding about a call no receipt has. It is refused or answered
+/// before any call is looked at, which is what these tests ask about.
+fn of_no_call() -> core_memory_store_postgres::CallEvidence<'static> {
+    core_memory_store_postgres::CallEvidence {
+        workspace: "w1",
+        call_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+        purpose: core_memory_core::store::Purpose::Judge,
+        binding_rev: core_memory_contract::Sha256Digest::of(b"a binding"),
+        destination: "models.test:8080",
+        attempt: 1,
+        finding: core_memory_store_postgres::Finding::Processed,
+        evidence: core_memory_store_postgres::Evidence::GatewayRecord,
+        reference: "gateway-log:0001",
+        actor: "operator@host",
+    }
+}
+
 fn refused(client: &mut Client, sql: &str) -> String {
     match client.batch_execute(sql) {
         Ok(()) => panic!("`{sql}` was allowed"),
@@ -585,6 +602,10 @@ fn the_engine_role_can_admit_and_nothing_more() {
     assert!(err.to_string().contains("permission denied"), "{err}");
     assert!(store.set_scope_state("acme", ScopeState::Revoked).is_err());
     assert!(store.create_workspace("w9").is_err());
+    let err = store.resolve_call(&of_no_call()).unwrap_err();
+    assert!(err.to_string().contains("permission denied"), "{err}");
+    // What became of a call it reads, as it reads its receipts.
+    assert_eq!(store.open_calls("w1", 0, 10).unwrap(), []);
     let mut raw = Client::connect(&url_as(&w.db, &role.name), postgres::NoTls).unwrap();
     for sql in [
         "UPDATE core_memory.chunk_text SET text = 'x'",
@@ -606,6 +627,13 @@ fn the_engine_role_can_admit_and_nothing_more() {
         "SELECT core_memory.erase_key('acme', 'slack/T01', '1', 'x', 'x')",
         "SELECT core_memory.erase_scope('acme', 'x', 'x')",
         "SELECT core_memory.enroll_scope('other', 'w1')",
+        "SELECT core_memory.resolve_call(
+             'w1', pg_catalog.gen_random_uuid(), 'judge', decode(repeat('0a', 32), 'hex'),
+             'models.test:8080', 1, 'processed', 'gateway_record', 'r', 'a')",
+        "INSERT INTO core_memory.call_resolutions
+             (workspace_id, seq, call_id, finding, evidence, reference, actor, resolved_at)
+         VALUES ('w1', 99, pg_catalog.gen_random_uuid(), 'processed', 'gateway_record', 'r',
+                 'a', now())",
     ] {
         let message = refused(&mut raw, sql);
         assert!(message.contains("permission denied"), "{sql}: {message}");
@@ -900,6 +928,13 @@ fn every_call_waits_for_a_migration_holding_nothing_else() {
     assert_eq!(workspaces.unwrap(), ["w1"]);
     let scopes = behind_a_migration(db, "scopes", || store.scopes());
     assert_eq!(scopes.unwrap()[0].live_events, 3);
+    let open = behind_a_migration(db, "open_calls", || store.open_calls("w1", 0, 10));
+    assert_eq!(open.unwrap(), []);
+    let no_call = of_no_call();
+    let call = behind_a_migration(db, "call_outcome", || {
+        store.call_outcome("w1", no_call.call_id)
+    });
+    assert_eq!(call.unwrap(), None);
 
     // What the engine writes.
     behind_a_migration(db, "pin", || engine.pin_profiles(&mut store)).unwrap();
@@ -936,6 +971,10 @@ fn every_call_waits_for_a_migration_holding_nothing_else() {
         })
         .unwrap(),
         ScopeState::Active
+    );
+    assert_eq!(
+        behind_a_migration(db, "resolve_call", || governor.resolve_call(&no_call)).unwrap(),
+        core_memory_store_postgres::Resolution::UnknownCall
     );
     assert_eq!(
         behind_a_migration(db, "erase_event", || {
@@ -1078,9 +1117,15 @@ fn a_governor_login_governs_through_the_store_and_reads_nothing() {
             .unwrap(),
         0
     );
+    assert_eq!(
+        governor.resolve_call(&of_no_call()).unwrap(),
+        core_memory_store_postgres::Resolution::UnknownCall
+    );
     // It cannot read what it governs, or admit.
     assert!(governor.export("w1", 0, 10, None).is_err());
     assert!(governor.scope("acme").is_err());
+    assert!(governor.open_calls("w1", 0, 10).is_err());
+    assert!(governor.call_outcome("w1", of_no_call().call_id).is_err());
 }
 
 #[test]
@@ -1240,6 +1285,12 @@ fn governance_needs_read_committed_isolation() {
         ),
         "SELECT core_memory.erase_key('acme', 'slack/T01', '1', 'x', 'x')".to_string(),
         "SELECT core_memory.erase_scope('acme', 'x', 'x')".to_string(),
+        // A finding is decided from what is committed once the workspace
+        // is held, which a snapshot taken earlier would not show.
+        "SELECT core_memory.resolve_call(
+             'w1', pg_catalog.gen_random_uuid(), 'judge', decode(repeat('0a', 32), 'hex'),
+             'models.test:8080', 1, 'processed', 'gateway_record', 'r', 'a')"
+            .to_string(),
     ];
     for level in ["REPEATABLE READ", "SERIALIZABLE"] {
         for call in &calls {

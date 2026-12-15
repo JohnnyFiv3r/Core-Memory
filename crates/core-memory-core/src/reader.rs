@@ -411,6 +411,8 @@ impl Engine {
             },
             budget: reader.binding.budget,
             at: now,
+            lease: lease_until,
+            request_id_header: reader.binding.request_id_header.as_deref(),
         };
         // A permit the store could not give for a moment, as when another
         // transaction held the workspace past the lock timeout, wrote
@@ -431,7 +433,7 @@ impl Engine {
         };
         let request = render(&types, &inputs(&chunks), reader.binding.max_output_tokens);
         let texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
-        let response = match self.call(transport, reader, &request, &mut report) {
+        let response = match self.call(transport, reader, (&request, call_id), &mut report) {
             Ok(response) => response,
             Err(e) => {
                 let failed = failure(&e, self.backoff_ms());
@@ -487,6 +489,8 @@ impl Engine {
             },
             budget: reader.binding.budget,
             at: self.clock.now().truncated_to_micros(),
+            lease: lease_until,
+            request_id_header: reader.binding.request_id_header.as_deref(),
         };
         // A permit the store could not give for a moment, as when another
         // transaction held the workspace past the lock timeout, wrote
@@ -525,7 +529,12 @@ impl Engine {
             report.problem = Some("batch_changed");
             return Ok(ReadRound::Handled(report));
         }
-        let response = match self.call(transport, reader, &repair_request, &mut report) {
+        let response = match self.call(
+            transport,
+            reader,
+            (&repair_request, repair_call),
+            &mut report,
+        ) {
             Ok(response) => response,
             Err(e) => {
                 let failed = failure(&e, self.backoff_ms()).after_a_call();
@@ -562,16 +571,16 @@ impl Engine {
         Ok(ReadRound::Handled(report))
     }
 
-    /// Makes one call and counts it.
+    /// Makes one call, under the receipt `call`, and counts it.
     fn call(
         &self,
         transport: &dyn ModelTransport,
         reader: &CompiledReader,
-        request: &ModelRequest,
+        (request, call): (&ModelRequest, CallId),
         report: &mut ReadReport,
     ) -> Result<ModelResponse, TransportError> {
         report.calls += 1;
-        let response = transport.send(&reader.binding, request)?;
+        let response = transport.send(&reader.binding, request, Some(call))?;
         report.count(&response.usage);
         Ok(response)
     }

@@ -1194,10 +1194,11 @@ impl PostgresStore {
                 "INSERT INTO core_memory.outbound_calls (
                      call_id, workspace_id, seq, purpose, scope, destination,
                      binding_id, binding_rev, model, attempt, repairs,
-                     chunk_ids, bead_ids, bytes_sent, reserved_tokens, permitted_at
+                     chunk_ids, bead_ids, bytes_sent, reserved_tokens, permitted_at,
+                     held_until, request_id_header
                  ) VALUES (
                      coalesce($15::uuid, gen_random_uuid()), $1, $2, $3, NULL, $4, $5, $6, $7,
-                     $8, $9, $10, $11, $12, $13, $14
+                     $8, $9, $10, $11, $12, $13, $14, $16, $17
                  ) RETURNING call_id",
                 &[
                     &request.workspace,
@@ -1215,6 +1216,8 @@ impl PostgresStore {
                     &to_i64(reserved, "reserved tokens")?,
                     &request.at.0,
                     &reserved_id,
+                    &request.lease.0,
+                    &request.request_id_header,
                 ],
             )
             .map_err(backend)?;

@@ -8,6 +8,7 @@
 //!
 //! `docs/architecture.md` describes the schema and the reasons for it.
 
+mod calls;
 mod connect;
 mod embed;
 mod error;
@@ -19,6 +20,9 @@ mod store;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+pub use calls::{
+    CallEvidence, CallOutcome, CallResolution, Effective, Evidence, Finding, Resolution, WorkOwed,
+};
 pub use connect::{
     ConnectConfig, DEFAULT_SEARCH_TIMEOUT, MAX_CONNECT_TIMEOUT, MAX_STATEMENT_TIMEOUT,
 };
