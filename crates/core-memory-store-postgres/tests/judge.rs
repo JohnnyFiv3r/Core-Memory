@@ -21,7 +21,7 @@ use core_memory_core::store::{
     WindowOf, Withheld,
 };
 use core_memory_core::{Clock, JudgeReport, JudgeRound};
-use core_memory_store_postgres::testing::{TestRole, unique_name};
+use core_memory_store_postgres::testing::unique_name;
 use core_memory_store_postgres::{ConnectConfig, PostgresStore, QueuedReads};
 use serde_json::{Value, json};
 
@@ -6084,6 +6084,7 @@ fn version_8_adds_nominations_and_changes_nothing_else_a_host_sees() {
 #[test]
 fn the_engine_role_reads_a_named_pair_and_the_tables_keep_what_was_asked() {
     use core_memory_core::store::{NominatedCheck, NominatedState, Nomination};
+    use core_memory_store_postgres::testing::TestRole;
 
     let w = judging("max_new_beads = 1\nmax_window_beads = 1\nmax_conflict_beads = 0");
     let mut role = TestRole::new(&w.db, "pair_engine");
@@ -7578,6 +7579,7 @@ fn a_finding_about_a_read_of_the_queues_changes_nothing_of_the_work_it_was_for()
 #[test]
 fn only_a_governor_says_what_became_of_a_call_and_nobody_changes_what_was_said() {
     use core_memory_core::error::StoreError;
+    use core_memory_store_postgres::testing::TestRole;
 
     let (mut w, config) = accountable("", "");
     let lease_ms = lease_of(&w);
