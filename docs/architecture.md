@@ -570,12 +570,12 @@ each one it applies and refuses a database whose history differs.
 
 2.0.0 released migrations 1 and 2, 2.1.0 migration 3, 2.2.0 migration 4 and
 2.3.0 migration 5, and they no longer change. 2.4.0 and 2.5.0 added none,
-and 2.6.0 released migrations 6 and 7. 2.6.1, 2.6.2 and 2.7.0 added none. A
-database created by a build from before 2.0.0 must be recreated, not
-migrated.
+and 2.6.0 released migrations 6 and 7. 2.6.1, 2.6.2 and 2.7.0 added none,
+and 2.8.0 released migration 8. A database created by a build from before
+2.0.0 must be recreated, not migrated.
 
-Migration 8, which no release holds yet, adds `nominations` and lets the
-queue and the receipts hold the read of a pair an operator names (see
+Migration 8 adds `nominations` and lets the queue and the receipts hold
+the read of a pair an operator names (see
 [A pair an operator names](#a-pair-an-operator-names)). It adds two
 functions that keep the table's rules, one trigger and one index on
 `outbound_calls`, and re-checks one constraint on `outbound_calls` and one

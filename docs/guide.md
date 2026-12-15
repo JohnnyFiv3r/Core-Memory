@@ -29,7 +29,7 @@ silicon), so no Rust toolchain is needed:
 
 ```bash
 uv tool install core-memory     # or: pipx install core-memory
-core-memory --version           # core-memory 2.7.0
+core-memory --version           # core-memory 2.8.0
 ```
 
 The engine needs PostgreSQL 15 or newer. The package holds only the command:
@@ -1414,8 +1414,10 @@ the `links` view and changes no table, so it takes a moment on a store of
 any size. 2.4.0 and 2.5.0 added none, so each runs on a 2.3.0 database as
 it is. 2.6.0 released migrations 6 and 7: run `core-memory migrate` from
 the new build before its engines start. 2.6.1, 2.6.2 and 2.7.0 added none,
-so each runs on a 2.6.0 database as it is. A database created by a build
-from before 2.0.0 must be recreated, not migrated.
+so each runs on a 2.6.0 database as it is. 2.8.0 released migration 8: run
+`core-memory migrate` from the new build before its engines start. A
+database created by a build from before 2.0.0 must be recreated, not
+migrated.
 
 Migration 6 adds the `revisions` table, the `revised_beads` view and two
 indexes on `events`, and records what the events already stored say of
@@ -1428,12 +1430,12 @@ by `seq` meets as new. Every table, view and function that was there before
 is as it was, `bead_state` included, so what a host already reads or calls
 is untouched.
 
-Migration 8, which no release holds yet, adds the `nominations` table for
+Migration 8 adds the `nominations` table for
 [pairs you name](#having-the-judge-read-a-pair-you-name) and lets the
 queue and the receipts hold their reads. It changes no table, view or
 function that was there before, and reads `work` and `outbound_calls` once
-each to re-check a rule. A build that holds it prints one more line in
-`read status`, `pair_read`.
+each to re-check a rule. From 2.8.0, `read status` prints one more line,
+`pair_read`.
 
 Migration 7 changes four rules on two tables and adds one index, so that a
 contradiction can wait for its check as a replacement does: a statement
