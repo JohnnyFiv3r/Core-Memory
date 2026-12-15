@@ -21,7 +21,7 @@ use core_memory_core::store::{
     WindowOf, Withheld,
 };
 use core_memory_core::{Clock, JudgeReport, JudgeRound};
-use core_memory_store_postgres::testing::unique_name;
+use core_memory_store_postgres::testing::{TestRole, unique_name};
 use core_memory_store_postgres::{ConnectConfig, PostgresStore, QueuedReads};
 use serde_json::{Value, json};
 
@@ -6086,17 +6086,10 @@ fn the_engine_role_reads_a_named_pair_and_the_tables_keep_what_was_asked() {
     use core_memory_core::store::{NominatedCheck, NominatedState, Nomination};
 
     let w = judging("max_new_beads = 1\nmax_window_beads = 1\nmax_conflict_beads = 0");
-    let role = unique_name("cm_t_pair_engine");
+    let mut role = TestRole::new(&w.db, "pair_engine");
+    role.grant("GRANT core_memory_engine TO {role}");
+    let url = role.url.clone();
     let mut admin = w.db.connect();
-    admin
-        .batch_execute(&format!(
-            "CREATE ROLE {role} LOGIN PASSWORD 'synthetic';
-             GRANT core_memory_engine TO {role};"
-        ))
-        .unwrap();
-    let (scheme, rest) = w.db.url.split_once("://").unwrap();
-    let (_, host) = rest.split_once('@').unwrap();
-    let url = format!("{scheme}://{role}:synthetic@{host}");
     let mut store = PostgresStore::new(&ConnectConfig::new(url.clone())).unwrap();
     let mut beads = Vec::new();
     for (id, minutes, text) in [("1", 0, THURSDAY), ("2", 5, LUNCH), ("3", 9, FRIDAY)] {
@@ -7238,6 +7231,7 @@ fn a_finding_waits_for_a_result_being_written_and_what_follows_from_the_two_is_f
 #[test]
 fn a_call_that_carried_no_id_stays_unresolved_and_a_belief_is_not_evidence() {
     use core_memory_core::error::StoreError;
+    use core_memory_core::store::CallResult;
 
     // A binding that names no header, as every binding was before schema
     // version 9: nothing leaves the engine that could find a call again.
@@ -7247,7 +7241,7 @@ fn a_call_that_carried_no_id_stays_unresolved_and_a_belief_is_not_evidence() {
     let lease_ms = lease_of(&w);
     let first = bead(&mut w, &said("1", 0, THURSDAY));
     let second = bead(&mut w, &said("2", 9, FRIDAY));
-    let responder = Responder::new([Act::DieAfterReceipt]);
+    let responder = Responder::new([Act::DieAfterReceipt, Act::Reply(Box::new(nothing))]);
     dies(|| {
         nominate(&mut w, &responder, "r-1", second, first);
     });
@@ -7275,6 +7269,29 @@ fn a_call_that_carried_no_id_stays_unresolved_and_a_belief_is_not_evidence() {
             );
         }
     }
+
+    // A call that said how it ended is not such a call. Nothing is owed
+    // for it, and that is the answer whether or not it carried an ID: it
+    // is never told apart from an open one by what it happened to carry.
+    let answered = nominate(&mut w, &responder, "r-2", second, first).calls[0];
+    let known = outcome(&mut w, answered);
+    assert_eq!(
+        (known.request_id_header.as_deref(), known.effective),
+        (None, Effective::Ended(CallResult::Accepted))
+    );
+    for finding in [Finding::NotProcessed, Finding::Processed] {
+        assert_eq!(
+            w.store
+                .resolve_call(&evidence(&known, finding, "gateway-log:0002"))
+                .unwrap(),
+            Resolution::OutcomeKnown
+        );
+    }
+    assert_eq!(open_calls(&mut w), open);
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.call_resolutions"),
+        0
+    );
 
     // What an operator believes, what a clock shows, and a sentence where
     // a reference belongs are not evidence of anything, for any call.
@@ -7584,21 +7601,13 @@ fn only_a_governor_says_what_became_of_a_call_and_nobody_changes_what_was_said()
     assert_eq!(open.len(), 2);
 
     let mut admin = w.db.connect();
-    let login = |admin: &mut postgres::Client, name: &str, of: &str| -> String {
-        let role = unique_name(name);
-        admin
-            .batch_execute(&format!(
-                "CREATE ROLE {role} LOGIN PASSWORD 'synthetic'; GRANT {of} TO {role};"
-            ))
-            .unwrap();
-        let (scheme, rest) = w.db.url.split_once("://").unwrap();
-        let (_, host) = rest.split_once('@').unwrap();
-        format!("{scheme}://{role}:synthetic@{host}")
-    };
-    let engine_url = login(&mut admin, "cm_t_call_engine", "core_memory_engine");
-    let governor_url = login(&mut admin, "cm_t_call_governor", "core_memory_governor");
+    let mut engine_role = TestRole::new(&w.db, "call_engine");
+    engine_role.grant("GRANT core_memory_engine TO {role}");
+    let mut governor_role = TestRole::new(&w.db, "call_governor");
+    governor_role.grant("GRANT core_memory_governor TO {role}");
+    let engine_url = engine_role.url.clone();
     let mut engine = PostgresStore::new(&ConnectConfig::new(engine_url.clone())).unwrap();
-    let mut governor = PostgresStore::new(&ConnectConfig::new(governor_url)).unwrap();
+    let mut governor = PostgresStore::new(&ConnectConfig::new(governor_role.url.clone())).unwrap();
     let said_of = evidence(&open[0], Finding::Processed, "gateway-log:0001");
 
     // The engine's role reads what became of a call. It cannot say.

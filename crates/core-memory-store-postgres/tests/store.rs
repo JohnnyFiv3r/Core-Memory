@@ -12,7 +12,7 @@ use common::{World, behind_a_migration, chat, chat_in, checkpoint, crm, note};
 use core_memory_contract::{AdmissionOutcome, CheckpointReceipt, EventId, RefusalReason};
 use core_memory_core::store::{ScopeState, Store};
 use core_memory_core::{Clock, ScopeGrants, StoreError};
-use core_memory_store_postgres::testing::{TestDb, unique_name};
+use core_memory_store_postgres::testing::{TestDb, TestRole};
 use core_memory_store_postgres::{
     ConnectConfig, Enrollment, EraseOutcome, PostgresStore, SCHEMA_VERSION,
 };
@@ -531,59 +531,14 @@ fn stored_rows_cannot_be_changed_or_deleted() {
 
 // ---- privileges and row security ----
 
-/// A fresh cluster role for one test, dropped with its grants at the end.
-struct Role {
-    name: String,
-    admin: Client,
-}
-
-impl Role {
-    fn new(db: &TestDb, kind: &str) -> Self {
-        let name = unique_name(&format!("cm_t_{kind}"));
-        let mut admin = db.connect();
-        admin
-            .batch_execute(&format!("CREATE ROLE {name} LOGIN PASSWORD 'synthetic'"))
-            .unwrap();
-        Self { name, admin }
-    }
-
-    /// Runs `sql` as the database owner, with `{role}` standing for this
-    /// role and `{db}` for the database.
-    fn grant(&mut self, sql: &str) {
-        let db: String = self
-            .admin
-            .query_one("SELECT quote_ident(current_database())", &[])
-            .unwrap()
-            .get(0);
-        self.admin
-            .batch_execute(&sql.replace("{role}", &self.name).replace("{db}", &db))
-            .unwrap();
-    }
-}
-
-impl Drop for Role {
-    fn drop(&mut self) {
-        let _ = self
-            .admin
-            .batch_execute(&format!("DROP OWNED BY {0}; DROP ROLE {0}", self.name));
-    }
-}
-
-/// The test database's URL with another user.
-fn url_as(db: &TestDb, role: &str) -> String {
-    let (scheme, rest) = db.url.split_once("://").unwrap();
-    let (_, host) = rest.split_once('@').unwrap();
-    format!("{scheme}://{role}:synthetic@{host}")
-}
-
 #[test]
 fn the_engine_role_can_admit_and_nothing_more() {
     let w = World::new();
-    let mut role = Role::new(&w.db, "engine");
+    let mut role = TestRole::new(&w.db, "engine");
     role.grant("GRANT core_memory_engine TO {role}");
 
     // The whole admission path works with only the engine role.
-    let mut store = PostgresStore::new(&ConnectConfig::new(url_as(&w.db, &role.name))).unwrap();
+    let mut store = PostgresStore::new(&ConnectConfig::new(role.url.clone())).unwrap();
     store.check().unwrap();
     w.engine.pin_profiles(&mut store).unwrap();
     let mut event = chat("1", "written with least privilege");
@@ -606,7 +561,7 @@ fn the_engine_role_can_admit_and_nothing_more() {
     assert!(err.to_string().contains("permission denied"), "{err}");
     // What became of a call it reads, as it reads its receipts.
     assert_eq!(store.open_calls("w1", 0, 10).unwrap(), []);
-    let mut raw = Client::connect(&url_as(&w.db, &role.name), postgres::NoTls).unwrap();
+    let mut raw = Client::connect(&role.url, postgres::NoTls).unwrap();
     for sql in [
         "UPDATE core_memory.chunk_text SET text = 'x'",
         "DELETE FROM core_memory.chunk_text",
@@ -646,19 +601,19 @@ fn other_roles_see_nothing_without_a_policy() {
     w.accept(&chat("1", "private text"));
 
     // A role with no grant cannot even name the schema's tables.
-    let nobody = Role::new(&w.db, "nobody");
-    let mut raw = Client::connect(&url_as(&w.db, &nobody.name), postgres::NoTls).unwrap();
+    let nobody = TestRole::new(&w.db, "nobody");
+    let mut raw = Client::connect(&nobody.url, postgres::NoTls).unwrap();
     let message = refused(&mut raw, "SELECT count(*) FROM core_memory.chunk_text");
     assert!(message.contains("permission denied"), "{message}");
 
     // A table grant alone shows no rows: row security has no policy for it.
-    let mut reader = Role::new(&w.db, "reader");
+    let mut reader = TestRole::new(&w.db, "reader");
     reader.grant(
         "GRANT USAGE ON SCHEMA core_memory TO {role};
          GRANT SELECT ON core_memory.chunk_text, core_memory.events, core_memory.beads,
              core_memory.workspaces TO {role}",
     );
-    let mut raw = Client::connect(&url_as(&w.db, &reader.name), postgres::NoTls).unwrap();
+    let mut raw = Client::connect(&reader.url, postgres::NoTls).unwrap();
     for table in ["chunk_text", "events", "beads", "workspaces"] {
         let seen: i64 = raw
             .query_one(&format!("SELECT count(*) FROM core_memory.{table}"), &[])
@@ -675,9 +630,9 @@ fn other_roles_see_nothing_without_a_policy() {
     assert_eq!(seen, 1);
 
     // The governor role governs and reads no table.
-    let mut governor = Role::new(&w.db, "governor");
+    let mut governor = TestRole::new(&w.db, "governor");
     governor.grant("GRANT core_memory_governor TO {role}");
-    let mut raw = Client::connect(&url_as(&w.db, &governor.name), postgres::NoTls).unwrap();
+    let mut raw = Client::connect(&governor.url, postgres::NoTls).unwrap();
     raw.batch_execute("SELECT core_memory.set_scope_state('acme', 'paused')")
         .unwrap();
     let message = refused(&mut raw, "SELECT count(*) FROM core_memory.chunk_text");
@@ -1083,10 +1038,10 @@ fn a_governor_login_governs_through_the_store_and_reads_nothing() {
     let mut w = World::new();
     let (event_id, _) = w.accept(&chat("1", "private text"));
     let (second, _) = w.accept(&chat("2", "more private text"));
-    let mut role = Role::new(&w.db, "governor");
+    let mut role = TestRole::new(&w.db, "governor");
     role.grant("GRANT core_memory_governor TO {role}");
 
-    let mut governor = PostgresStore::new(&ConnectConfig::new(url_as(&w.db, &role.name))).unwrap();
+    let mut governor = PostgresStore::new(&ConnectConfig::new(role.url.clone())).unwrap();
     governor.check().unwrap();
     assert!(governor.create_workspace("w2").unwrap());
     assert_eq!(
@@ -1131,9 +1086,9 @@ fn a_governor_login_governs_through_the_store_and_reads_nothing() {
 #[test]
 fn a_governor_cannot_run_code_as_the_schema_owner() {
     let w = World::new();
-    let mut role = Role::new(&w.db, "governor");
+    let mut role = TestRole::new(&w.db, "governor");
     role.grant("GRANT core_memory_governor TO {role}; GRANT TEMPORARY ON DATABASE {db} TO {role}");
-    let mut raw = Client::connect(&url_as(&w.db, &role.name), postgres::NoTls).unwrap();
+    let mut raw = Client::connect(&role.url, postgres::NoTls).unwrap();
     // A temporary type named like a built-in one, whose check calls a
     // function of the governor's. If a function that runs as the owner
     // resolved `text` to it, that function would run as the owner too.
@@ -1710,9 +1665,9 @@ fn functions_planted_in_public_are_never_called() {
 #[test]
 fn a_schema_someone_else_created_is_not_migrated() {
     let db = TestDb::create_empty();
-    let mut squatter = Role::new(&db, "squatter");
+    let mut squatter = TestRole::new(&db, "squatter");
     squatter.grant("GRANT CREATE ON DATABASE {db} TO {role}");
-    Client::connect(&url_as(&db, &squatter.name), postgres::NoTls)
+    Client::connect(&squatter.url, postgres::NoTls)
         .unwrap()
         .batch_execute(
             "CREATE SCHEMA core_memory;
@@ -1749,9 +1704,9 @@ fn a_database_owner_without_createrole_can_migrate_once_the_roles_exist() {
     // Any migrated database in the cluster means the two roles exist.
     let _existing = TestDb::create();
     let db = TestDb::create_empty();
-    let mut owner = Role::new(&db, "owner");
+    let mut owner = TestRole::new(&db, "owner");
     owner.grant("ALTER DATABASE {db} OWNER TO {role}");
-    let mut store = PostgresStore::new(&ConnectConfig::new(url_as(&db, &owner.name))).unwrap();
+    let mut store = PostgresStore::new(&ConnectConfig::new(owner.url.clone())).unwrap();
     let report = store.migrate().unwrap();
     assert_eq!((report.from, report.to), (0, SCHEMA_VERSION));
     assert!(store.create_workspace("w1").unwrap());
@@ -1956,7 +1911,7 @@ fn a_login_the_server_refuses_is_not_a_store_to_wait_for() {
     let (scheme, rest) = db.url.split_once("://").unwrap();
     let (_, address) = rest.split_once('@').unwrap();
     let (host, _) = address.split_once('/').unwrap();
-    let role = Role::new(&db, "login");
+    let role = TestRole::new(&db, "login");
     for (what, url, state) in [
         (
             "a wrong password",
@@ -1996,13 +1951,13 @@ fn a_login_the_server_refuses_is_not_a_store_to_wait_for() {
 #[test]
 fn a_permanent_database_error_says_what_it_was() {
     let w = World::new();
-    let mut role = Role::new(&w.db, "reader");
+    let mut role = TestRole::new(&w.db, "reader");
     role.grant(
         "GRANT USAGE ON SCHEMA core_memory TO {role};
                 GRANT SELECT ON core_memory.schema_migrations TO {role}",
     );
     // A login with no table privilege: the store's query is refused.
-    let mut store = PostgresStore::new(&ConnectConfig::new(url_as(&w.db, &role.name))).unwrap();
+    let mut store = PostgresStore::new(&ConnectConfig::new(role.url.clone())).unwrap();
     let err = store.scopes().unwrap_err();
     let StoreError::Backend(message) = &err else {
         panic!("{err:?}");

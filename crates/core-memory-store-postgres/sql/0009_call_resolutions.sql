@@ -254,10 +254,16 @@ GRANT SELECT ON core_memory.call_outcomes TO core_memory_engine;
 --   unknown_call    no call of that workspace has the ID.
 --   not_this_call   the receipt's purpose, binding revision, destination
 --                   or attempt is not what was said.
---   no_request_id   the call carried no ID, so no record can be known to
---                   be of it.
---   in_flight       the call is being made.
---   outcome_known   the call has a result that says what happened.
+--   outcome_known   the call has a result that says what happened, so
+--                   nothing is owed for it, whether or not it carried an
+--                   ID.
+--   no_request_id   the call's outcome is not known, and it carried no
+--                   ID: no record can be known to be of it, now or later.
+--   in_flight       the call carried its ID and is being made.
+--
+-- The last three are asked in that order, so each means one thing. A call
+-- that said how it ended is never answered as one nobody can account for,
+-- and an answer that would not change is given before one that would.
 --
 -- It takes the workspace, as the write that records a call's own result
 -- does, so the two never interleave: a result that arrives late is
@@ -326,14 +332,14 @@ BEGIN
         END IF;
         RETURN 'conflicts';
     END IF;
+    IF seen.result IS NOT NULL AND seen.result <> 'in_doubt' THEN
+        RETURN 'outcome_known';
+    END IF;
     IF seen.request_id_header IS NULL THEN
         RETURN 'no_request_id';
     END IF;
     IF seen.effective = 'in_flight' THEN
         RETURN 'in_flight';
-    END IF;
-    IF seen.result IS NOT NULL AND seen.result <> 'in_doubt' THEN
-        RETURN 'outcome_known';
     END IF;
     INSERT INTO core_memory.call_resolutions AS x
         (workspace_id, seq, call_id, finding, evidence, reference, actor, resolved_at)
