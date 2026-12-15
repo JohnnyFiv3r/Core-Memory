@@ -102,8 +102,10 @@ pub enum Resolution {
     /// The receipt's purpose, binding revision, destination or attempt is
     /// not what was said.
     NotThisCall,
-    /// The call's outcome is not known and it carried no ID, so no record
-    /// can be known to be of it, now or later.
+    /// The call has not said how it ended and it carried no ID, so no
+    /// record can be known to be of it and no finding is taken, now or
+    /// later. This is not to say the call is over: its own result may
+    /// still arrive, and the answer is then `OutcomeKnown`.
     NoRequestId,
     /// The call carried its ID and is being made.
     InFlight,

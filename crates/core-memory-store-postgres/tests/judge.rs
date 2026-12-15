@@ -7458,6 +7458,89 @@ fn a_call_that_is_being_made_takes_no_finding_until_its_lease_has_run_out() {
 }
 
 #[test]
+fn a_call_with_no_id_takes_no_finding_while_it_is_being_made_and_may_still_finish() {
+    use core_memory_core::store::CallResult;
+
+    // A binding that names no header, and a call through it that is being
+    // made: its worker holds a lease that has not run out.
+    let config = judge_config("second_read = false\n", "");
+    let mut w = World::with_config(&config);
+    allow(&w, "acme");
+    let reader = w.engine.judge().unwrap().reader_ref.clone();
+    bead(&mut w, &said("w", 0, "Said first."));
+    handled(round(&mut w, &FnTransport(nothing)));
+    bead(&mut w, &said("x", 10, "X was said at ten past."));
+    let really: i64 = w.count("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint");
+    w.clock.advance_millis(really - common::T0);
+    let now = w.clock.now();
+    let wanted = JudgeClaim {
+        lease_until: now.plus_millis(600_000),
+        ..claim(&w, 4)
+    };
+    let batch = w.store.claim_judgment(&wanted).unwrap().unwrap();
+    let JudgeWork::Window(leased) = &batch.work else {
+        panic!("not a window read");
+    };
+    let new: Vec<BeadId> = leased.iter().map(|leased| leased.bead_id).collect();
+    let mut request = permit_request(now, &reader, &new, &some_cost);
+    request.lease = wanted.lease_until;
+    let JudgePermit::Granted { call_id, .. } = w.store.permit_judgment(&request).unwrap() else {
+        panic!("not permitted");
+    };
+
+    // No finding can be recorded for it, and that is the answer now as it
+    // will be later: it is not told to ask again, as a call that carried
+    // its ID is.
+    let during = outcome(&mut w, call_id);
+    assert_eq!(
+        (during.request_id_header.as_deref(), during.effective),
+        (None, Effective::InFlight)
+    );
+    for finding in [Finding::NotProcessed, Finding::Processed] {
+        assert_eq!(
+            w.store
+                .resolve_call(&evidence(&during, finding, "gateway-log:0001"))
+                .unwrap(),
+            Resolution::NoRequestId
+        );
+    }
+    assert_eq!(open_calls(&mut w), std::slice::from_ref(&during));
+
+    // That answer says nothing of whether the call is over. Its worker
+    // finishes after all, and the call has said how it ended: the same
+    // receipt, nothing found and nothing sent again.
+    w.db.connect()
+        .execute(
+            "INSERT INTO core_memory.outbound_results (call_id, result, finished_at)
+             VALUES ($1, 'accepted', clock_timestamp())",
+            &[&call_id.0],
+        )
+        .unwrap();
+    let after = outcome(&mut w, call_id);
+    assert_eq!(after.effective, Effective::Ended(CallResult::Accepted));
+    assert_eq!(
+        (after.call_id, after.seq, after.reserved_tokens),
+        (during.call_id, during.seq, during.reserved_tokens)
+    );
+    for finding in [Finding::NotProcessed, Finding::Processed] {
+        assert_eq!(
+            w.store
+                .resolve_call(&evidence(&after, finding, "gateway-log:0001"))
+                .unwrap(),
+            Resolution::OutcomeKnown
+        );
+    }
+    assert!(open_calls(&mut w).is_empty());
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.call_resolutions"),
+        0
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.outbound_calls"),
+        1
+    );
+}
+#[test]
 fn a_call_found_not_processed_still_counts_against_the_days_budget() {
     use core_memory_core::store::NominatedState;
 
