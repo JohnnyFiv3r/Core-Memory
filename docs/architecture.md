@@ -957,9 +957,14 @@ It answers with one word:
 | `conflicts` | Something else is recorded for the call. It stands. |
 | `unknown_call` | The workspace has no call with that ID. |
 | `not_this_call` | The receipt's purpose, binding revision, destination or attempt is not what was said. Evidence about a repair, a check or a call through another binding is not taken for this one. |
-| `no_request_id` | The call carried no ID. |
-| `in_flight` | No result yet, and the lease the call's work was held under has not run out: it is being made. |
-| `outcome_known` | The call has a result that says what happened. |
+| `outcome_known` | The call has a result that says what happened. Nothing is owed for it, whether or not it carried an ID. |
+| `no_request_id` | The call's outcome is not known, and it carried no ID. No record can be known to be of it, now or later. |
+| `in_flight` | The call carried its ID, has no result yet, and the lease its work was held under has not run out: it is being made. |
+
+The last three are asked in that order, so each means one thing. A call
+that said how it ended is never answered as one nobody can account for,
+and an answer that will not change (`outcome_known`, `no_request_id`)
+comes before one that will (`in_flight`).
 
 The engine checks that the evidence is bound to the right permit and that
 the call's outcome is open. It cannot check what a provider's record
@@ -986,6 +991,15 @@ The original is never overwritten: `result` and the token counts are what
 the engine recorded, a count the provider never gave is null and not
 zero, and a refused call whose usage is unknown is still `refused`, not
 an unanswered call.
+
+A call with a result that says what happened is closed, whatever the
+result. A check that was declined is one: `refused`, its token counts
+null, what it reserved still counted, and the check it was making set
+aside (`work_failed`). `core-memory call open` does not list it, and a
+finding for it is answered `outcome_known`. It is read by its ID with
+`core-memory call show`, or from the view, which holds every call. What
+is set aside is the queue's to put back, as before, and is no part of
+what became of the call.
 
 **A resolution is a statement about a call and changes nothing else.**
 The call's reservation stays counted against the day's budget, whatever

@@ -901,6 +901,16 @@ and `failed` set aside. `call open` prints up to `--limit` calls (100
 unless set, at most 1,000) in the order they were permitted; give
 `--after` the last `seq` printed to go on.
 
+A call with a result that says what happened is closed, and `call open`
+does not print it. That includes a check the provider declined: its
+`result` is `refused`, its token counts are null, what it reserved is
+still counted, and the check itself is set aside under `work.failed` for
+`core-memory read retry` to put back. There is nothing to find out about
+such a call, and `call resolve` answers `outcome_known`. To read one,
+give `call show` its ID: `read pair` prints the IDs of the calls a run
+made under `sent`, and the view `core_memory.call_outcomes` holds every
+call.
+
 ### Say what you found
 
 Look the call up by its ID in the provider's or the gateway's record, then
@@ -936,12 +946,15 @@ It prints one line, `{"workspace":…,"call_id":…,"result":…}`:
 |---|---|---|
 | `resolved` | The finding is recorded. | 0 |
 | `unchanged` | The same finding, evidence and reference were recorded already. Nothing was written. Asked again after an answer was lost, this is what you get. | 0 |
-| `in_flight` | The call is being made. Ask again once its lease has run out. | 75 |
+| `conflicts` | Something else is recorded for the call. It stands. | 1 |
 | `unknown_call` | The workspace has no call with that ID. | 3 |
 | `not_this_call` | The purpose, binding revision, destination or attempt is not the receipt's. | 1 |
-| `no_request_id` | The call carried no ID. | 1 |
-| `outcome_known` | The call has a result that says what happened. | 1 |
-| `conflicts` | Something else is recorded for the call. It stands. | 1 |
+| `outcome_known` | The call has a result that says what happened. Nothing is owed for it, whether or not it carried an ID. | 1 |
+| `no_request_id` | What became of the call is not known, and it carried no ID. It can never be accounted for. | 1 |
+| `in_flight` | The call carried its ID and is being made. Ask again once its lease has run out. | 75 |
+
+The last three are asked in that order, so `no_request_id` is only ever
+said of a call that is open.
 
 The engine checks that what you say is about this permit and that the
 call's outcome is open. It cannot read the provider's record: the finding
