@@ -27,7 +27,8 @@ auditable memory in PostgreSQL. For each SourceEvent it:
 6. asks a judge model how each new bead relates to the beads nearest it
    in time, across the scopes of its workspace, and to those of the events its
    source names, when a judge is configured and each bead's scope allows
-   the model's destination;
+   the model's destination; and, on the same terms, how two beads relate
+   that an operator names;
 7. asks an embedding model for a vector of each chunk that is not a tool
    call's, when an embedder is configured and the chunk's scope allows the
    model's destination.
@@ -139,7 +140,9 @@ names, and writes what the judge said. It never proposes an edge and never
 picks a pair; a score is never evidence. Structural links (reply-to,
 parent, revision-of) are facets and candidate seeds, not relationships: the
 beads of an event a source names are shown however far apart in time they
-are, and the judge decides how they relate.
+are, and the judge decides how they relate. An operator may name two beads
+for the judge to read together (`nominations`). The pair is the
+operator's, never the engine's: no code here finds, ranks or proposes one.
 
 - A relationship is an arrow of Mark Burgess's Semantic Spacetime, from the
   fixed directory `core_memory.arrows`, and of one of his four types:
@@ -186,14 +189,20 @@ are, and the judge decides how they relate.
   own, by what both reads support: none
   is ended that two reads did not end, and none is put in dispute that two
   reads did not find at odds. The setting `second_read` turns this off;
-  nothing else does.
+  nothing else does. For a pair an operator named it is never off: the two
+  were read without what lay between them.
+- A check settles only what it was asked. An arrow held while its
+  statement's check is under way makes the check owed again, and the one
+  in flight settles nothing.
 - A check is not made when its arrow is held. It waits, a setting says
   how long, so that it can be shown what was said meanwhile, and a
   maintenance pass may ask for it sooner, though never sooner than a
   failed or refused call allows. A statement's one check waits for the
   newest of its arrows. Until then nothing is ended, and
   the held verdict is what says a change is proposed. The engine makes its
-  checks without a host.
+  checks without a host. Naming a pair asks for its check at once, as a
+  maintenance pass may: its statement was stored before it was named. A
+  longer wait that statement's check already has is kept.
 - Recall never gives a held arrow as a written one. The bead it would end
   or dispute is current and not disputed on that account, and lists the
   arrow and the later bead as `proposed`; the answer's arrows are written
@@ -392,6 +401,12 @@ Tests fail if a function or a store call takes another lock first.
   live, in a scope that is active, and whose work the call still holds
   under the lease its claim set. Whatever settles a judge's work names
   that lease: a worker whose lease ran out changes nothing.
+- A pair an operator names is read once for its request. The nomination
+  holds the ID its read's receipt takes, so a second call for it cannot be
+  permitted, whoever asks and whatever became of the first. Its work is
+  held under a lease from the moment it is written and is never handed
+  out by the queue. The caller gives two IDs and a name: no text, verdict,
+  model or instructions.
 - No receipt is written for a call that is not made: a bead with no other
   to be read with is settled without one, and the beads of a repair, and
   the beads the held arrows of a check are about, are shown all together

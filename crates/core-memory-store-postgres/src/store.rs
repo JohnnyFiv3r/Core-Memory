@@ -13,8 +13,9 @@ use core_memory_core::store::{
     AdmissionCommit, AdmissionWrite, BeadsOf, CallFinish, CallFinished, Change, CheckpointAdvance,
     CheckpointState, EmbedBatch, EmbedFinish, ExportedEvent, JudgeBatch, JudgeClaim, JudgePermit,
     JudgePermitRequest, JudgeSettle, JudgmentFinish, JudgmentFinished, LeasedChunk, LeasedToolCall,
-    MeaningReady, Permit, PermitRequest, PermittedChunk, PinKind, PinResult, Purpose, ReadBatch,
-    ScopeInfo, ScopeState, Sending, Store, StoredEvent, WorkCounts, WorkItem, WorkNext, WorkUpdate,
+    MeaningReady, NominationClaim, NominationClaimed, NominationRecord, Permit, PermitRequest,
+    PermittedChunk, PinKind, PinResult, Purpose, ReadBatch, ScopeInfo, ScopeState, Sending, Store,
+    StoredEvent, WorkCounts, WorkItem, WorkNext, WorkUpdate,
 };
 use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, StoreError};
 use postgres::types::{Json, ToSql};
@@ -1268,6 +1269,32 @@ impl Store for PostgresStore {
         let counts = self.read_work_counts(purpose);
         self.settled(counts)
     }
+
+    fn claim_nomination(
+        &mut self,
+        claim: &NominationClaim<'_>,
+    ) -> Result<NominationClaimed, StoreError> {
+        let claimed = self.write_claim_nomination(claim);
+        self.settled(claimed)
+    }
+
+    fn claim_nominated_check(
+        &mut self,
+        claim: &NominationClaim<'_>,
+    ) -> Result<Option<JudgeBatch>, StoreError> {
+        let claimed = self.write_claim_nominated_check(claim);
+        self.settled(claimed)
+    }
+
+    fn nomination(
+        &mut self,
+        workspace: &str,
+        request: &str,
+        now: Timestamp,
+    ) -> Result<Option<NominationRecord>, StoreError> {
+        let read = self.read_nomination(workspace, request, now);
+        self.settled(read)
+    }
 }
 
 impl PostgresStore {
@@ -1458,7 +1485,7 @@ impl PostgresStore {
                 )
                 .map_err(backend)?;
             }
-            Some(Purpose::Judge | Purpose::SecondRead | Purpose::Embed) => {
+            Some(Purpose::Judge | Purpose::SecondRead | Purpose::PairRead | Purpose::Embed) => {
                 return Err(corrupt(
                     "an admission queues reads, and names the judge and the embedder apart",
                 ));
@@ -2409,7 +2436,10 @@ impl PostgresStore {
                           WHERE e.event_id = $1
                             AND NOT EXISTS (
                                 SELECT 1 FROM core_memory.judge_reads AS r
-                                 WHERE r.new_beads @> ARRAY[e.event_id])
+                                  JOIN core_memory.outbound_calls AS o
+                                    ON o.call_id = r.call_id
+                                 WHERE r.new_beads @> ARRAY[e.event_id]
+                                   AND o.purpose <> 'pair_read')
                          ON CONFLICT (kind, item_id) DO NOTHING",
                         &[&outcome.event_id.0, &not_before.0, &f.at.0],
                     )
@@ -2635,6 +2665,7 @@ pub(crate) fn update_work<C: GenericClient>(
         WorkItem::Chunk(chunk_id) | WorkItem::Embedding(chunk_id) => chunk_id.0,
         WorkItem::ToolCall(event_id) => event_id.0,
         WorkItem::NewBead(bead_id) | WorkItem::HeldChain(bead_id) => bead_id.0,
+        WorkItem::Nominated(call_id) => call_id.0,
     };
     let held = lease.map(|lease| lease.0);
     let (done, open): (Vec<&WorkUpdate>, Vec<&WorkUpdate>) = work

@@ -100,7 +100,8 @@ All tables are in the `core_memory` schema.
 | `edges` | A relationship from one bead to another: its arrow and the arrow's type, the two IDs, `seq`. | Kept. They hold IDs. |
 | `pending_chains` | An arrow a judge gave that waits for its check: one that replaces or withdraws, or a contradiction. IDs only. | Deleted. |
 | `name_links` | Two names for one entity, each as a byte range of its own chunk, with the scope of each chunk's bead, `seq`. | Deleted, for a link with an erased bead. |
-| `work` | What is still owed: chunks and tool calls to be read, beads to be judged, arrows to be checked, chunks to be given a vector. IDs, attempts, when to try next and a problem code. No text. | Deleted. |
+| `nominations` | One row for each request to have the judge read a pair an operator named: the workspace, the operator's name for the request, the two bead IDs, the ID its read's receipt takes, `seq` (see [A pair an operator names](#a-pair-an-operator-names)). No text. | Kept. It holds two IDs and a name. |
+| `work` | What is still owed: chunks and tool calls to be read, beads to be judged, arrows to be checked, chunks to be given a vector, and the pair of a nomination while it is read. IDs, attempts, when to try next and a problem code. No text. | Deleted. |
 
 Text is kept in one place on purpose. Erasing a message deletes its
 `chunk_text` rows and every row derived from that text, in one transaction.
@@ -131,8 +132,8 @@ planner's statistics.
 Rows are immutable. Triggers refuse updates and deletes on `events`,
 `chunks`, `chunk_text`, `beads`, `pins`, `erasures`, `outbound_calls`,
 `outbound_results`, `chunk_reads`, `chunk_read_spans`, `tool_outcomes`,
-`judge_reads`, `verdicts`, `arrows`, `edges` and `name_links`, and refuse
-`TRUNCATE` on every table above. The one exception is an erase, and the
+`judge_reads`, `verdicts`, `arrows`, `edges`, `name_links` and
+`nominations`, and refuse `TRUNCATE` on every table above. The one exception is an erase, and the
 triggers allow exactly what an erase does: an event or a bead goes from
 live to erased and keeps its engine-side columns; text, reads, spans and
 tool outcomes are deleted only for an event that was just erased; and a
@@ -145,7 +146,9 @@ The same tables refuse a new row about what was erased, whoever writes it:
 a read or a tool outcome only for an event that is live, and a verdict, an
 edge, a held arrow or a name link only for beads that are live and
 of the row's own workspace. An erase would not reach such a row again. A
-name link's ranges lie inside the text of their chunks.
+name link's ranges lie inside the text of their chunks. A nomination is
+taken only for two live beads of source content of its workspace, and a
+receipt says it read a pair only for a nomination and its two beads.
 
 The graph keeps its shape in the table too. An edge joins two beads of its
 own workspace and points at a bead of source content, and its arrow is one
@@ -293,6 +296,46 @@ the store to hold, the next sequence, and a hash of its own position.
 
 A checkpoint advances only with an `accepted` or `replay` outcome. A reader
 that restarts asks the engine for its checkpoint and resumes from there.
+
+### Reading a harness's transcript
+
+`core-memory-source-claude-code` reads the file Claude Code keeps of a
+session, and `core-memory capture claude-code` admits what it reads. It is a
+source like any other: it builds SourceEvents and offers them to the
+engine, and has no way into the store of its own.
+
+- **One record, one event.** An event is a function of its own record and
+  of nothing else: not the file's name, the line's place in it, or the
+  records around it. Its `external_id` is the record's own ID. The same
+  record read from a copy of the file, or read again after a crash, is a
+  replay.
+- **What was said, not what was done.** The person's prompts and the
+  assistant's words become events. What a tool returned is most of a
+  transcript and holds whatever was on the machine: file contents, command
+  output, at times a credential. None of it is copied into the store. The
+  model's thinking, a subagent's records and a compaction's summary are
+  left out as well: the first two are not what was said to the person, and
+  the third restates what is already stored.
+- **Strict about a format that is not a contract.** A record with a known
+  field of another type is unreadable, and one marked as the person's or
+  the assistant's in an unknown shape is counted as such. Neither is
+  guessed at. One row is given the benefit of the doubt: a prompt that
+  does not say who entered it is taken as typed, because earlier builds
+  say nothing, and leaving out what the person typed is the worse mistake.
+- **A position names a record, not its text.** The checkpoint's sequence
+  is the byte where the last stored statement's line ends, and its hash
+  covers that byte and that record's ID. A reading that starts there finds
+  the line that ends at the byte and checks it is that record. Nothing in
+  the hash is derived from what was said, so erasing a statement leaves
+  nothing of it in `checkpoints`.
+- **The position moves only with a stored statement.** Lines left out
+  after the last statement are read again next time, which costs little
+  and needs no write of its own.
+- **A file that does not hold its stored position is not read.** It is
+  another file under the same name, or was written over. Reading it from
+  its start would be safe, since each statement is known by its record,
+  but reading on from the position would store part of a session as the
+  whole, and the two cannot be told apart from inside.
 
 ## Erasing
 
@@ -527,8 +570,17 @@ each one it applies and refuses a database whose history differs.
 
 2.0.0 released migrations 1 and 2, 2.1.0 migration 3, 2.2.0 migration 4 and
 2.3.0 migration 5, and they no longer change. 2.4.0 and 2.5.0 added none,
-and 2.6.0 released migrations 6 and 7. 2.6.1 and 2.6.2 added none. A database
-created by a build from before 2.0.0 must be recreated, not migrated.
+and 2.6.0 released migrations 6 and 7. 2.6.1, 2.6.2 and 2.7.0 added none,
+and 2.8.0 released migration 8. A database created by a build from before
+2.0.0 must be recreated, not migrated.
+
+Migration 8 adds `nominations` and lets the queue and the receipts hold
+the read of a pair an operator names (see
+[A pair an operator names](#a-pair-an-operator-names)). It adds two
+functions that keep the table's rules, one trigger and one index on
+`outbound_calls`, and re-checks one constraint on `outbound_calls` and one
+on `work`, which reads each of those tables once. No table, view, column
+or function a host already reads is changed.
 
 Migration 7 lets a contradiction wait for its check. It changes the
 primary key and two checks of `pending_chains`, which now holds a row for
@@ -809,7 +861,9 @@ out. That work is handed out again, and the call made again, but only
 until its attempts are spent. Then it is set aside as `attempts_spent`. No
 call is made more than `max_attempts` times for one item, whatever fails.
 `core-memory read status` shows the counts, one line for each kind of
-work: chunks, tool calls, beads to judge and arrows to read a second time.
+work: chunks, tool calls, beads to judge, arrows to check, pairs an
+operator named and chunks to be given a vector. A pair's work is never
+queued or set aside: its line counts the pairs being read now.
 
 `core-memory serve` runs the lanes beside the server for as long as it
 serves. `core-memory read run` runs them all at once and stops when no lane
@@ -1484,6 +1538,12 @@ settles every arrow its statement waits with, the one that would end beads
 and its contradictions, and `pending_chains` holds a row for each of the
 two kinds.
 
+A check settles what it was asked about. An arrow held for a statement
+whose check is already under way makes that check owed again: the judge
+that is reading was not shown the bead the new arrow is about, so its
+reply settles nothing, and the next check is shown every arrow the
+statement waits with.
+
 A check stores a verdict for each bead it was shown beside the source: the
 arrow its answer names, `unsure`, or `none`. **At a second read, `none` is
 the check's answer that the bead stands**: the source neither ends it nor
@@ -1559,6 +1619,134 @@ Finding pairs across the whole store, ranking them and judging them is a
 host's work: memoriesQL does it over the tables it reads, with judges and
 tables of its own. The engine keeps nothing for it but what any host may
 read: every verdict, a no included, with the pair's columns.
+
+### A pair an operator names
+
+Two statements far apart, with other talk between, never stand in one
+window, so the judge is never asked how they relate. The engine does not
+go looking for such pairs: its code picks no pair, and a score is never
+evidence. An operator who knows of one can name it:
+
+```bash
+core-memory read pair --workspace demo --request review-1 <bead> <other>
+```
+
+The judge reads `<bead>` as the new memory beside `<other>` and no other
+bead. In code this is `Engine::judge_pair`. It is an operator's command,
+as queueing and retrying are, and is not served over HTTP. A host that
+finds candidate pairs by a search of its own is the one that proposed
+them; the engine records that an operator asked, and what the judge said.
+
+**What is the judge's, as in every read.** The binding, the instructions,
+what a reply must hold, the one repair of a rejected reply, and how a
+reply is stored. The caller gives two IDs and a name: no text, no verdict,
+no model and no instructions. The pair gets a verdict whatever the judge
+said, and `unsure` is stored as `unsure`.
+
+**What is checked before anything is sent.** The permit of every judge's
+call: each of the two beads is shown only while its scope is active and
+allows the judge's destination, the day's budget is checked, and the
+receipt is committed first. Both beads are shown or nothing is sent. The
+repair and the check are permitted the same way, each on its own.
+
+**One request, one read.** A request has a name its operator chose, and
+`nominations` keeps the name with its two beads and the ID its read's
+receipt will take. A receipt has one ID, so the pair cannot be sent twice
+under one request, whoever asks and whatever became of the first call.
+Asked again, a request makes no call for the pair and is answered from
+what is stored. The same name with other beads is refused. A call whose
+end was never recorded may have been sent: the request stays `in_doubt`
+and is not read again. Sending those two beads once more is a new
+decision, and takes a new name. That is a new read with a check of its
+own: what an earlier request was given, its check included, stays that
+request's answer, and an earlier request makes no call for a later one.
+
+**A lease of its own.** The pair's work is a `work` row of kind
+`pair_read`, written already held by the worker that asked. No queue
+worker is handed it, and its settlement names its lease, as every
+judge's does: a worker whose lease ran out stores nothing. It counts as
+the one judge that reads in a workspace at a time, so a request made while
+a judge reads is told `judge_busy` and stores nothing, and the queue's
+judge waits while a pair is read. No other queued work is taken. The row
+is deleted when the read ends, however it ends. One whose worker never
+made the read is taken up when the request is asked again, or deleted
+then if the request can no longer be read.
+
+**What it would end waits for its check, always.** An arrow that ends a
+bead, and a contradiction, are held for the check described under
+[What a read stores](#what-a-read-stores), whatever `second_read` is set
+to. A pair from far apart is read without what lay between and without
+the open disputes of the workspace, so nothing it would change is changed
+on one read. The check is the judge's ordinary work. The command makes it
+at once when its turn has come; otherwise a queue worker makes it, and
+the request asked again gives it its turn while it is still owed. It does
+not wait for `check_after_ms`: naming a pair asks for its check now, as a
+maintenance pass may for any check, and the statement was stored before
+it was named. A longer wait the statement's check already has, for an
+arrow of the judge's own reads or after a failed call, is kept, since a
+statement has one check. Like any check it is shown the beads that
+followed the statement, each decided on its own. A check
+that says the earlier statement stands, or cannot tell, writes nothing,
+and the earlier statement stays current. An ending that is confirmed is
+one edge, under the check's own call.
+
+**What is decided again when the reply is stored.** That both beads are
+live, that the scope of each is active, and that the worker still holds
+the lease. If not, nothing of the reply is stored and the request says
+`not_stored`; the receipt and what the call used are kept. Consent is
+decided at each send, as for every model call: a reply to text that was
+sent with consent is stored while the scope is active. A scope that takes
+its consent back before the check has its check put off, and the arrow
+stays held.
+
+**What it leaves as it was.** Earlier verdicts, edges and receipts: a
+read only adds rows. Every other bead's queued work. The bead's own read
+against its window, if it is still owed one: a pair read does not count
+as that. The engine holds no verdict of a user's own, so a host that
+keeps one decides which it shows.
+
+**The answer** is one line: the request, where its read stands (`refused`,
+`not_read`, `reading`, `in_doubt`, `judged`, `not_stored`, `failed`),
+whether that is final, why nothing was sent this time if nothing was, the
+calls of its read and of the check that settled it with what each was
+counted as and used, the verdicts given of the pair, where the check
+stands, and the edges and name links those calls wrote. Verdicts and edges
+are the records an export writes for them, under the same keys. A check
+that was tried and settled nothing is not among the calls: it has a
+receipt of its own, as every call has, and the run that made it names it
+under `sent`. The command exits 0 once the pair is
+judged, 75 when nothing was sent and the same command may do it later, 3
+when the workspace or a bead is unknown, and 1 otherwise.
+
+| Nothing was sent because | `problem` |
+|---|---|
+| No `[judge]` is configured (the command says so as an error, and prints no line) | `no_judge` |
+| The request's name is not one | `bad_request_id` |
+| Both IDs are one bead | `same_bead` |
+| The workspace is not there | `unknown_workspace` |
+| A bead is not one of this workspace | `unknown_bead` |
+| A bead is a group, which holds no text | `not_source_content` |
+| A bead was erased | `bead_erased` |
+| The name was given to two other beads | `request_reused` |
+| A judge is reading in the workspace | `judge_busy` |
+| A bead's scope has not granted the destination | `no_consent` |
+| A bead's scope is paused or revoked | `scope_not_active` |
+| A bead is a tool call no model has read yet | `nothing_to_show` |
+| The day's budget is spent | `over_budget` |
+| The lease ran out before the call | `lease_lost` |
+
+The reasons down to `judge_busy` are found before the request is written
+down, and a request refused for one of them writes nothing. The rest are
+found by the permit, after it: the request is kept, with no receipt, and
+is decided afresh when it is asked again.
+
+A nominated read's verdicts are rows of `verdicts` like any other, of a
+first read, and its edges are rows of `edges`: an export gives them as
+`verdict` and `edge` records under the read's call, and nothing a host
+reads changes shape. Erasing either bead deletes the verdicts, as for any
+pair, and leaves the nomination, which holds two IDs and a name. The
+request then no longer says whether a check was owed (`erased`); an edge
+that was written stays in the store.
 
 ## Records and export
 
@@ -2052,7 +2240,7 @@ there is anything to compare it with.
 
 ```
 core-memory-contract -> core-memory-chunker -> core-memory-core
-    -> core-memory-store-postgres / core-memory-source-jsonl / core-memory-model-*
+    -> core-memory-store-postgres / core-memory-source-* / core-memory-model-*
     -> core-memory-sidecar, core-memory (facade)
 ```
 

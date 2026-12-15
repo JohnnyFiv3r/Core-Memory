@@ -1368,7 +1368,10 @@ fn a_database_owner_that_is_no_superuser_migrates_a_store_that_holds_revisions()
         // The same role upgrades it. It owns the tables, and nothing more.
         let mut store = PostgresStore::new(&ConnectConfig::new(url.clone())).unwrap();
         let report = store.migrate().unwrap();
-        assert_eq!((report.from, report.to), (5, 7));
+        assert_eq!(
+            (report.from, report.to),
+            (5, core_memory_store_postgres::SCHEMA_VERSION)
+        );
         let rows: Vec<(i64, Uuid, Uuid)> = admin
             .query(
                 "SELECT seq, event_id, revises FROM core_memory.revisions ORDER BY seq",
