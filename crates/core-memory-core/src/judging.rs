@@ -722,6 +722,8 @@ impl Engine {
             sending: &|shown| costs(&ask(shown), shown),
             budget: judge.binding.budget,
             at: now,
+            lease: reading.lease,
+            request_id_header: judge.binding.request_id_header.as_deref(),
         };
         // A permit the store could not give for a moment, as when another
         // transaction held the workspace past the lock timeout, wrote
@@ -753,7 +755,7 @@ impl Engine {
         let shown_window: Vec<BeadId> = shown.window.iter().map(|bead| bead.bead_id).collect();
 
         let request = ask(&shown);
-        let response = match transport.send(&judge.binding, &request) {
+        let response = match transport.send(&judge.binding, &request, Some(call_id)) {
             Ok(response) => response,
             Err(e) => {
                 report.calls += 1;
@@ -830,6 +832,8 @@ impl Engine {
             },
             budget: judge.binding.budget,
             at: self.clock.now().truncated_to_micros(),
+            lease: reading.lease,
+            request_id_header: judge.binding.request_id_header.as_deref(),
         };
         // A permit the store could not give for a moment, as when another
         // transaction held the workspace past the lock timeout, wrote
@@ -845,7 +849,7 @@ impl Engine {
             }
         };
         trace.calls.push(repair_call);
-        let response = match transport.send(&judge.binding, &repair_request) {
+        let response = match transport.send(&judge.binding, &repair_request, Some(repair_call)) {
             Ok(response) => response,
             Err(e) => {
                 report.calls += 1;

@@ -88,8 +88,9 @@ All tables are in the `core_memory` schema.
 | `pins` | The hash of each profile and chunker revision ever used. | Not erased. |
 | `erasures` | The journal of erasures: IDs, reason, actor, time, `seq`. | Kept. Replayed after a backup restore. |
 | `scope_destinations` | Where a scope's text may be sent: destination and whether it is granted or revoked. | Not erased. |
-| `outbound_calls` | One receipt for each model call: destination, binding, the chunk IDs sent and, for a judge's call, every bead shown, byte and token counts, `seq`. No text. | Kept. |
+| `outbound_calls` | One receipt for each model call: destination, binding, the chunk IDs sent and, for a judge's call, every bead shown, byte and token counts, when the lease its work was held under ends, the name of the header its ID was sent under if its binding names one, `seq`. No text. | Kept. |
 | `outbound_results` | How each call ended, and the tokens it used. | Kept. |
+| `call_resolutions` | What an operator found out about a call that never said how it ended: one of two findings, whose record says so, where that record is kept, who says so and when, `seq` (see [A call that never said how it ended](#a-call-that-never-said-how-it-ended)). No text. | Kept. It holds a call's ID and the operator's own reference. |
 | `chunk_reads` | What a model read in a chunk: a type of the vocabulary or why none, the reader that read it, `seq`. | Deleted. |
 | `chunk_read_spans` | Where a read found an entity, an action or an outcome: byte ranges of the chunk's text. | Deleted. |
 | `tool_outcomes` | What a model wrote about one tool call: a short action, a short outcome and a status, with the reader and the compressor that produced them, `seq`. | Deleted. |
@@ -131,9 +132,9 @@ planner's statistics.
 
 Rows are immutable. Triggers refuse updates and deletes on `events`,
 `chunks`, `chunk_text`, `beads`, `pins`, `erasures`, `outbound_calls`,
-`outbound_results`, `chunk_reads`, `chunk_read_spans`, `tool_outcomes`,
-`judge_reads`, `verdicts`, `arrows`, `edges`, `name_links` and
-`nominations`, and refuse `TRUNCATE` on every table above. The one exception is an erase, and the
+`outbound_results`, `call_resolutions`, `chunk_reads`, `chunk_read_spans`,
+`tool_outcomes`, `judge_reads`, `verdicts`, `arrows`, `edges`, `name_links`
+and `nominations`, and refuse `TRUNCATE` on every table above. The one exception is an erase, and the
 triggers allow exactly what an erase does: an event or a bead goes from
 live to erased and keeps its engine-side columns; text, reads, spans and
 tool outcomes are deleted only for an event that was just erased; and a
@@ -407,7 +408,7 @@ and so does `ORDER BY time_at, seq` with a limit. A host that filters on
 | Role | May |
 |---|---|
 | `core_memory_engine` | Read and write the data tables. It reads model consent and cannot give it. What it stored it cannot change or delete, with two exceptions: its queue (`work`), and an arrow that waits for its check (`pending_chains`), which it deletes once the check is stored. The engine's login role is a member. |
-| `core_memory_governor` | Execute the governance functions, which include giving and withdrawing model consent. Holds no table privileges. |
+| `core_memory_governor` | Execute the governance functions, which include giving and withdrawing model consent and saying what became of a call. Holds no table privileges. |
 
 Both are created by the first migration if they do not exist. Every table
 has row security enabled, with a policy for `core_memory_engine` only. A
@@ -465,6 +466,15 @@ shown from either end, so `links` never tells a reader that a bead it
 cannot read exists. The views name the arrows that end and dispute, as the engine's
 indexes do; a test checks them against the directory's flags, and the
 migration that changes the directory replaces the views.
+
+Migration 9 adds a fifth view of another kind, `call_outcomes`: not
+memory, but what became of each model call (see
+[A call that never said how it ended](#a-call-that-never-said-how-it-ended)).
+It too runs with the reader's rights, over `outbound_calls`,
+`outbound_results`, `call_resolutions`, `work` and `chunks`, and a role
+without a policy on one of those sees the view as if that table were
+empty. The engine's role is granted it, because the engine's own command
+reads it. A host grants it to roles of its own.
 
 The two roles belong to the database cluster, not to one database. A login
 that holds one of them holds it in every Core Memory database of the
@@ -571,8 +581,18 @@ each one it applies and refuses a database whose history differs.
 2.0.0 released migrations 1 and 2, 2.1.0 migration 3, 2.2.0 migration 4 and
 2.3.0 migration 5, and they no longer change. 2.4.0 and 2.5.0 added none,
 and 2.6.0 released migrations 6 and 7. 2.6.1, 2.6.2 and 2.7.0 added none,
-and 2.8.0 released migration 8. A database created by a build from before
-2.0.0 must be recreated, not migrated.
+and 2.8.0 released migration 8. Migrations 9 and 10 are not released yet
+and may still change. A database created by a build from before 2.0.0
+must be recreated, not migrated.
+
+Migration 9 adds `call_resolutions`, the view `call_outcomes` and the
+governance function `resolve_call` (see
+[A call that never said how it ended](#a-call-that-never-said-how-it-ended)).
+It adds two columns to `outbound_calls`, `held_until` and
+`request_id_header`, both null on every receipt written before, with one
+check, which reads that table once, and one function that keeps the new
+table's rules. It rewrites no table. No view, function or other column a
+host already reads is changed.
 
 Migration 8 adds `nominations` and lets the queue and the receipts hold
 the read of a pair an operator names (see
@@ -582,7 +602,7 @@ functions that keep the table's rules, one trigger and one index on
 on `work`, which reads each of those tables once. No table, view, column
 or function a host already reads is changed.
 
-Migration 9, not yet released, adds one column, `judge_reads.found_beads`:
+Migration 10, not yet released, adds one column, `judge_reads.found_beads`:
 the beads a search found for a read, kept beside the beads its window
 chose by time (see [A judge read](#a-judge-read)). Rows written before it
 found none and say so. Nothing else a host sees changes.
@@ -755,6 +775,15 @@ permitted, no receipt is written, and the work is set aside.
    may first renew its access token, which sends OpenAI's sign-in service
    no source text (see [Paying with a ChatGPT plan](#paying-with-a-chatgpt-plan)).
 
+   A binding may name a request header (`request_id_header`). Each call
+   made through it then carries its receipt's ID as that header's value:
+   beside the request, never in the prompt, and nothing else is added. It
+   is what lets a record kept outside the engine be matched to one permit
+   afterwards (see
+   [A call that never said how it ended](#a-call-that-never-said-how-it-ended)).
+   No header is sent unless a binding names one. The setting is no part of
+   a binding's revision: it changes nothing a model is asked.
+
    A request's instructions are the same for every call of a reader, a
    tool reader or a judge, and come first. The Anthropic adapter marks
    them for the provider's prompt cache. What a call reads from the cache
@@ -885,11 +914,143 @@ serves. `core-memory read run` runs them all at once and stops when no lane
 has anything due. A lane that finds nothing waits while others work, since
 reading a chunk can make its bead due to be judged.
 
+### A call that never said how it ended
+
+A receipt is committed before anything is sent, and how the call ended is
+written after. A worker that dies between the two leaves a receipt and no
+result. A transport can also say that it does not know (`in_doubt`): the
+connection broke after the request went out, or a reply stopped part way.
+Either way the text may have been sent. The engine does not send it again
+because of that alone, and what the call reserved stays counted against
+the day. What it cannot do by itself is find out what happened: only the
+other end knows.
+
+Migration 9 lets an operator who has found out say so, for one call, and
+lets anyone read the answer back by the call's ID. It makes no model call.
+
+**What identifies a call outside the engine.** A time, a bead's ID or the
+size of a request does not: two calls can share all three. The one thing
+that does is the call's own ID, and only if the call carried it. So a
+receipt keeps the name of the header its ID was sent under
+(`outbound_calls.request_id_header`), and it is null for a call that
+carried none, which includes every receipt written before version 9. A
+finding is taken only for a call that carried its ID. For any other, no
+record can be known to be of it, and it stays unresolved for good.
+
+| Transport | Can a record be matched to a call? |
+|---|---|
+| `openai`, `openai-compatible` | Yes, where the server or a gateway in front of it keeps a log of requests by a header the client sets. OpenAI documents that it logs `x-client-request-id` for its chat and embedding endpoints and that its support can find a request by it. It documents no way to look one up by program, so the evidence is its answer to a support request. A gateway or proxy of the operator's own that logs the header is evidence the operator holds directly. |
+| `anthropic` | Only through a gateway or proxy that logs a header of the request. Anthropic's API gives a request an ID of its own in the reply, which a caller that died never saw, and takes none from the client. Called directly, nothing identifies the call. |
+| `openai-chatgpt` | No. The header is refused for this provider: nothing documented keeps it, so nothing could be found by it. |
+
+**What an operator says.** `core_memory.resolve_call` is a governance
+function, and `core-memory call resolve` calls it. It takes the workspace
+and the call's ID, the purpose, binding revision, destination and attempt
+of the permit the evidence is about, and what was found:
+
+- a **finding**, one of two. `not_processed`: the model did not process
+  the request; it never arrived, or it was turned away before the model
+  ran. `processed`: the model processed the request, and the engine kept
+  no reply.
+- the **kind of evidence**, one of two: `provider_record`, the record of
+  whoever ran the model at the destination, or `gateway_record`, the
+  record of a gateway or proxy the request went through. Both are found
+  by the ID the call carried. There is no kind for a timeout, an expired
+  lease or an operator's belief, because none of them shows what the
+  other end did.
+- a **reference** to where that record is kept: the record's own ID, a
+  support ticket's, or a digest of a saved copy. One token of up to 128
+  letters, digits, `.`, `_`, `:` and `-`, so that no sentence fits in it.
+- the **actor** who says so.
+
+It answers with one word:
+
+| Answer | What it means |
+|---|---|
+| `resolved` | The finding is recorded. |
+| `unchanged` | The same finding, kind and reference are recorded already. Nothing was written, and whoever recorded it first stays its actor. An operator whose first answer was lost asks again and gets this. |
+| `conflicts` | Something else is recorded for the call. It stands. |
+| `unknown_call` | The workspace has no call with that ID. |
+| `not_this_call` | The receipt's purpose, binding revision, destination or attempt is not what was said. Evidence about a repair, a check or a call through another binding is not taken for this one. |
+| `no_request_id` | The call carried no ID. |
+| `in_flight` | No result yet, and the lease the call's work was held under has not run out: it is being made. |
+| `outcome_known` | The call has a result that says what happened. |
+
+The engine checks that the evidence is bound to the right permit and that
+the call's outcome is open. It cannot check what a provider's record
+says: that is the operator's statement, kept with who made it, when, of
+which kind and where the record is. A record that does not hold the
+request shows it did not arrive only as far as the record is complete.
+
+**What is read back.** The view `core_memory.call_outcomes` has one row
+for each call: its receipt, its `result` as the engine recorded it, the
+finding, and the outcome that follows from the two (`effective`).
+`core-memory call show` prints one call and `core-memory call open` the
+open ones.
+
+| `effective` | When |
+|---|---|
+| `accepted`, `rejected`, `refused`, `not_sent`, `failed` | The call's own result, where it says what happened. |
+| `not_processed`, `processed` | What was found, for a call with no result or one in doubt. |
+| `in_flight` | No result, and the lease has not run out. |
+| `unresolved` | No result, or one in doubt, and nothing found. |
+| `contradicted` | A result that arrived after the finding says otherwise. |
+
+A call is open while it is `in_flight`, `unresolved` or `contradicted`.
+The original is never overwritten: `result` and the token counts are what
+the engine recorded, a count the provider never gave is null and not
+zero, and a refused call whose usage is unknown is still `refused`, not
+an unanswered call.
+
+**A resolution is a statement about a call and changes nothing else.**
+The call's reservation stays counted against the day's budget, whatever
+was found: a request found not processed still spent its permit. No
+verdict, edge or read is written from a finding, no read is marked
+stored, no statement is ended, no held arrow is released, no work is
+settled, queued or retried, no grant is changed, and no call is permitted
+because of it. What the engine still owes for what the call was reading
+it owes as before, and the view counts it beside the call: `work_held`
+under a lease that is running, `work_lapsed` under one that ran out,
+`work_ready` waiting, `work_failed` set aside. A named pair whose read
+has been asked for again has no work left: its request has had its one
+read, and the two beads' own judging is separate.
+
+**A reply that arrives late is stored as ever.** A worker that was only
+slow still records how its call ended, and a judgment it brings is stored
+on the usual terms. `resolve_call` holds the workspace, as the write of a
+result does, so a late result is written either before the function
+reads, and the answer is `outcome_known`, or after it has committed.
+After a finding the result is weighed against it. An `accepted` or
+`rejected` reply from a request found not processed, or a request found
+processed that was `not_sent` or `failed`, is `contradicted`: both rows
+stay, the call counts as open, and nothing settles it, since a second
+finding is `unchanged` or `conflicts`. `refused` goes with either
+finding, because a model that declined processed the request and a
+request that did not fit was not. A late `in_doubt` leaves what was
+found.
+
+A lease is set by the engine's clock and judged by the database's, when
+the statement that reads the view began. If the engine's clock runs
+behind, a call can look lapsed a little early. A lease is at least twice
+the call's timeout and ten seconds, and a finish that comes after a
+finding is still written and weighed as above.
+
+`call_resolutions` holds a call's ID, two words from fixed sets, the
+operator's reference and actor, and a time. It holds nothing of what was
+sent and nothing a model or a provider wrote, so an erase does not reach
+it and it reopens nothing an erase removed. Its rows are never changed or
+deleted, and the table itself refuses a row for a call that carried no
+ID, has a result that says what happened, or belongs to another
+workspace, whoever writes it. The engine's role reads it and cannot write
+it. The reference and the actor are kept out of the planner's statistics.
+
 ### What is never written down
 
 The queue, the receipts, the results and the logs hold IDs, counts and
 problem codes. They hold no source text and nothing a model or a provider
-said: a provider's error message can quote the request. What a model wrote
+said: a provider's error message can quote the request. What an operator
+found out about a call is two words from fixed sets and a reference of
+one token. What a model wrote
 about a tool call is in `tool_outcomes` and nowhere else. Of what a judge
 wrote, nothing is kept as text at all: a verdict is one of a fixed set of
 words, an arrow is a key of a fixed directory, and a name is a range of a

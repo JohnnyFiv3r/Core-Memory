@@ -8,6 +8,9 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Mutex;
 
+/// The ID of a call's receipt, as a transport is given it. Re-exported so
+/// that an adapter needs this crate alone.
+pub use core_memory_contract::CallId;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ConfigError;
@@ -53,6 +56,14 @@ pub struct BindingConfig {
     /// file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials_file: Option<String>,
+    /// A request header each call carries its own ID under, such as
+    /// `x-client-request-id`, so that a record kept outside the engine can
+    /// be matched to the call's receipt after a call that never said how
+    /// it ended. The ID is all that is added and it is never part of what
+    /// the model reads. Written in lower case. Without it nothing is
+    /// added, and such a call can never be accounted for later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id_header: Option<String>,
     /// Whether the binding's calls are made as one person's signed-in
     /// account, paid by their own plan, rather than with a key. Set by
     /// whatever builds the binding from its provider, never read from a
@@ -66,6 +77,26 @@ pub struct BindingConfig {
 
 /// What a signed-in binding's destination starts with, before the host.
 pub const SIGNED_IN_DESTINATION: &str = "signed-in@";
+
+/// Headers a binding may not carry a call's ID under: the ones HTTP or a
+/// transport sets for itself. One of them named here would replace a
+/// credential or break the request.
+const RESERVED_HEADERS: &[&str] = &[
+    "accept",
+    "anthropic-beta",
+    "anthropic-version",
+    "api-key",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "cookie",
+    "host",
+    "proxy-authorization",
+    "transfer-encoding",
+    "user-agent",
+    "x-api-key",
+];
 
 /// Long enough for a full reply. A judge's read is the longest call there
 /// is: where measured, a reasoning model wrote 40 tokens a second, replies
@@ -137,7 +168,35 @@ impl BindingConfig {
         if self.timeout_ms == 0 {
             return err("timeout_ms must be 1 or more");
         }
+        if let Some(header) = &self.request_id_header {
+            let mut bytes = header.bytes();
+            let named = header.len() <= 64
+                && bytes
+                    .next()
+                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            if !named {
+                return err(
+                    "request_id_header must be a header name of 1 to 64 lower-case letters, \
+                     digits and hyphens, starting with a letter or a digit",
+                );
+            }
+            if RESERVED_HEADERS.contains(&header.as_str()) {
+                return err(
+                    "request_id_header must not be a header the request already sets; \
+                     name one of the provider's or the gateway's own for a request ID",
+                );
+            }
+        }
         self.destination().map(|_| ())
+    }
+
+    /// The header a call carries its ID under and the ID as it is written
+    /// there, when the binding names a header and the call has a receipt.
+    /// A transport adds exactly this to its request and nothing else of
+    /// the call.
+    pub fn request_id(&self, call: Option<CallId>) -> Option<(&str, String)> {
+        Some((self.request_id_header.as_deref()?, call?.to_string()))
     }
 
     /// Checks that the binding can be asked for a reply: a reader's, a tool
@@ -327,11 +386,17 @@ impl fmt::Display for TransportError {
 /// adapter crates; tests use [`ScriptedTransport`] or [`FnTransport`].
 /// An implementation makes at most one inference per call, with no hidden
 /// retries or fallbacks.
+///
+/// `call` is the ID of the receipt the request was permitted under. It is
+/// given beside the request, never in it, so a request built from another
+/// cannot carry the other's ID. A transport sends it only as
+/// [`BindingConfig::request_id`] says, and never in what the model reads.
 pub trait ModelTransport: Send + Sync + fmt::Debug {
     fn send(
         &self,
         binding: &BindingConfig,
         request: &ModelRequest,
+        call: Option<CallId>,
     ) -> Result<ModelResponse, TransportError>;
 }
 
@@ -353,12 +418,14 @@ pub struct EmbedResponse {
 
 /// Turns texts into vectors for a binding. Like [`ModelTransport`], an
 /// implementation makes at most one request per call, with no hidden
-/// retries or fallbacks.
+/// retries or fallbacks. `call` is the receipt's ID, as for a model call;
+/// a recall query has no receipt and gives none.
 pub trait EmbedTransport: Send + Sync + fmt::Debug {
     fn embed(
         &self,
         binding: &BindingConfig,
         request: &EmbedRequest,
+        call: Option<CallId>,
     ) -> Result<EmbedResponse, TransportError>;
 }
 
@@ -379,16 +446,19 @@ where
         &self,
         _: &BindingConfig,
         request: &EmbedRequest,
+        _: Option<CallId>,
     ) -> Result<EmbedResponse, TransportError> {
         (self.0)(request)
     }
 }
 
-/// Answers from a queue of canned results, recording every request.
+/// Answers from a queue of canned results, recording every request and
+/// the call it was made for.
 #[derive(Debug, Default)]
 pub struct ScriptedTransport {
     script: Mutex<VecDeque<Result<ModelResponse, TransportError>>>,
     requests: Mutex<Vec<ModelRequest>>,
+    calls: Mutex<Vec<Option<CallId>>>,
 }
 
 impl ScriptedTransport {
@@ -396,11 +466,18 @@ impl ScriptedTransport {
         Self {
             script: Mutex::new(script.into()),
             requests: Mutex::new(Vec::new()),
+            calls: Mutex::new(Vec::new()),
         }
     }
 
     pub fn requests(&self) -> Vec<ModelRequest> {
         self.requests.lock().map(|r| r.clone()).unwrap_or_default()
+    }
+
+    /// The call each request was made for, in the order of
+    /// [`ScriptedTransport::requests`].
+    pub fn calls(&self) -> Vec<Option<CallId>> {
+        self.calls.lock().map(|c| c.clone()).unwrap_or_default()
     }
 }
 
@@ -409,9 +486,13 @@ impl ModelTransport for ScriptedTransport {
         &self,
         _: &BindingConfig,
         request: &ModelRequest,
+        call: Option<CallId>,
     ) -> Result<ModelResponse, TransportError> {
         if let Ok(mut r) = self.requests.lock() {
             r.push(request.clone());
+        }
+        if let Ok(mut c) = self.calls.lock() {
+            c.push(call);
         }
         self.script
             .lock()
@@ -442,6 +523,7 @@ where
         &self,
         _: &BindingConfig,
         request: &ModelRequest,
+        _: Option<CallId>,
     ) -> Result<ModelResponse, TransportError> {
         (self.0)(request)
     }
@@ -465,7 +547,60 @@ mod tests {
             timeout_ms: 60_000,
             api_key_env: None,
             credentials_file: None,
+            request_id_header: None,
             signed_in: false,
+        }
+    }
+
+    #[test]
+    fn a_call_carries_its_id_only_under_a_header_the_binding_names() {
+        let call: CallId = "01234567-89ab-4def-8123-456789abcdef".parse().unwrap();
+        let mut b = binding("https://api.example.com/v1");
+        assert_eq!(b.request_id(Some(call)), None);
+        b.request_id_header = Some("x-client-request-id".into());
+        b.validate().unwrap();
+        assert_eq!(
+            b.request_id(Some(call)),
+            Some((
+                "x-client-request-id",
+                "01234567-89ab-4def-8123-456789abcdef".to_string()
+            ))
+        );
+        // A request with no receipt, such as a recall query, carries none.
+        assert_eq!(b.request_id(None), None);
+
+        // The header is operational: naming one changes no decision's
+        // identity.
+        let named = serde_json::to_value(b.identity()).unwrap();
+        b.request_id_header = None;
+        assert_eq!(named, serde_json::to_value(b.identity()).unwrap());
+
+        for bad in [
+            "",
+            "X-Client-Request-Id",
+            "x client",
+            "-x",
+            "x_request_id",
+            "x-request-id\r\nauthorization",
+            &"x".repeat(65),
+        ] {
+            b.request_id_header = Some(bad.into());
+            let e = b.validate().unwrap_err().to_string();
+            assert!(
+                e.contains("request_id_header must be a header name"),
+                "{bad}: {e}"
+            );
+        }
+        for reserved in [
+            "authorization",
+            "x-api-key",
+            "content-type",
+            "host",
+            "cookie",
+        ] {
+            b.request_id_header = Some(reserved.into());
+            let e = b.validate().unwrap_err().to_string();
+            assert!(e.contains("already sets"), "{reserved}: {e}");
         }
     }
 

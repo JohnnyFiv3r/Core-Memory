@@ -2,15 +2,22 @@
 
 #![allow(dead_code, clippy::unwrap_used)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use core_memory_contract::CallId;
 use core_memory_contract::{
     AdmissionOutcome, Checkpoint, ChunkId, EventId, Sha256Digest, SourceEvent,
 };
-use core_memory_core::store::{Change, ExportedEvent, Store};
+use core_memory_core::model::{
+    BindingConfig, EmbedRequest, EmbedResponse, EmbedTransport, ModelRequest, ModelResponse,
+    ModelTransport, TransportError,
+};
+use core_memory_core::store::{Change, ExportedEvent, Purpose, Store};
 use core_memory_core::{Engine, EngineConfig, ManualClock, ScopeGrants};
-use core_memory_store_postgres::PostgresStore;
 use core_memory_store_postgres::testing::TestDb;
+use core_memory_store_postgres::{
+    CallEvidence, Effective, Evidence, Finding, PostgresStore, Resolution, WorkOwed,
+};
 use serde_json::json;
 
 pub const T0: i64 = 1_793_000_000_000;
@@ -369,4 +376,131 @@ pub fn fingerprint(client: &mut postgres::Client, names: &[String]) -> Vec<Strin
     }
     out.sort();
     out
+}
+
+/// The header a call carries its ID under in these tests.
+pub const ID_HEADER: &str = "x-client-request-id";
+
+/// The end of a worker's process. A test catches it where a restart would
+/// find it: it is not a failed assertion.
+pub struct Died;
+
+/// Runs what a worker does, up to the point where its process ends.
+pub fn dies(work: impl FnOnce()) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(()) => panic!("the worker lived"),
+        Err(ended) if ended.is::<Died>() => {}
+        Err(failed) => std::panic::resume_unwind(failed),
+    }
+}
+
+/// A model whose caller dies once its request has been taken in. It keeps
+/// what a provider or a gateway would: the ID each request carried under
+/// the header its binding names.
+#[derive(Debug, Default)]
+pub struct TakenIn {
+    carried: Mutex<Vec<Option<String>>>,
+}
+
+impl TakenIn {
+    /// The ID each request it took in carried, in order.
+    pub fn carried(&self) -> Vec<Option<String>> {
+        self.carried.lock().unwrap().clone()
+    }
+
+    fn take(&self, binding: &BindingConfig, call: Option<CallId>) -> ! {
+        let carried = binding.request_id(call).map(|(header, id)| {
+            assert_eq!(header, ID_HEADER);
+            id
+        });
+        self.carried.lock().unwrap().push(carried);
+        std::panic::resume_unwind(Box::new(Died))
+    }
+}
+
+impl ModelTransport for TakenIn {
+    fn send(
+        &self,
+        binding: &BindingConfig,
+        _: &ModelRequest,
+        call: Option<CallId>,
+    ) -> Result<ModelResponse, TransportError> {
+        self.take(binding, call)
+    }
+}
+
+impl EmbedTransport for TakenIn {
+    fn embed(
+        &self,
+        binding: &BindingConfig,
+        _: &EmbedRequest,
+        call: Option<CallId>,
+    ) -> Result<EmbedResponse, TransportError> {
+        self.take(binding, call)
+    }
+}
+
+/// What holds of a call of any kind once its worker has died with the
+/// request taken in, and a new process has started: the call is open, it
+/// carried its own ID under the header its binding names, and the engine
+/// still owes the `owed` items it was reading. A finding from the model's
+/// record is taken, and changes nothing of that work. Returns the call.
+pub fn a_dead_call_is_found_and_its_work_stays_owed(
+    w: &mut World,
+    config: &str,
+    model: &TakenIn,
+    purpose: Purpose,
+    owed: u64,
+) -> CallId {
+    w.store = w.db.store();
+    w.engine = engine_with(config, &w.clock);
+    let open = w.store.open_calls("w1", 0, 100).unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    let call = &open[0];
+    assert_eq!(call.purpose, purpose);
+    assert_eq!(model.carried(), [Some(call.call_id.to_string())]);
+    assert_eq!(call.request_id_header.as_deref(), Some(ID_HEADER));
+    assert!(call.held_until > Some(call.permitted_at));
+    assert_eq!((call.result, call.input_tokens), (None, None));
+    assert_eq!(call.effective, Effective::Unresolved);
+    // The engine's clock stands at a day in the past, so by the database's
+    // the lease has run out.
+    let still_owed = WorkOwed {
+        lapsed: owed,
+        ..WorkOwed::default()
+    };
+    assert_eq!(call.work, still_owed);
+    let queue = "SELECT string_agg(kind || ' ' || item_id::text || ' ' || state || ' '
+                                   || attempts::text || ' ' || leased_until::text, ', '
+                                   ORDER BY kind, item_id)
+                   FROM core_memory.work";
+    let queued = |w: &World| -> String { w.db.connect().query_one(queue, &[]).unwrap().get(0) };
+    let before = queued(w);
+    let resolved = w
+        .store
+        .resolve_call(&CallEvidence {
+            workspace: "w1",
+            call_id: call.call_id,
+            purpose,
+            binding_rev: call.binding_rev,
+            destination: &call.destination,
+            attempt: call.attempt,
+            finding: Finding::Processed,
+            evidence: Evidence::ProviderRecord,
+            reference: "request-log:0001",
+            actor: "operator@host",
+        })
+        .unwrap();
+    assert_eq!(resolved, Resolution::Resolved);
+    assert_eq!(queued(w), before);
+    let found = w
+        .store
+        .call_outcome("w1", call.call_id)
+        .unwrap()
+        .expect("the call");
+    assert_eq!(found.effective, Effective::Found(Finding::Processed));
+    assert_eq!(found.work, still_owed);
+    assert_eq!(found.reserved_tokens, call.reserved_tokens);
+    assert!(w.store.open_calls("w1", 0, 100).unwrap().is_empty());
+    call.call_id
 }

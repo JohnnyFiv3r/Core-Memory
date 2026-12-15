@@ -9,7 +9,7 @@
 use std::fmt;
 
 use core_memory_core::model::{
-    BindingConfig, EmbedRequest, EmbedResponse, EmbedTransport, TransportError,
+    BindingConfig, CallId, EmbedRequest, EmbedResponse, EmbedTransport, TransportError,
 };
 use core_memory_model_http::{ClientError, HttpClient, parse_body, status_error};
 use serde_json::{Value, json};
@@ -89,6 +89,7 @@ impl EmbedTransport for OpenAiEmbedTransport {
         &self,
         binding: &BindingConfig,
         request: &EmbedRequest,
+        call: Option<CallId>,
     ) -> Result<EmbedResponse, TransportError> {
         Self::check_binding(binding).map_err(|message| TransportError::Permanent { message })?;
         let provider = match self.dialect {
@@ -97,8 +98,12 @@ impl EmbedTransport for OpenAiEmbedTransport {
         };
         let url = format!("{}/embeddings", binding.endpoint.trim_end_matches('/'));
         let auth = self.api_key.as_ref().map(|k| format!("Bearer {k}"));
-        let headers: Vec<(&str, &str)> =
-            auth.iter().map(|a| ("authorization", a.as_str())).collect();
+        let request_id = binding.request_id(call);
+        let headers: Vec<(&str, &str)> = auth
+            .iter()
+            .map(|a| ("authorization", a.as_str()))
+            .chain(request_id.iter().map(|(name, id)| (*name, id.as_str())))
+            .collect();
         let reply = self
             .client
             .post_json(&url, &headers, &Self::body(binding, request))?;
@@ -202,7 +207,11 @@ mod tests {
                 "usage": {"prompt_tokens": 7, "total_tokens": 7}}"#,
         );
         let response = transport(Some("sk-x"))
-            .embed(&binding("openai", &format!("{url}/v1")), &request(Some(3)))
+            .embed(
+                &binding("openai", &format!("{url}/v1")),
+                &request(Some(3)),
+                None,
+            )
             .unwrap();
         assert_eq!(
             response.vectors,
@@ -228,7 +237,7 @@ mod tests {
                 "usage": {"total_tokens": 4}}"#,
         );
         let response = transport(None)
-            .embed(&binding("openai-compatible", &url), &request(None))
+            .embed(&binding("openai-compatible", &url), &request(None), None)
             .unwrap();
         assert_eq!(response.vectors, vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
         assert_eq!(response.input_tokens, 4);
@@ -250,7 +259,7 @@ mod tests {
         ] {
             let (url, _server) = serve_once(200, &[], body);
             let err = transport(Some("k"))
-                .embed(&binding("openai", &url), &request(None))
+                .embed(&binding("openai", &url), &request(None), None)
                 .unwrap_err();
             assert!(
                 matches!(err, TransportError::InDoubt { .. }),
@@ -264,7 +273,7 @@ mod tests {
         let send = |status: u16, headers: &[(&str, &str)], body: &str| {
             let (url, _server) = serve_once(status, headers, body);
             transport(Some("k"))
-                .embed(&binding("openai", &url), &request(None))
+                .embed(&binding("openai", &url), &request(None), None)
                 .unwrap_err()
         };
         assert!(matches!(
@@ -305,5 +314,37 @@ mod tests {
             ),
             TransportError::Permanent { .. }
         ));
+    }
+
+    #[test]
+    fn an_embedding_call_carries_its_id_under_the_header_its_binding_names() {
+        let call: CallId = "0f5b7a52-9a55-4d0c-8a0c-2f6f6f1f3c11".parse().unwrap();
+        let sent = |named: bool, call: Option<CallId>| {
+            let (url, server) = serve_once(
+                200,
+                &[],
+                r#"{"data": [{"index": 0, "embedding": [1, 2]}, {"index": 1, "embedding": [3, 4]}],
+                    "usage": {"prompt_tokens": 7}}"#,
+            );
+            let mut binding = binding("openai", &format!("{url}/v1"));
+            if named {
+                binding.request_id_header = Some("x-client-request-id".into());
+            }
+            transport(Some("sk-x"))
+                .embed(&binding, &request(None), call)
+                .unwrap();
+            server.join().unwrap()
+        };
+        let received = sent(true, Some(call));
+        assert_eq!(
+            received.header("x-client-request-id"),
+            Some(call.to_string().as_str())
+        );
+        assert_eq!(received.header("authorization"), Some("Bearer sk-x"));
+        assert!(!received.body.contains(&call.to_string()));
+        // A query's embedding has no receipt, and so no ID to carry.
+        for received in [sent(false, Some(call)), sent(true, None)] {
+            assert_eq!(received.header("x-client-request-id"), None);
+        }
     }
 }
