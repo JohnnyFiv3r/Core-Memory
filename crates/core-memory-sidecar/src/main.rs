@@ -11,22 +11,23 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use core_memory_contract::schema::Contract;
 use core_memory_contract::{
-    AdmissionOutcome, BusyCause, Checkpoint, ChunkId, EventId, EventKey, FieldError,
+    AdmissionOutcome, BeadId, BusyCause, Checkpoint, ChunkId, EventId, EventKey, FieldError,
     RECALL_DEFAULT_FOLLOW, RECALL_DEFAULT_LIMIT, RecallMatch, RecallRequest, RecallSearch, Record,
     RecordKind, RefusalReason, SEARCH_DEFAULT_DEPTH, SearchRequest, Sha256Digest, SourceEvent,
 };
-use core_memory_core::store::{Change, Purpose, ScopeState, Store};
+use core_memory_core::store::{Change, Nomination, Purpose, ScopeState, Store};
 use core_memory_core::{
     Clock, Engine, EngineConfig, EngineError, RecallQuery, ScopeGrants, Search, SearchQuery,
     StoreError, SystemClock,
 };
 use core_memory_sidecar::config::Loaded;
 use core_memory_sidecar::login;
+use core_memory_sidecar::pair::{self, Standing};
 use core_memory_sidecar::reading::{self, Reader};
 use core_memory_sidecar::report::{self, Stop};
 use core_memory_sidecar::runtime::{
     Runtime, build_engine, check_binding, check_embed_binding, model_roots,
-    open_question_transport, open_store,
+    open_question_transport, open_store, open_transport,
 };
 use core_memory_sidecar::{openapi, server};
 use core_memory_source_claude_code::{self as claude_code, Transcript};
@@ -44,11 +45,12 @@ const EXPORT_PAGE: u32 = 500;
 const ERASE_BATCH: u32 = 1_000;
 
 /// The kinds of work a model does, in the order they are reported.
-const PURPOSES: [Purpose; 5] = [
+const PURPOSES: [Purpose; 6] = [
     Purpose::ChunkRead,
     Purpose::ToolRead,
     Purpose::Judge,
     Purpose::SecondRead,
+    Purpose::PairRead,
     Purpose::Embed,
 ];
 
@@ -431,6 +433,33 @@ enum ReadCommand {
         #[arg(long, allow_hyphen_values = true)]
         scope: Option<String>,
     },
+    /// Have the judge read one stored bead beside one other that you
+    /// name, however far apart they are, and print where the request
+    /// stands as one line: its calls and what each used, what was said of
+    /// the pair, and what that wrote. The engine picks no pair; this is
+    /// for one an operator knows of. The judge, its instructions and what
+    /// is stored are those of every read, each bead is shown only while
+    /// its scope allows the judge's destination, and an arrow that would
+    /// end a bead waits for its check. A request is read once: asked
+    /// again under the same name it makes no call for the pair and prints
+    /// what is stored. No other queued work is done.
+    ///
+    /// Exits 0 once what the judge said is stored, 75 when nothing was
+    /// sent and the same command may do it later, 3 when the workspace or
+    /// a bead is unknown, and 1 otherwise. The line says why.
+    Pair {
+        #[arg(long, allow_hyphen_values = true)]
+        workspace: String,
+        /// Your own name for this request: up to 128 letters, digits,
+        /// `.`, `_`, `:` and `-`, beginning with a letter or a digit. It
+        /// names these two beads for good.
+        #[arg(long, allow_hyphen_values = true)]
+        request: String,
+        /// The bead the judge reads as the new memory.
+        bead: String,
+        /// The bead it is shown beside.
+        other: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -721,6 +750,42 @@ fn read(config_path: &Path, command: ReadCommand) -> Result<ExitCode, Stop> {
                     "problems": problems,
                 }))?;
             }
+        }
+        ReadCommand::Pair {
+            workspace,
+            request,
+            bead,
+            other,
+        } => {
+            let judge = engine
+                .judge()
+                .ok_or("add a [judge] section to the config to have a judge read a pair")?;
+            let bead_id = |text: &str| {
+                text.parse::<BeadId>()
+                    .map_err(|e| format!("`{text}` is not a bead ID: {e}"))
+            };
+            let nomination = Nomination {
+                workspace: &workspace,
+                request: &request,
+                bead: bead_id(&bead)?,
+                other: bead_id(&other)?,
+            };
+            let roots = model_roots(&loaded)?;
+            let transport = open_transport(&loaded, &judge.binding, roots.as_ref())?;
+            let mut store = open_store(&loaded)?;
+            store.check()?;
+            report::log(json!({"judge": reading::describe_judge(judge)}));
+            let round = engine.judge_pair(&mut store, transport.as_ref(), &nomination)?;
+            for made in &round.made {
+                report::log(reading::describe_judged(made));
+            }
+            report::print(pair::describe(&nomination, &round))?;
+            return Ok(match pair::standing(&round) {
+                Standing::Judged => ExitCode::SUCCESS,
+                Standing::Later => ExitCode::from(EXIT_BUSY),
+                Standing::NotFound => ExitCode::from(EXIT_NOT_FOUND),
+                Standing::Not => ExitCode::FAILURE,
+            });
         }
         ReadCommand::Queue { scope, reread } => {
             // What was read by the configured readers stays read. A kind

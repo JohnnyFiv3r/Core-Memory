@@ -16,20 +16,22 @@ use core_memory_contract::{
 };
 use core_memory_core::StoreError;
 use core_memory_core::store::{
-    ChainWrite, Change, DisputeWrite, HeldArrows, JudgeBatch, JudgeClaim, JudgePermit,
+    CallResult, ChainWrite, Change, DisputeWrite, HeldArrows, JudgeBatch, JudgeClaim, JudgePermit,
     JudgePermitRequest, JudgeWork, JudgmentFinish, JudgmentFinished, JudgmentWrite, LeasedBead,
-    Purpose, ScopeState, Sending, Shown, ShownBead, ShownContent, WindowOf, Withheld,
+    NominatedCall, NominatedCheck, NominatedState, NominationClaim, NominationClaimed,
+    NominationRecord, NominationRefusal, Purpose, ScopeState, Sending, Shown, ShownBead,
+    ShownContent, WindowOf, Withheld,
 };
 use postgres::GenericClient;
-use postgres::types::Json;
+use postgres::types::{Json, ToSql};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::error::{backend, corrupt};
 use crate::migrate::SCHEMA_VERSION;
 use crate::store::{
-    PostgresStore, QueuedReads, begin_write, digest, hold_schema, set_aside_spent, to_i32, to_i64,
-    to_u32, to_u64, update_work, write_transaction,
+    PostgresStore, QueuedReads, begin_write, digest, hold_schema, read_transaction,
+    set_aside_spent, to_i32, to_i64, to_u32, to_u64, update_work, write_transaction,
 };
 
 /// Work that may be handed out now: ready, or leased to a worker whose
@@ -43,11 +45,212 @@ const DUE: &str = "(w.state = 'ready' OR (w.state = 'leased' AND w.leased_until 
 const READY: &str = "(w.kind = 'second_read' OR b.kind = 'tool' OR NOT $2 OR w.enqueued_at <= $3
     OR EXISTS (SELECT 1 FROM core_memory.chunk_reads AS r WHERE r.chunk_id = w.item_id))";
 /// A judge is reading in the workspace: it holds work whose lease has not
-/// run out.
+/// run out. The read of a pair an operator named is a judge reading.
 const BUSY: &str = "EXISTS (
     SELECT 1 FROM core_memory.work AS busy
-     WHERE busy.workspace_id = w.workspace_id AND busy.kind IN ('judge', 'second_read')
+     WHERE busy.workspace_id = w.workspace_id
+       AND busy.kind IN ('judge', 'second_read', 'pair_read')
        AND busy.state = 'leased' AND busy.leased_until >= $1)";
+/// The calls of one nomination's read: the call that has the ID its
+/// nomination holds, and the one repair of its reply. `o` is a receipt and
+/// `{call}` the nomination's ID.
+fn read_of(call: &str) -> String {
+    format!("(o.call_id = {call} OR (o.repairs = {call} AND o.purpose = 'pair_read'))")
+}
+
+/// Whether a judge is reading in the workspace now. Asked under the
+/// workspace's lock, so the answer holds until the transaction ends.
+fn judge_reading<C: GenericClient>(
+    tx: &mut C,
+    workspace: &str,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    Ok(tx
+        .query_one(
+            "SELECT EXISTS (
+                 SELECT 1 FROM core_memory.work AS busy
+                  WHERE busy.workspace_id = $2
+                    AND busy.kind IN ('judge', 'second_read', 'pair_read')
+                    AND busy.state = 'leased' AND busy.leased_until >= $1)",
+            &[&now.0, &workspace],
+        )
+        .map_err(backend)?
+        .get(0))
+}
+
+/// Hands work of one kind to a worker until `until`, and says how often
+/// each item has been handed out.
+fn lease<C: GenericClient>(
+    tx: &mut C,
+    kind: Purpose,
+    ids: &[Uuid],
+    until: Timestamp,
+) -> Result<BTreeMap<Uuid, u32>, StoreError> {
+    let rows = tx
+        .query(
+            "UPDATE core_memory.work
+                SET state = 'leased', leased_until = $1, attempts = attempts + 1
+              WHERE kind = $2 AND item_id = ANY ($3)
+          RETURNING item_id, attempts",
+            &[&until.0, &kind.as_str(), &ids],
+        )
+        .map_err(backend)?;
+    rows.iter()
+        .map(|row| Ok((row.get(0), to_u32(row.get(1), "attempts")?)))
+        .collect()
+}
+
+/// A workspace's ID key.
+fn workspace_key<C: GenericClient>(tx: &mut C, workspace: &str) -> Result<IdKey, StoreError> {
+    let id_key: Vec<u8> = tx
+        .query_one(
+            "SELECT id_key FROM core_memory.workspaces WHERE workspace_id = $1",
+            &[&workspace],
+        )
+        .map_err(backend)?
+        .get(0);
+    IdKey::from_slice(&id_key).ok_or_else(|| corrupt("a workspace ID key is not 32 bytes"))
+}
+
+/// Hands out the check of a held arrow that is due in a workspace: the one
+/// whose turn it is, or with `only`, that statement's if its turn has
+/// come. The caller holds the workspace, and no judge is reading in it.
+///
+/// An arrow that is held comes first: until it is settled, what is
+/// current in its chain is not. Arrows that share a bead are read in the
+/// order they were held, so a chain is written from its oldest statement
+/// on. One whose earlier neighbour was set aside as failed does not wait
+/// for it. A statement may wait with an arrow that ends beads and with
+/// contradictions: one check settles them all, and it waits while any of
+/// them does.
+///
+/// A held arrow that can no longer be written is removed here, and the
+/// check of a statement that holds none any longer with it. The caller
+/// commits, whatever this returns, so that they stay removed.
+fn lease_check(
+    tx: &mut postgres::Transaction<'_>,
+    workspace: &str,
+    only: Option<Uuid>,
+    now: Timestamp,
+    until: Timestamp,
+) -> Result<Option<(LeasedBead, HeldArrows)>, StoreError> {
+    loop {
+        let Some(row) = tx
+            .query_opt(
+                &format!(
+                    "SELECT w.item_id
+                       FROM core_memory.work AS w
+                      WHERE w.workspace_id = $2 AND w.kind = 'second_read' AND {DUE}
+                        AND ($3::uuid IS NULL OR w.item_id = $3)
+                        AND NOT EXISTS (
+                            SELECT 1
+                              FROM core_memory.pending_chains AS p
+                              JOIN core_memory.pending_chains AS e
+                                ON e.workspace_id = p.workspace_id
+                               AND e.ordinal < p.ordinal
+                               AND e.source_bead <> p.source_bead
+                              JOIN core_memory.work AS ew
+                                ON ew.kind = 'second_read' AND ew.item_id = e.source_bead
+                             WHERE p.source_bead = w.item_id AND ew.state <> 'failed'
+                               AND (e.source_bead = ANY (p.head_beads)
+                                    OR p.source_bead = ANY (e.head_beads)
+                                    OR e.head_beads && p.head_beads))
+                      ORDER BY (SELECT min(p.ordinal) FROM core_memory.pending_chains AS p
+                                 WHERE p.source_bead = w.item_id) NULLS FIRST,
+                               w.not_before, w.enqueued_at, w.item_id
+                      LIMIT 1
+                        FOR UPDATE OF w SKIP LOCKED"
+                ),
+                &[&now.0, &workspace, &only],
+            )
+            .map_err(backend)?
+        else {
+            return Ok(None);
+        };
+        let source: Uuid = row.get(0);
+        let rows = tx
+            .query(
+                "SELECT p.arrow, p.head_beads,
+                        (SELECT bool_and(b.state = 'live') FROM core_memory.beads AS b
+                          WHERE b.bead_id = p.source_bead OR b.bead_id = ANY (p.head_beads)),
+                        EXISTS (
+                            SELECT 1 FROM core_memory.edges AS x
+                             WHERE x.arrow IN ('repl', 'withdraws')
+                               AND (x.to_bead = p.source_bead
+                                    OR x.to_bead = ANY (p.head_beads))),
+                        (SELECT e.arrow FROM core_memory.edges AS e
+                          WHERE e.from_bead = p.source_bead
+                            AND e.arrow IN ('repl', 'withdraws')
+                          ORDER BY e.seq LIMIT 1),
+                        (SELECT count(*) FROM core_memory.edges AS e
+                          WHERE e.from_bead = p.source_bead
+                            AND e.arrow IN ('repl', 'withdraws'))
+                   FROM core_memory.pending_chains AS p
+                  WHERE p.source_bead = $1
+                  ORDER BY p.ordinal",
+                &[&source],
+            )
+            .map_err(backend)?;
+        let mut waiting = HeldArrows::default();
+        for held in &rows {
+            let arrow = arrow_named(held.get(0))?;
+            let heads: Vec<Uuid> = held.get(1);
+            let live = held.get::<_, Option<bool>>(2).unwrap_or(false);
+            // A contradiction ends nothing, so nothing that became of
+            // its beads since keeps it from being written. An arrow
+            // that ends beads can no longer be written once a bead it
+            // is about was replaced or withdrawn meanwhile, or its
+            // source ended beads with an arrow it cannot join. No check
+            // is made for it then, and its first verdict keeps its
+            // note.
+            let writable = live
+                && (arrow.disputes() || {
+                    let ended: bool = held.get(3);
+                    let carried = held
+                        .get::<_, Option<&str>>(4)
+                        .map(arrow_named)
+                        .transpose()?;
+                    let ends = usize::try_from(held.get::<_, i64>(5)).unwrap_or(usize::MAX);
+                    let room = carried.is_none_or(|carried| {
+                        carried == arrow && ends.saturating_add(heads.len()) <= 2
+                    });
+                    !ended && room
+                });
+            if !writable {
+                tx.execute(
+                    "DELETE FROM core_memory.pending_chains
+                      WHERE source_bead = $1 AND arrow = $2",
+                    &[&source, &arrow.as_str()],
+                )
+                .map_err(backend)?;
+                continue;
+            }
+            let heads: Vec<BeadId> = heads.into_iter().map(BeadId).collect();
+            if arrow.disputes() {
+                waiting.disputes = heads;
+            } else {
+                waiting.chain = Some((arrow, heads));
+            }
+        }
+        if waiting.chain.is_none() && waiting.disputes.is_empty() {
+            // No arrow is held any longer, so no check is owed.
+            tx.execute(
+                "DELETE FROM core_memory.work WHERE kind = 'second_read' AND item_id = $1",
+                &[&source],
+            )
+            .map_err(backend)?;
+            continue;
+        }
+        let attempts = lease(tx, Purpose::SecondRead, &[source], until)?;
+        return Ok(Some((
+            LeasedBead {
+                bead_id: BeadId(source),
+                attempts: attempts.get(&source).copied().unwrap_or(1),
+            },
+            waiting,
+        )));
+    }
+}
 
 /// Starts a transaction's writes for a workspace as a whole. The store
 /// refuses an engine built for another schema version and makes the
@@ -693,171 +896,20 @@ impl PostgresStore {
         begin_workspace_write(&mut tx, &workspace, None)?;
         // One judge reads in a workspace at a time, so that no pair is
         // read by two judges at once.
-        let busy: bool = tx
-            .query_one(
-                "SELECT EXISTS (
-                     SELECT 1 FROM core_memory.work AS busy
-                      WHERE busy.workspace_id = $2 AND busy.kind IN ('judge', 'second_read')
-                        AND busy.state = 'leased' AND busy.leased_until >= $1)",
-                &[&claim.now.0, &workspace],
-            )
-            .map_err(backend)?
-            .get(0);
-        if busy {
+        if judge_reading(&mut tx, &workspace, claim.now)? {
             return Ok(None);
         }
-        let id_key: Vec<u8> = tx
-            .query_one(
-                "SELECT id_key FROM core_memory.workspaces WHERE workspace_id = $1",
-                &[&workspace],
-            )
-            .map_err(backend)?
-            .get(0);
-        let id_key = IdKey::from_slice(&id_key)
-            .ok_or_else(|| corrupt("a workspace ID key is not 32 bytes"))?;
-        let lease = |tx: &mut postgres::Transaction<'_>,
-                     kind: Purpose,
-                     ids: &[Uuid]|
-         -> Result<BTreeMap<Uuid, u32>, StoreError> {
-            let rows = tx
-                .query(
-                    "UPDATE core_memory.work
-                        SET state = 'leased', leased_until = $1, attempts = attempts + 1
-                      WHERE kind = $2 AND item_id = ANY ($3)
-                  RETURNING item_id, attempts",
-                    &[&claim.lease_until.0, &kind.as_str(), &ids],
-                )
-                .map_err(backend)?;
-            rows.iter()
-                .map(|row| Ok((row.get(0), to_u32(row.get(1), "attempts")?)))
-                .collect()
-        };
+        let id_key = workspace_key(&mut tx, &workspace)?;
 
-        // An arrow that is held comes first: until it is settled, what is
-        // current in its chain is not. Arrows that share a bead are read
-        // in the order they were held, so a chain is written from its
-        // oldest statement on. One whose earlier neighbour was set aside
-        // as failed does not wait for it. A statement may wait with an
-        // arrow that ends beads and with contradictions: one check settles
-        // them all, and it waits while any of them does.
-        loop {
-            let Some(row) = tx
-                .query_opt(
-                    &format!(
-                        "SELECT w.item_id
-                           FROM core_memory.work AS w
-                          WHERE w.workspace_id = $2 AND w.kind = 'second_read' AND {DUE}
-                            AND NOT EXISTS (
-                                SELECT 1
-                                  FROM core_memory.pending_chains AS p
-                                  JOIN core_memory.pending_chains AS e
-                                    ON e.workspace_id = p.workspace_id
-                                   AND e.ordinal < p.ordinal
-                                   AND e.source_bead <> p.source_bead
-                                  JOIN core_memory.work AS ew
-                                    ON ew.kind = 'second_read' AND ew.item_id = e.source_bead
-                                 WHERE p.source_bead = w.item_id AND ew.state <> 'failed'
-                                   AND (e.source_bead = ANY (p.head_beads)
-                                        OR p.source_bead = ANY (e.head_beads)
-                                        OR e.head_beads && p.head_beads))
-                          ORDER BY (SELECT min(p.ordinal) FROM core_memory.pending_chains AS p
-                                     WHERE p.source_bead = w.item_id) NULLS FIRST,
-                                   w.not_before, w.enqueued_at, w.item_id
-                          LIMIT 1
-                            FOR UPDATE OF w SKIP LOCKED"
-                    ),
-                    &[&claim.now.0, &workspace],
-                )
-                .map_err(backend)?
-            else {
-                break;
-            };
-            let source: Uuid = row.get(0);
-            let rows = tx
-                .query(
-                    "SELECT p.arrow, p.head_beads,
-                            (SELECT bool_and(b.state = 'live') FROM core_memory.beads AS b
-                              WHERE b.bead_id = p.source_bead OR b.bead_id = ANY (p.head_beads)),
-                            EXISTS (
-                                SELECT 1 FROM core_memory.edges AS x
-                                 WHERE x.arrow IN ('repl', 'withdraws')
-                                   AND (x.to_bead = p.source_bead
-                                        OR x.to_bead = ANY (p.head_beads))),
-                            (SELECT e.arrow FROM core_memory.edges AS e
-                              WHERE e.from_bead = p.source_bead
-                                AND e.arrow IN ('repl', 'withdraws')
-                              ORDER BY e.seq LIMIT 1),
-                            (SELECT count(*) FROM core_memory.edges AS e
-                              WHERE e.from_bead = p.source_bead
-                                AND e.arrow IN ('repl', 'withdraws'))
-                       FROM core_memory.pending_chains AS p
-                      WHERE p.source_bead = $1
-                      ORDER BY p.ordinal",
-                    &[&source],
-                )
-                .map_err(backend)?;
-            let mut waiting = HeldArrows::default();
-            for held in &rows {
-                let arrow = arrow_named(held.get(0))?;
-                let heads: Vec<Uuid> = held.get(1);
-                let live = held.get::<_, Option<bool>>(2).unwrap_or(false);
-                // A contradiction ends nothing, so nothing that became of
-                // its beads since keeps it from being written. An arrow
-                // that ends beads can no longer be written once a bead it
-                // is about was replaced or withdrawn meanwhile, or its
-                // source ended beads with an arrow it cannot join. No check
-                // is made for it then, and its first verdict keeps its
-                // note.
-                let writable = live
-                    && (arrow.disputes() || {
-                        let ended: bool = held.get(3);
-                        let carried = held
-                            .get::<_, Option<&str>>(4)
-                            .map(arrow_named)
-                            .transpose()?;
-                        let ends = usize::try_from(held.get::<_, i64>(5)).unwrap_or(usize::MAX);
-                        let room = carried.is_none_or(|carried| {
-                            carried == arrow && ends.saturating_add(heads.len()) <= 2
-                        });
-                        !ended && room
-                    });
-                if !writable {
-                    tx.execute(
-                        "DELETE FROM core_memory.pending_chains
-                          WHERE source_bead = $1 AND arrow = $2",
-                        &[&source, &arrow.as_str()],
-                    )
-                    .map_err(backend)?;
-                    continue;
-                }
-                let heads: Vec<BeadId> = heads.into_iter().map(BeadId).collect();
-                if arrow.disputes() {
-                    waiting.disputes = heads;
-                } else {
-                    waiting.chain = Some((arrow, heads));
-                }
-            }
-            if waiting.chain.is_none() && waiting.disputes.is_empty() {
-                // No arrow is held any longer, so no check is owed.
-                tx.execute(
-                    "DELETE FROM core_memory.work WHERE kind = 'second_read' AND item_id = $1",
-                    &[&source],
-                )
-                .map_err(backend)?;
-                continue;
-            }
-            let attempts = lease(&mut tx, Purpose::SecondRead, &[source])?;
+        // An arrow that is held comes first.
+        if let Some((source, held)) =
+            lease_check(&mut tx, &workspace, None, claim.now, claim.lease_until)?
+        {
             tx.commit().map_err(backend)?;
             return Ok(Some(JudgeBatch {
                 workspace,
                 id_key,
-                work: JudgeWork::SecondRead {
-                    source: LeasedBead {
-                        bead_id: BeadId(source),
-                        attempts: attempts.get(&source).copied().unwrap_or(1),
-                    },
-                    held: waiting,
-                },
+                work: JudgeWork::SecondRead { source, held },
             }));
         }
 
@@ -918,7 +970,7 @@ impl PostgresStore {
                 .map_err(backend)?;
             ids.extend(rest.iter().map(|row| row.get::<_, Uuid>(0)));
         }
-        let attempts = lease(&mut tx, Purpose::Judge, &ids)?;
+        let attempts = lease(&mut tx, Purpose::Judge, &ids, claim.lease_until)?;
         tx.commit().map_err(backend)?;
         Ok(Some(JudgeBatch {
             workspace,
@@ -938,7 +990,12 @@ impl PostgresStore {
         &mut self,
         request: &JudgePermitRequest<'_>,
     ) -> Result<JudgePermit, StoreError> {
-        if !matches!(request.purpose, Purpose::Judge | Purpose::SecondRead) {
+        let judges = matches!(
+            request.purpose,
+            Purpose::Judge | Purpose::SecondRead | Purpose::PairRead
+        );
+        // A pair is read for a nomination, and nothing else is.
+        if !judges || (request.purpose == Purpose::PairRead) != request.nominated.is_some() {
             return Err(corrupt("a judge's permit was asked for another purpose"));
         }
         let mut tx = write_transaction(self.client()?)?;
@@ -946,6 +1003,24 @@ impl PostgresStore {
         // the workspace changes: no scope's state, no consent, no text.
         let receipt_seq = begin_workspace_write(&mut tx, request.workspace, Some(1))?
             .ok_or_else(|| corrupt("a workspace gave no change number"))?;
+        // A nomination's read is permitted only to the worker that holds
+        // its work now. One whose lease ran out, and whose request another
+        // worker took, sends nothing.
+        if let Some(nominated) = request.nominated {
+            let held: bool = tx
+                .query_one(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM core_memory.work
+                          WHERE kind = 'pair_read' AND item_id = $1 AND workspace_id = $2
+                            AND state = 'leased' AND leased_until = $3)",
+                    &[&nominated.call_id.0, &request.workspace, &nominated.lease.0],
+                )
+                .map_err(backend)?
+                .get(0);
+            if !held {
+                return Ok(JudgePermit::NothingToJudge(Vec::new()));
+            }
+        }
 
         let mut asked: Vec<Uuid> = Vec::with_capacity(request.new.len());
         for bead in request.new {
@@ -1101,6 +1176,13 @@ impl PostgresStore {
         // The receipt names every bead shown, and the chunks whose text is
         // sent. A tool call is shown as what a model wrote about it, so
         // none of its chunks is.
+        // The first call of a nomination's read takes the ID the
+        // nomination holds. A receipt has one ID, so the request is read
+        // once, whoever asks.
+        let reserved_id = request
+            .nominated
+            .filter(|_| request.attempt == 1)
+            .map(|nominated| nominated.call_id.0);
         let beads: Vec<Uuid> = shown.listed().map(|bead| bead.bead_id.0).collect();
         let chunks: Vec<Uuid> = shown
             .listed()
@@ -1114,8 +1196,8 @@ impl PostgresStore {
                      binding_id, binding_rev, model, attempt, repairs,
                      chunk_ids, bead_ids, bytes_sent, reserved_tokens, permitted_at
                  ) VALUES (
-                     gen_random_uuid(), $1, $2, $3, NULL, $4, $5, $6, $7, $8, $9,
-                     $10, $11, $12, $13, $14
+                     coalesce($15::uuid, gen_random_uuid()), $1, $2, $3, NULL, $4, $5, $6, $7,
+                     $8, $9, $10, $11, $12, $13, $14
                  ) RETURNING call_id",
                 &[
                     &request.workspace,
@@ -1132,6 +1214,7 @@ impl PostgresStore {
                     &to_i64(bytes, "bytes sent")?,
                     &to_i64(reserved, "reserved tokens")?,
                     &request.at.0,
+                    &reserved_id,
                 ],
             )
             .map_err(backend)?;
@@ -1160,7 +1243,7 @@ impl PostgresStore {
                  SELECT o.call_id, $2, $3, $4, $5
                    FROM core_memory.outbound_calls AS o
                   WHERE o.call_id = $1 AND o.workspace_id = $6
-                    AND o.purpose IN ('judge', 'second_read')
+                    AND o.purpose IN ('judge', 'second_read', 'pair_read')
                  ON CONFLICT (call_id) DO NOTHING",
                 &[
                     &f.call_id.0,
@@ -1194,6 +1277,8 @@ impl PostgresStore {
     /// as new: those stored before a judge was configured. With `again`,
     /// also those that only other judges than this one have read. A tool
     /// call's bead is queued only once a model has written about the call.
+    /// A bead read beside one other that an operator named has not had its
+    /// own read, and is queued.
     pub fn queue_judgments(
         &mut self,
         scope: &str,
@@ -1234,7 +1319,9 @@ impl PostgresStore {
                          WHERE o.event_id = b.event_id))
                     AND NOT EXISTS (
                         SELECT 1 FROM core_memory.judge_reads AS r
+                          JOIN core_memory.outbound_calls AS o ON o.call_id = r.call_id
                          WHERE r.new_beads @> ARRAY[b.bead_id] AND r.read_no = 1
+                           AND o.purpose <> 'pair_read'
                            AND ($3::bytea IS NULL OR r.binding_rev = $3))
                  ON CONFLICT (kind, item_id) DO NOTHING
                  RETURNING (SELECT x.kind FROM core_memory.beads AS x
@@ -1325,6 +1412,71 @@ pub(crate) fn exported_seqs() -> String {
     )
 }
 
+/// The columns of an edge `x`, in the order [`edge_record`] reads them.
+const EDGE_COLUMNS: &str =
+    "x.seq, x.edge_type, x.from_bead, x.to_bead, x.call_id, x.created_at, x.arrow";
+
+/// An edge as an export gives it.
+fn edge_record(row: &postgres::Row, workspace: &str) -> Result<EdgeRecord, StoreError> {
+    let edge_type: &str = row.get(1);
+    Ok(EdgeRecord {
+        workspace: workspace.to_string(),
+        seq: to_u64(row.get(0), "change number")?,
+        edge_type: EdgeType::from_name(edge_type)
+            .ok_or_else(|| corrupt(format!("unknown relationship `{edge_type}`")))?,
+        arrow: arrow_named(row.get(6))?,
+        from_bead: BeadId(row.get::<_, Uuid>(2)),
+        to_bead: BeadId(row.get::<_, Uuid>(3)),
+        call_id: CallId(row.get::<_, Uuid>(4)),
+        created_at: Timestamp(row.get::<_, OffsetDateTime>(5)),
+    })
+}
+
+/// The columns of a verdict `v` and the read `r` that gave it, in the
+/// order [`verdict_record`] reads them.
+const VERDICT_COLUMNS: &str = "v.seq, v.earlier_bead, v.later_bead, v.verdict, v.direction,
+    v.arrow, v.note, v.columns, v.columns_rev, v.call_id, r.read_no, r.rubric_rev,
+    r.binding_id, r.binding_rev, r.model, r.judged_at, v.earlier_scope, v.later_scope";
+
+/// A verdict as an export gives it.
+fn verdict_record(row: &postgres::Row, workspace: &str) -> Result<VerdictRecord, StoreError> {
+    let named = |name: &str, what: &str| corrupt(format!("unknown {what} `{name}`"));
+    let seq = to_u64(row.get(0), "change number")?;
+    let (verdict, direction): (&str, &str) = (row.get(3), row.get(4));
+    let Json(columns): Json<PairColumns> = row.try_get(7).map_err(|e| {
+        corrupt(format!(
+            "the columns of verdict {seq} do not read back: {e}"
+        ))
+    })?;
+    Ok(VerdictRecord {
+        workspace: workspace.to_string(),
+        seq,
+        earlier_bead: BeadId(row.get::<_, Uuid>(1)),
+        later_bead: BeadId(row.get::<_, Uuid>(2)),
+        earlier_scope: row.get(16),
+        later_scope: row.get(17),
+        verdict: Verdict::from_name(verdict).ok_or_else(|| named(verdict, "verdict"))?,
+        arrow: row.get::<_, Option<&str>>(5).map(arrow_named).transpose()?,
+        direction: Direction::from_name(direction).ok_or_else(|| named(direction, "direction"))?,
+        note: row
+            .get::<_, Option<&str>>(6)
+            .map(|note| VerdictNote::from_name(note).ok_or_else(|| named(note, "note")))
+            .transpose()?,
+        read_no: u8::try_from(row.get::<_, i32>(10))
+            .map_err(|_| corrupt(format!("verdict {seq} has no read number")))?,
+        columns,
+        columns_rev: to_u32(row.get(8), "columns revision")?,
+        judge: JudgeRef {
+            binding_id: row.get(12),
+            binding_rev: digest(row.get(13), "binding revision")?,
+            model: row.get(14),
+            rubric_rev: to_u32(row.get(11), "rubric revision")?,
+        },
+        call_id: CallId(row.get::<_, Uuid>(9)),
+        judged_at: Timestamp(row.get::<_, OffsetDateTime>(15)),
+    })
+}
+
 /// Adds what a judge wrote, with change numbers after `after` and up to
 /// `last`, to the changes of an export.
 pub(crate) fn export_judgments(
@@ -1334,7 +1486,6 @@ pub(crate) fn export_judgments(
     scope: Option<&str>,
     changes: &mut BTreeMap<u64, Change>,
 ) -> Result<(), StoreError> {
-    let named = |name: &str, what: &str| corrupt(format!("unknown {what} `{name}`"));
     let at = |row: &postgres::Row, column: usize| Timestamp(row.get::<_, OffsetDateTime>(column));
 
     // ---- the beads a judge made ----
@@ -1371,8 +1522,7 @@ pub(crate) fn export_judgments(
     let rows = tx
         .query(
             &format!(
-                "SELECT x.seq, x.edge_type, x.from_bead, x.to_bead, x.call_id, x.created_at,
-                        x.arrow
+                "SELECT {EDGE_COLUMNS}
                    FROM core_memory.edges AS x
                   WHERE x.workspace_id = $1 AND x.seq > $2 AND x.seq <= $3 AND {inside}
                   ORDER BY x.seq",
@@ -1382,18 +1532,7 @@ pub(crate) fn export_judgments(
         )
         .map_err(backend)?;
     for row in &rows {
-        let edge_type: &str = row.get(1);
-        let record = EdgeRecord {
-            workspace: workspace.to_string(),
-            seq: to_u64(row.get(0), "change number")?,
-            edge_type: EdgeType::from_name(edge_type)
-                .ok_or_else(|| named(edge_type, "relationship"))?,
-            arrow: arrow_named(row.get(6))?,
-            from_bead: BeadId(row.get::<_, Uuid>(2)),
-            to_bead: BeadId(row.get::<_, Uuid>(3)),
-            call_id: CallId(row.get::<_, Uuid>(4)),
-            created_at: at(row, 5),
-        };
+        let record = edge_record(row, workspace)?;
         changes.insert(record.seq, Change::Edge(Box::new(record)));
     }
 
@@ -1401,10 +1540,7 @@ pub(crate) fn export_judgments(
     let rows = tx
         .query(
             &format!(
-                "SELECT v.seq, v.earlier_bead, v.later_bead, v.verdict, v.direction, v.arrow,
-                        v.note, v.columns, v.columns_rev, v.call_id, r.read_no, r.rubric_rev,
-                        r.binding_id, r.binding_rev, r.model, r.judged_at, v.earlier_scope,
-                        v.later_scope
+                "SELECT {VERDICT_COLUMNS}
                    FROM core_memory.verdicts AS v
                    JOIN core_memory.judge_reads AS r ON r.call_id = v.call_id
                   WHERE v.workspace_id = $1 AND v.seq > $2 AND v.seq <= $3 AND {inside}
@@ -1415,41 +1551,7 @@ pub(crate) fn export_judgments(
         )
         .map_err(backend)?;
     for row in &rows {
-        let seq = to_u64(row.get(0), "change number")?;
-        let (verdict, direction): (&str, &str) = (row.get(3), row.get(4));
-        let Json(columns): Json<PairColumns> = row.try_get(7).map_err(|e| {
-            corrupt(format!(
-                "the columns of verdict {seq} do not read back: {e}"
-            ))
-        })?;
-        let record = VerdictRecord {
-            workspace: workspace.to_string(),
-            seq,
-            earlier_bead: BeadId(row.get::<_, Uuid>(1)),
-            later_bead: BeadId(row.get::<_, Uuid>(2)),
-            earlier_scope: row.get(16),
-            later_scope: row.get(17),
-            verdict: Verdict::from_name(verdict).ok_or_else(|| named(verdict, "verdict"))?,
-            arrow: row.get::<_, Option<&str>>(5).map(arrow_named).transpose()?,
-            direction: Direction::from_name(direction)
-                .ok_or_else(|| named(direction, "direction"))?,
-            note: row
-                .get::<_, Option<&str>>(6)
-                .map(|note| VerdictNote::from_name(note).ok_or_else(|| named(note, "note")))
-                .transpose()?,
-            read_no: u8::try_from(row.get::<_, i32>(10))
-                .map_err(|_| corrupt(format!("verdict {seq} has no read number")))?,
-            columns,
-            columns_rev: to_u32(row.get(8), "columns revision")?,
-            judge: JudgeRef {
-                binding_id: row.get(12),
-                binding_rev: digest(row.get(13), "binding revision")?,
-                model: row.get(14),
-                rubric_rev: to_u32(row.get(11), "rubric revision")?,
-            },
-            call_id: CallId(row.get::<_, Uuid>(9)),
-            judged_at: at(row, 15),
-        };
+        let record = verdict_record(row, workspace)?;
         changes.insert(record.seq, Change::Verdict(Box::new(record)));
     }
 
@@ -1531,6 +1633,28 @@ fn stored_by<C: GenericClient>(tx: &mut C, call: CallId) -> Result<JudgmentFinis
     })
 }
 
+/// Queues the check of a statement's held arrows, owed from `at`.
+///
+/// A check of the statement that is under way was made for the arrows
+/// held before this one: its worker's lease ran out, and it may still
+/// answer. Its work goes back to the queue, so that what it says settles
+/// nothing it was not asked about, and a check made afresh reads every
+/// arrow the statement holds now.
+fn owe_check<C: GenericClient>(tx: &mut C, source: Uuid, at: Timestamp) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO core_memory.work AS w
+             (kind, item_id, event_id, workspace_id, scope, state, not_before, enqueued_at)
+         SELECT 'second_read', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready', $2, $2
+           FROM core_memory.beads AS b WHERE b.bead_id = $1
+         ON CONFLICT (kind, item_id) DO UPDATE
+            SET state = 'ready', leased_until = NULL
+          WHERE w.state = 'leased'",
+        &[&source, &at.0],
+    )
+    .map_err(backend)?;
+    Ok(())
+}
+
 /// Stores what a valid reply says, for the beads that may still have
 /// something stored about them.
 fn store_judgment(
@@ -1546,11 +1670,16 @@ fn store_judgment(
     // bead it was not shown.
     let receipt = tx
         .query_one(
-            "SELECT purpose, bead_ids FROM core_memory.outbound_calls WHERE call_id = $1",
+            "SELECT purpose, bead_ids, coalesce(repairs, call_id)
+               FROM core_memory.outbound_calls WHERE call_id = $1",
             &[&f.call_id.0],
         )
         .map_err(backend)?;
     let second_read = receipt.get::<_, &str>(0) == Purpose::SecondRead.as_str();
+    // The read of a pair an operator named: its work is one item, under
+    // the ID its first call took.
+    let nominated: Option<Uuid> =
+        (receipt.get::<_, &str>(0) == Purpose::PairRead.as_str()).then(|| receipt.get(2));
     let kind = if second_read {
         Purpose::SecondRead
     } else {
@@ -1606,34 +1735,58 @@ fn store_judgment(
         .map(|bead| bead.0)
         .filter(|id| valid.contains(id) && waits != Some(*id))
         .collect();
-    let owed: BTreeSet<Uuid> = tx
-        .query(
-            "DELETE FROM core_memory.work
-              WHERE kind = $1 AND item_id = ANY ($2)
-                AND state = 'leased' AND leased_until = $3
-             RETURNING item_id",
-            &[&kind.as_str(), &new, &f.lease.0],
-        )
-        .map_err(backend)?
-        .iter()
-        .map(|row| row.get(0))
-        .collect();
+    let owed: BTreeSet<Uuid> = match nominated {
+        // A nomination's read ends here, whatever may be stored: it is
+        // read once. Something is stored only while both of its beads may
+        // be written about, since all it says is about the two.
+        Some(item) => {
+            let held = tx
+                .execute(
+                    "DELETE FROM core_memory.work
+                      WHERE kind = 'pair_read' AND item_id = $1
+                        AND state = 'leased' AND leased_until = $2",
+                    &[&item, &f.lease.0],
+                )
+                .map_err(backend)?
+                == 1;
+            if held && named.iter().all(|bead| valid.contains(bead)) {
+                new.iter().copied().collect()
+            } else {
+                BTreeSet::new()
+            }
+        }
+        None => tx
+            .query(
+                "DELETE FROM core_memory.work
+                  WHERE kind = $1 AND item_id = ANY ($2)
+                    AND state = 'leased' AND leased_until = $3
+                 RETURNING item_id",
+                &[&kind.as_str(), &new, &f.lease.0],
+            )
+            .map_err(backend)?
+            .iter()
+            .map(|row| row.get(0))
+            .collect(),
+    };
     // A new bead that may not be written about now, because its scope
     // stopped being active while the judge read, is put back, and so is
     // the source of a held arrow whose head's scope stopped. Its work
     // would otherwise keep the lease, and with it every other judge out of
     // the workspace, until the lease ran out. Its attempt is given back:
     // nothing about it was wrong.
-    let all_new: Vec<Uuid> = j.new_beads.iter().map(|bead| bead.0).collect();
-    tx.execute(
-        "UPDATE core_memory.work
-            SET state = 'ready', leased_until = NULL, attempts = greatest(attempts - 1, 0),
-                not_before = $3, problem = 'scope_not_active'
-          WHERE kind = $1 AND item_id = ANY ($2)
-            AND state = 'leased' AND leased_until = $4",
-        &[&kind.as_str(), &all_new, &f.at.0, &f.lease.0],
-    )
-    .map_err(backend)?;
+    // A nomination's work is in no queue: it ended above.
+    if nominated.is_none() {
+        let all_new: Vec<Uuid> = j.new_beads.iter().map(|bead| bead.0).collect();
+        tx.execute(
+            "UPDATE core_memory.work
+                SET state = 'ready', leased_until = NULL, attempts = greatest(attempts - 1, 0),
+                    not_before = $3, problem = 'scope_not_active'
+              WHERE kind = $1 AND item_id = ANY ($2)
+                AND state = 'leased' AND leased_until = $4",
+            &[&kind.as_str(), &all_new, &f.at.0, &f.lease.0],
+        )
+        .map_err(backend)?;
+    }
     if owed.is_empty() {
         return Ok(finished);
     }
@@ -1849,17 +2002,7 @@ fn store_judgment(
             )
             .map_err(backend)?;
             // The second read is owed from now.
-            tx.execute(
-                "INSERT INTO core_memory.work
-                     (kind, item_id, event_id, workspace_id, scope, state, not_before,
-                      enqueued_at)
-                 SELECT 'second_read', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready',
-                        $2, $2
-                   FROM core_memory.beads AS b WHERE b.bead_id = $1
-                 ON CONFLICT (kind, item_id) DO NOTHING",
-                &[&source, &f.at.0],
-            )
-            .map_err(backend)?;
+            owe_check(tx, source, f.at)?;
             held.insert(source);
             touched.insert(source);
             touched.extend(heads.iter().copied());
@@ -1932,15 +2075,7 @@ fn store_judgment(
             ],
         )
         .map_err(backend)?;
-        tx.execute(
-            "INSERT INTO core_memory.work
-                 (kind, item_id, event_id, workspace_id, scope, state, not_before, enqueued_at)
-             SELECT 'second_read', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready', $2, $2
-               FROM core_memory.beads AS b WHERE b.bead_id = $1
-             ON CONFLICT (kind, item_id) DO NOTHING",
-            &[&source, &f.at.0],
-        )
-        .map_err(backend)?;
+        owe_check(tx, source, f.at)?;
         finished.held += 1;
     }
 
@@ -2127,4 +2262,593 @@ fn store_judgment(
     // The arrows of beads that may no longer be written about.
     finished.chains_dropped += unwritten.len() as u32;
     Ok(finished)
+}
+
+/// The receipts that `condition` holds of, each with how its call ended,
+/// in the order they were permitted. `o` is a receipt.
+fn nominated_calls<C: GenericClient>(
+    tx: &mut C,
+    condition: &str,
+    params: &[&(dyn ToSql + Sync)],
+) -> Result<Vec<NominatedCall>, StoreError> {
+    let rows = tx
+        .query(
+            &format!(
+                "SELECT o.call_id, o.purpose, o.attempt, s.result, s.input_tokens,
+                        s.output_tokens, o.reserved_tokens, o.permitted_at, s.finished_at
+                   FROM core_memory.outbound_calls AS o
+                   LEFT JOIN core_memory.outbound_results AS s ON s.call_id = o.call_id
+                  WHERE {condition}
+                  ORDER BY o.seq"
+            ),
+            params,
+        )
+        .map_err(backend)?;
+    rows.iter()
+        .map(|row| {
+            let purpose = match row.get::<_, &str>(1) {
+                "pair_read" => Purpose::PairRead,
+                "second_read" => Purpose::SecondRead,
+                other => return Err(corrupt(format!("a judge's call has purpose `{other}`"))),
+            };
+            let result = row
+                .get::<_, Option<&str>>(3)
+                .map(|name| {
+                    CallResult::from_name(name)
+                        .ok_or_else(|| corrupt(format!("unknown call result `{name}`")))
+                })
+                .transpose()?;
+            let tokens = |column: usize, what: &str| {
+                row.get::<_, Option<i64>>(column)
+                    .map(|count| to_u64(count, what))
+                    .transpose()
+            };
+            Ok(NominatedCall {
+                call_id: CallId(row.get::<_, Uuid>(0)),
+                purpose,
+                attempt: u8::try_from(row.get::<_, i32>(2))
+                    .map_err(|_| corrupt("a call has no attempt number"))?,
+                result,
+                input_tokens: tokens(4, "input tokens")?,
+                output_tokens: tokens(5, "output tokens")?,
+                reserved_tokens: to_u64(row.get(6), "reserved tokens")?,
+                permitted_at: Timestamp(row.get::<_, OffsetDateTime>(7)),
+                finished_at: row.get::<_, Option<OffsetDateTime>>(8).map(Timestamp),
+            })
+        })
+        .collect()
+}
+
+/// What one call said of two beads, as an export gives verdicts.
+fn verdicts_of_pair<C: GenericClient>(
+    tx: &mut C,
+    workspace: &str,
+    pair: &[Uuid],
+    call: Uuid,
+) -> Result<Vec<VerdictRecord>, StoreError> {
+    tx.query(
+        &format!(
+            "SELECT {VERDICT_COLUMNS}
+               FROM core_memory.verdicts AS v
+               JOIN core_memory.judge_reads AS r ON r.call_id = v.call_id
+              WHERE v.earlier_bead = ANY ($1) AND v.later_bead = ANY ($1) AND v.call_id = $2
+              ORDER BY v.seq"
+        ),
+        &[&pair, &call],
+    )
+    .map_err(backend)?
+    .iter()
+    .map(|row| verdict_record(row, workspace))
+    .collect()
+}
+
+/// The call of a nomination's read whose reply was stored, and the change
+/// number of that read. `call` is the ID the nomination holds.
+fn stored_read<C: GenericClient>(
+    tx: &mut C,
+    call: Uuid,
+) -> Result<Option<(Uuid, i64)>, StoreError> {
+    Ok(tx
+        .query_opt(
+            &format!(
+                "SELECT r.call_id, r.seq
+                   FROM core_memory.outbound_calls AS o
+                   JOIN core_memory.judge_reads AS r ON r.call_id = o.call_id
+                  WHERE {}",
+                read_of("$1")
+            ),
+            &[&call],
+        )
+        .map_err(backend)?
+        .map(|row| (row.get(0), row.get(1))))
+}
+
+/// The arrow a read held for its check, from what it said of a pair: the
+/// statement the arrow runs from, and the bead it is about. That is the
+/// statement that would end the other, or the later of two at odds.
+fn held_arrow(verdicts: &[VerdictRecord]) -> Option<(Uuid, Uuid)> {
+    verdicts
+        .iter()
+        .find(|verdict| verdict.note == Some(VerdictNote::AwaitsSecondRead))
+        .map(|verdict| match (verdict.arrow, verdict.direction) {
+            (Some(arrow), Direction::EarlierToLater) if arrow.ends_currency() => {
+                (verdict.earlier_bead.0, verdict.later_bead.0)
+            }
+            _ => (verdict.later_bead.0, verdict.earlier_bead.0),
+        })
+}
+
+/// The first check of the statement `source` that showed `head`, among
+/// those stored after change number `after`.
+///
+/// It is what settled an arrow a read held between the two at `after`. An
+/// arrow that waits between them now, when there is such a check, was
+/// held by a later read of the same two, and is that read's.
+fn check_since<C: GenericClient>(
+    tx: &mut C,
+    workspace: &str,
+    (source, head): (Uuid, Uuid),
+    after: i64,
+) -> Result<Option<Uuid>, StoreError> {
+    Ok(tx
+        .query_opt(
+            "SELECT r.call_id
+               FROM core_memory.judge_reads AS r
+              WHERE r.new_beads @> ARRAY[$1::uuid]
+                AND r.window_beads @> ARRAY[$2::uuid]
+                AND r.read_no = 2 AND r.workspace_id = $3 AND r.seq > $4
+              ORDER BY r.seq
+              LIMIT 1",
+            &[&source, &head, &workspace, &after],
+        )
+        .map_err(backend)?
+        .map(|row| row.get(0)))
+}
+
+impl PostgresStore {
+    /// Takes the work of one nomination's read, for a pair that has not
+    /// been read under its request.
+    pub(crate) fn write_claim_nomination(
+        &mut self,
+        claim: &NominationClaim<'_>,
+    ) -> Result<NominationClaimed, StoreError> {
+        let asked = &claim.nomination;
+        let refused = |why| Ok(NominationClaimed::Refused(why));
+        let mut tx = write_transaction(self.client()?)?;
+        hold_schema(&mut tx)?;
+        // A workspace that does not exist cannot be held.
+        let known: bool = tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM core_memory.workspaces WHERE workspace_id = $1)",
+                &[&asked.workspace],
+            )
+            .map_err(backend)?
+            .get(0);
+        if !known {
+            return refused(NominationRefusal::UnknownWorkspace);
+        }
+        begin_workspace_write(&mut tx, asked.workspace, None)?;
+
+        // The request, if its name was used before. A name is one pair,
+        // for good.
+        let stored = tx
+            .query_opt(
+                "SELECT new_bead, other_bead, call_id FROM core_memory.nominations
+                  WHERE workspace_id = $1 AND request_id = $2",
+                &[&asked.workspace, &asked.request],
+            )
+            .map_err(backend)?;
+        let reserved: Option<Uuid> = match &stored {
+            Some(row) => {
+                let named: (Uuid, Uuid) = (row.get(0), row.get(1));
+                if named != (asked.bead.0, asked.other.0) {
+                    return refused(NominationRefusal::RequestReused);
+                }
+                Some(row.get(2))
+            }
+            None => None,
+        };
+        if let Some(call) = reserved {
+            let row = tx
+                .query_one(
+                    "SELECT EXISTS (
+                                SELECT 1 FROM core_memory.outbound_calls WHERE call_id = $1),
+                            (SELECT w.leased_until >= $2 FROM core_memory.work AS w
+                              WHERE w.kind = 'pair_read' AND w.item_id = $1
+                                AND w.state = 'leased')",
+                    &[&call, &claim.now.0],
+                )
+                .map_err(backend)?;
+            let (sent, held): (bool, Option<bool>) = (row.get(0), row.get(1));
+            match (sent, held) {
+                // A worker is reading it now.
+                (_, Some(true)) => return Ok(NominationClaimed::InProgress),
+                // A call was permitted for it, so it is not read again,
+                // whatever became of that call. Work that is still here
+                // was held by a worker that never said how its call
+                // ended. Its lease ran out, and the request ends with it:
+                // what that worker says from now on stores nothing.
+                (true, held) => {
+                    if held.is_some() {
+                        tx.execute(
+                            "DELETE FROM core_memory.work
+                              WHERE kind = 'pair_read' AND item_id = $1",
+                            &[&call],
+                        )
+                        .map_err(backend)?;
+                        tx.commit().map_err(backend)?;
+                    }
+                    return Ok(NominationClaimed::Read);
+                }
+                // Nothing was sent for it yet. It is decided afresh.
+                (false, _) => {}
+            }
+        }
+
+        // The two beads: live source content of this workspace. A bead of
+        // another workspace is refused as one that does not exist is.
+        let mut unfit = None;
+        for bead in [asked.bead, asked.other] {
+            let found = tx
+                .query_opt(
+                    "SELECT kind, state FROM core_memory.beads
+                      WHERE bead_id = $1 AND workspace_id = $2",
+                    &[&bead.0, &asked.workspace],
+                )
+                .map_err(backend)?;
+            unfit = match &found {
+                None => Some(NominationRefusal::UnknownBead(bead)),
+                Some(row) if !matches!(row.get::<_, &str>(0), "chunk" | "tool") => {
+                    Some(NominationRefusal::NotSourceContent(bead))
+                }
+                Some(row) if row.get::<_, &str>(1) != "live" => {
+                    Some(NominationRefusal::Erased(bead))
+                }
+                Some(_) => None,
+            };
+            if unfit.is_some() {
+                break;
+            }
+        }
+        if let Some(why) = unfit {
+            // A request that was written down, whose read a worker took
+            // and never made, and a bead of which was erased since. It is
+            // never read now, so its work ends here: no later claim would
+            // take it, and an erasure removes only the work of the bead a
+            // read was for.
+            if let Some(call) = reserved {
+                let ended = tx
+                    .execute(
+                        "DELETE FROM core_memory.work WHERE kind = 'pair_read' AND item_id = $1",
+                        &[&call],
+                    )
+                    .map_err(backend)?;
+                if ended > 0 {
+                    tx.commit().map_err(backend)?;
+                }
+            }
+            return refused(why);
+        }
+        // One judge reads in a workspace at a time.
+        if judge_reading(&mut tx, asked.workspace, claim.now)? {
+            return Ok(NominationClaimed::Busy);
+        }
+        let call: Uuid = match reserved {
+            Some(call) => call,
+            None => {
+                let seq = begin_workspace_write(&mut tx, asked.workspace, Some(1))?
+                    .ok_or_else(|| corrupt("a workspace gave no change number"))?;
+                tx.query_one(
+                    "INSERT INTO core_memory.nominations
+                         (workspace_id, seq, request_id, new_bead, other_bead, call_id,
+                          nominated_at)
+                     VALUES ($1, $2, $3, $4, $5, gen_random_uuid(), $6)
+                     RETURNING call_id",
+                    &[
+                        &asked.workspace,
+                        &seq,
+                        &asked.request,
+                        &asked.bead.0,
+                        &asked.other.0,
+                        &claim.now.0,
+                    ],
+                )
+                .map_err(backend)?
+                .get(0)
+            }
+        };
+        // Its work, held from now under this claim's lease. It is never
+        // ready: no worker that drains the queue is handed it.
+        tx.execute(
+            "INSERT INTO core_memory.work AS w
+                 (kind, item_id, event_id, workspace_id, scope, state, attempts, not_before,
+                  leased_until, enqueued_at)
+             SELECT 'pair_read', $1, b.event_id, b.workspace_id, b.scope, 'leased', 1, $3, $4, $3
+               FROM core_memory.beads AS b WHERE b.bead_id = $2
+             ON CONFLICT (kind, item_id) DO UPDATE
+                SET state = 'leased', leased_until = EXCLUDED.leased_until,
+                    attempts = w.attempts + 1",
+            &[&call, &asked.bead.0, &claim.now.0, &claim.lease_until.0],
+        )
+        .map_err(backend)?;
+        let id_key = workspace_key(&mut tx, asked.workspace)?;
+        tx.commit().map_err(backend)?;
+        Ok(NominationClaimed::Leased {
+            call_id: CallId(call),
+            id_key,
+        })
+    }
+
+    /// Takes the check of an arrow a nomination's read held between its
+    /// two beads, if it is owed and its turn has come.
+    pub(crate) fn write_claim_nominated_check(
+        &mut self,
+        claim: &NominationClaim<'_>,
+    ) -> Result<Option<JudgeBatch>, StoreError> {
+        let asked = &claim.nomination;
+        let mut tx = write_transaction(self.client()?)?;
+        hold_schema(&mut tx)?;
+        let known: bool = tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM core_memory.workspaces WHERE workspace_id = $1)",
+                &[&asked.workspace],
+            )
+            .map_err(backend)?
+            .get(0);
+        if !known {
+            return Ok(None);
+        }
+        begin_workspace_write(&mut tx, asked.workspace, None)?;
+        // The arrow the request's own read held between the two, if it
+        // waits for its check still.
+        let Some(row) = tx
+            .query_opt(
+                "SELECT call_id FROM core_memory.nominations
+                  WHERE workspace_id = $1 AND request_id = $2
+                    AND new_bead = $3 AND other_bead = $4",
+                &[
+                    &asked.workspace,
+                    &asked.request,
+                    &asked.bead.0,
+                    &asked.other.0,
+                ],
+            )
+            .map_err(backend)?
+        else {
+            return Ok(None);
+        };
+        let Some((read, read_seq)) = stored_read(&mut tx, row.get(0))? else {
+            return Ok(None);
+        };
+        let pair = [asked.bead.0, asked.other.0];
+        let said = verdicts_of_pair(&mut tx, asked.workspace, &pair, read)?;
+        let Some((source, head)) = held_arrow(&said) else {
+            return Ok(None);
+        };
+        // A check made since settled it. An arrow that waits between the
+        // two now was held by a later request for them, and its check is
+        // that request's to ask for: this one makes no call again.
+        if check_since(&mut tx, asked.workspace, (source, head), read_seq)?.is_some() {
+            return Ok(None);
+        }
+        let waits: bool = tx
+            .query_one(
+                "SELECT EXISTS (
+                     SELECT 1 FROM core_memory.pending_chains
+                      WHERE source_bead = $1 AND $2 = ANY (head_beads))",
+                &[&source, &head],
+            )
+            .map_err(backend)?
+            .get(0);
+        if !waits {
+            return Ok(None);
+        }
+        if judge_reading(&mut tx, asked.workspace, claim.now)? {
+            return Ok(None);
+        }
+        // Every held arrow is owed its check.
+        tx.execute(
+            "INSERT INTO core_memory.work
+                 (kind, item_id, event_id, workspace_id, scope, state, not_before, enqueued_at)
+             SELECT 'second_read', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready',
+                    $2, $2
+               FROM core_memory.beads AS b WHERE b.bead_id = $1
+             ON CONFLICT (kind, item_id) DO NOTHING",
+            &[&source, &claim.now.0],
+        )
+        .map_err(backend)?;
+        // One that was handed out as often as it may be is set aside, as
+        // a worker draining the queue would set it aside. The workspace
+        // is held, so no erasure waits for this row.
+        tx.execute(
+            "UPDATE core_memory.work
+                SET state = 'failed', leased_until = NULL, problem = 'attempts_spent'
+              WHERE kind = 'second_read' AND item_id = $1 AND attempts >= $2
+                AND (state = 'ready' OR (state = 'leased' AND leased_until < $3))
+                AND not_before <= $3",
+            &[
+                &source,
+                &i32::try_from(claim.max_attempts).unwrap_or(i32::MAX),
+                &claim.now.0,
+            ],
+        )
+        .map_err(backend)?;
+        let leased = lease_check(
+            &mut tx,
+            asked.workspace,
+            Some(source),
+            claim.now,
+            claim.lease_until,
+        )?;
+        let id_key = workspace_key(&mut tx, asked.workspace)?;
+        // Committed whatever was leased, so that an arrow that could no
+        // longer be written stays removed.
+        tx.commit().map_err(backend)?;
+        Ok(leased.map(|(source, held)| JudgeBatch {
+            workspace: asked.workspace.to_string(),
+            id_key,
+            work: JudgeWork::SecondRead { source, held },
+        }))
+    }
+
+    /// Everything stored for one nomination: its calls, what they said of
+    /// the pair, what that wrote, and where its check stands.
+    pub(crate) fn read_nomination(
+        &mut self,
+        workspace: &str,
+        request: &str,
+        now: Timestamp,
+    ) -> Result<Option<NominationRecord>, StoreError> {
+        let mut tx = read_transaction(self.client()?)?;
+        let Some(found) = tx
+            .query_opt(
+                "SELECT n.new_bead, n.other_bead, n.call_id, n.nominated_at,
+                        nb.state = 'live', ob.state = 'live',
+                        EXISTS (
+                            SELECT 1 FROM core_memory.work AS w
+                             WHERE w.kind = 'pair_read' AND w.item_id = n.call_id
+                               AND w.state = 'leased' AND w.leased_until >= $3)
+                   FROM core_memory.nominations AS n
+                   JOIN core_memory.beads AS nb ON nb.bead_id = n.new_bead
+                   JOIN core_memory.beads AS ob ON ob.bead_id = n.other_bead
+                  WHERE n.workspace_id = $1 AND n.request_id = $2",
+                &[&workspace, &request, &now.0],
+            )
+            .map_err(backend)?
+        else {
+            tx.commit().map_err(backend)?;
+            return Ok(None);
+        };
+        let (bead, other, call): (Uuid, Uuid, Uuid) = (found.get(0), found.get(1), found.get(2));
+        let pair = vec![bead, other];
+        let (bead_live, other_live): (bool, bool) = (found.get(4), found.get(5));
+        let leased: bool = found.get(6);
+
+        // ---- the read: its call, and the repair of its reply ----
+        let mut calls = nominated_calls(&mut tx, &read_of("$1"), &[&call])?;
+        // The call whose reply was stored, and the number of its read.
+        let stored = stored_read(&mut tx, call)?;
+        let state = match calls.last() {
+            None if leased => NominatedState::Reading,
+            None => NominatedState::NotRead,
+            Some(last) => match last.result {
+                None if leased => NominatedState::Reading,
+                // Permitted, and how it ended was never recorded: its
+                // text may have been sent.
+                None | Some(CallResult::InDoubt) => NominatedState::InDoubt,
+                Some(CallResult::Accepted) if stored.is_some() => NominatedState::Judged,
+                Some(CallResult::Accepted) => NominatedState::NotStored,
+                // The one repair of a rejected reply is still to come.
+                Some(CallResult::Rejected) if last.attempt == 1 && leased => {
+                    NominatedState::Reading
+                }
+                Some(_) => NominatedState::Failed,
+            },
+        };
+        let mut verdicts = match stored {
+            Some((read, _)) => verdicts_of_pair(&mut tx, workspace, &pair, read)?,
+            None => Vec::new(),
+        };
+
+        // ---- the check of what it held ----
+        let held = held_arrow(&verdicts);
+        let mut settled_by: Option<Uuid> = None;
+        let check = match (stored, held) {
+            (Some((_, read_seq)), Some((source, head))) => {
+                // The check that settled it is looked for first. The pair
+                // may have been named again since, and an arrow that
+                // waits now is then the later request's, not this one's.
+                settled_by = check_since(&mut tx, workspace, (source, head), read_seq)?;
+                let waits = match settled_by {
+                    Some(_) => None,
+                    None => tx
+                        .query_opt(
+                            "SELECT w.state, w.problem
+                               FROM core_memory.pending_chains AS p
+                               LEFT JOIN core_memory.work AS w
+                                 ON w.kind = 'second_read' AND w.item_id = p.source_bead
+                              WHERE p.source_bead = $1 AND $2 = ANY (p.head_beads)
+                              LIMIT 1",
+                            &[&source, &head],
+                        )
+                        .map_err(backend)?,
+                };
+                match (settled_by, waits) {
+                    (Some(check), _) => NominatedCheck::Made {
+                        call_id: CallId(check),
+                    },
+                    (None, Some(row)) => NominatedCheck::Pending {
+                        source: BeadId(source),
+                        set_aside: row.get::<_, Option<&str>>(0) == Some("failed"),
+                        problem: row.get(1),
+                    },
+                    (None, None) => NominatedCheck::Dropped,
+                }
+            }
+            // What the read said went with an erased bead, and with it
+            // whether an arrow waited.
+            (Some(_), None) if !(bead_live && other_live) => NominatedCheck::Erased,
+            _ => NominatedCheck::NotNeeded,
+        };
+        if let Some(check) = settled_by {
+            // The call that settled it, and the one whose reply it
+            // repaired.
+            calls.extend(nominated_calls(
+                &mut tx,
+                "o.call_id = $1 OR o.call_id = (
+                     SELECT c.repairs FROM core_memory.outbound_calls AS c
+                      WHERE c.call_id = $1)",
+                &[&check],
+            )?);
+            verdicts.extend(verdicts_of_pair(&mut tx, workspace, &pair, check)?);
+        }
+
+        // ---- what those calls wrote ----
+        // Everything the read wrote, and what the check wrote between
+        // the two.
+        let (mut edges, mut name_links) = (Vec::new(), 0u32);
+        if let Some((read, _)) = stored {
+            edges = tx
+                .query(
+                    &format!(
+                        "SELECT {EDGE_COLUMNS}
+                           FROM core_memory.edges AS x
+                          WHERE (x.from_bead = ANY ($1) OR x.to_bead = ANY ($1))
+                            AND (x.call_id = $2
+                                 OR (x.call_id = $3 AND x.from_bead = ANY ($1)
+                                     AND x.to_bead = ANY ($1)))
+                          ORDER BY x.seq"
+                    ),
+                    &[&pair, &read, &settled_by],
+                )
+                .map_err(backend)?
+                .iter()
+                .map(|row| edge_record(row, workspace))
+                .collect::<Result<_, _>>()?;
+            name_links = to_u32(
+                tx.query_one(
+                    "SELECT count(*)::integer FROM core_memory.name_links
+                      WHERE b_bead = ANY ($1) AND call_id = $2",
+                    &[&pair, &read],
+                )
+                .map_err(backend)?
+                .get(0),
+                "name links",
+            )?;
+        }
+        tx.commit().map_err(backend)?;
+        Ok(Some(NominationRecord {
+            bead: BeadId(bead),
+            other: BeadId(other),
+            bead_live,
+            other_live,
+            nominated_at: Timestamp(found.get::<_, OffsetDateTime>(3)),
+            state,
+            calls,
+            verdicts,
+            edges,
+            name_links,
+            check,
+        }))
+    }
 }

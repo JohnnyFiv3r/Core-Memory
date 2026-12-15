@@ -277,6 +277,8 @@ pub enum Purpose {
     Judge,
     /// Reading one held arrow that ends currency a second time, blind.
     SecondRead,
+    /// Judging one pair of beads an operator named.
+    PairRead,
     /// Turning chunks into vectors, for recall by meaning.
     Embed,
 }
@@ -288,6 +290,7 @@ impl Purpose {
             Purpose::ToolRead => "tool_read",
             Purpose::Judge => "judge",
             Purpose::SecondRead => "second_read",
+            Purpose::PairRead => "pair_read",
             Purpose::Embed => "embed",
         }
     }
@@ -406,6 +409,19 @@ impl CallResult {
             CallResult::Failed => "failed",
         }
     }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            CallResult::Accepted,
+            CallResult::Rejected,
+            CallResult::Refused,
+            CallResult::NotSent,
+            CallResult::InDoubt,
+            CallResult::Failed,
+        ]
+        .into_iter()
+        .find(|result| result.as_str() == name)
+    }
 }
 
 /// What a model read in one chunk, to be stored.
@@ -440,6 +456,8 @@ pub enum WorkItem {
     NewBead(BeadId),
     /// The source of an arrow that ends currency, held for its second read.
     HeldChain(BeadId),
+    /// The read of a pair an operator named, by the ID its receipt takes.
+    Nominated(CallId),
     /// A chunk to be given a vector.
     Embedding(ChunkId),
 }
@@ -452,6 +470,7 @@ impl WorkItem {
             WorkItem::ToolCall(_) => Purpose::ToolRead,
             WorkItem::NewBead(_) => Purpose::Judge,
             WorkItem::HeldChain(_) => Purpose::SecondRead,
+            WorkItem::Nominated(_) => Purpose::PairRead,
             WorkItem::Embedding(_) => Purpose::Embed,
         }
     }
@@ -744,7 +763,8 @@ pub enum WindowOf<'a> {
         max_bytes: u64,
         conflict_beads: u32,
     },
-    /// Exactly these: the same beads again, for a repair. Every one of them
+    /// Exactly these: the same beads again, for a repair, or the one bead
+    /// an operator named to be read beside the new one. Every one of them
     /// is shown, or nothing is: if one may not be shown, the answer is
     /// [`JudgePermit::NothingToJudge`] and names it.
     These(&'a [BeadId]),
@@ -765,12 +785,27 @@ pub enum WindowOf<'a> {
     Held(&'a [BeadId]),
 }
 
+/// The read of a nomination that a permit is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NominatedRead {
+    /// The ID the nomination holds for its read's receipt. The first call
+    /// takes it, so a nomination is read once, whoever asks.
+    pub call_id: CallId,
+    /// The lease its claim set. Nothing is permitted for a nomination whose
+    /// work is no longer held under it.
+    pub lease: Timestamp,
+}
+
 /// Asks to show beads of one workspace to a judge.
 #[derive(Clone, Copy)]
 pub struct JudgePermitRequest<'a> {
     pub workspace: &'a str,
-    /// [`Purpose::Judge`] or [`Purpose::SecondRead`].
+    /// [`Purpose::Judge`], [`Purpose::SecondRead`] or, with `nominated`,
+    /// [`Purpose::PairRead`].
     pub purpose: Purpose,
+    /// For the read of a pair an operator named: whose read it is. The
+    /// window is then [`WindowOf::These`], of the one other bead.
+    pub nominated: Option<NominatedRead>,
     pub new: &'a [BeadId],
     pub window: WindowOf<'a>,
     pub destination: &'a str,
@@ -820,7 +855,8 @@ pub enum JudgePermit {
         withheld: Vec<(BeadId, Withheld)>,
     },
     /// None of the new beads may be shown, or a bead named by
-    /// [`WindowOf::These`] may not. The list says which, and why.
+    /// [`WindowOf::These`] may not. The list says which, and why. It is
+    /// empty for a nomination whose work the caller no longer holds.
     NothingToJudge(Vec<(BeadId, Withheld)>),
     /// One new bead may be shown and there is nothing beside it, so there
     /// is no pair to read. No receipt is written and nothing is sent. The
@@ -1001,6 +1037,209 @@ pub struct WorkCounts {
     pub failed: u64,
     /// How many items carry each problem code.
     pub problems: Vec<(String, u64)>,
+}
+
+/// One pair of beads an operator names for the judge: a stored bead, to
+/// be read as the new memory, and one other, shown beside it. The engine's
+/// code picks neither. Nothing else about the read is the caller's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nomination<'a> {
+    pub workspace: &'a str,
+    /// The operator's own name for the request (see
+    /// [`crate::is_request_id`]). One name is one pair, for good.
+    pub request: &'a str,
+    /// The bead the judge reads as the new memory.
+    pub bead: BeadId,
+    /// The bead shown beside it.
+    pub other: BeadId,
+}
+
+/// Asks for the work of a nomination: its read, or the check of an arrow
+/// its read gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NominationClaim<'a> {
+    pub nomination: Nomination<'a>,
+    pub now: Timestamp,
+    pub lease_until: Timestamp,
+    /// Times a check is handed out at most, as for any judge's work.
+    pub max_attempts: u32,
+}
+
+/// Why a nomination is not taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NominationRefusal {
+    /// No workspace has that name.
+    UnknownWorkspace,
+    /// The request's name was used for another pair.
+    RequestReused,
+    /// The workspace has no such bead. A bead of another workspace is
+    /// answered the same way.
+    UnknownBead(BeadId),
+    /// The bead is a judge's own, a group, and holds no source content.
+    NotSourceContent(BeadId),
+    /// The bead was erased.
+    Erased(BeadId),
+}
+
+impl NominationRefusal {
+    /// A short code for the refusal.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NominationRefusal::UnknownWorkspace => "unknown_workspace",
+            NominationRefusal::RequestReused => "request_reused",
+            NominationRefusal::UnknownBead(_) => "unknown_bead",
+            NominationRefusal::NotSourceContent(_) => "not_source_content",
+            NominationRefusal::Erased(_) => "bead_erased",
+        }
+    }
+
+    /// The bead the refusal is about, if it is about one.
+    pub fn bead(self) -> Option<BeadId> {
+        match self {
+            NominationRefusal::UnknownBead(bead)
+            | NominationRefusal::NotSourceContent(bead)
+            | NominationRefusal::Erased(bead) => Some(bead),
+            NominationRefusal::UnknownWorkspace | NominationRefusal::RequestReused => None,
+        }
+    }
+}
+
+/// The answer to a claim of a nomination's read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NominationClaimed {
+    /// The read is the caller's to make, until the lease runs out.
+    Leased {
+        /// The ID the read's receipt takes.
+        call_id: CallId,
+        /// The workspace's ID key, for the ID of a group the judge makes.
+        id_key: IdKey,
+    },
+    /// A call was permitted for the request before. It is not read again:
+    /// what is stored is its answer.
+    Read,
+    /// Another worker holds the request's work under a lease that has not
+    /// run out.
+    InProgress,
+    /// A judge is reading in the workspace. One reads at a time.
+    Busy,
+    /// Nothing is stored and nothing will be sent.
+    Refused(NominationRefusal),
+}
+
+/// One model call made for a nomination, from its receipt and its result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NominatedCall {
+    pub call_id: CallId,
+    /// [`Purpose::PairRead`], or [`Purpose::SecondRead`] for the check.
+    pub purpose: Purpose,
+    /// 1, or 2 for the repair of a rejected reply.
+    pub attempt: u8,
+    /// How the call ended. `None` if that was never recorded: its text may
+    /// have been sent.
+    pub result: Option<CallResult>,
+    /// What the provider counted, where it said.
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    /// What the call was counted as against the day's budget.
+    pub reserved_tokens: u64,
+    pub permitted_at: Timestamp,
+    pub finished_at: Option<Timestamp>,
+}
+
+/// Where the read of a nomination stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NominatedState {
+    /// Nothing was sent: no call was ever permitted for it. It may be
+    /// asked again.
+    NotRead,
+    /// A worker holds its work under a lease that has not run out.
+    Reading,
+    /// A call was permitted and how it ended is not known. Nothing was
+    /// stored from it, and the request is not read again.
+    InDoubt,
+    /// The judge's reply was stored.
+    Judged,
+    /// The reply was valid and nothing could be stored: a bead was erased
+    /// or its scope stopped being active while the judge read, or the
+    /// lease ran out.
+    NotStored,
+    /// A call was made and gave nothing to store. The last call's result
+    /// says how it ended.
+    Failed,
+}
+
+impl NominatedState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NominatedState::NotRead => "not_read",
+            NominatedState::Reading => "reading",
+            NominatedState::InDoubt => "in_doubt",
+            NominatedState::Judged => "judged",
+            NominatedState::NotStored => "not_stored",
+            NominatedState::Failed => "failed",
+        }
+    }
+
+    /// Whether the request is over: asking again makes no read of the
+    /// pair, whatever has changed.
+    pub fn is_final(self) -> bool {
+        !matches!(self, NominatedState::NotRead | NominatedState::Reading)
+    }
+}
+
+/// Where the check of what a nominated read gave stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NominatedCheck {
+    /// The read gave no arrow that waits for a check.
+    NotNeeded,
+    /// An arrow of the read waits for its check. Nothing it would change
+    /// is changed until then.
+    Pending {
+        /// The statement the arrow runs from, which the check is made for.
+        source: BeadId,
+        /// Whether the check was set aside as failed, for an operator.
+        set_aside: bool,
+        /// The code of what last kept the check from being made, if
+        /// anything did.
+        problem: Option<String>,
+    },
+    /// A check was made and settled the arrow. What it wrote, if anything,
+    /// is among the record's edges, under this call.
+    Made { call_id: CallId },
+    /// No check was made, and the arrow is not written: it could no longer
+    /// be when its turn came.
+    Dropped,
+    /// A bead of the pair was erased, and what the read said of the pair
+    /// went with it. Whether anything waited for a check is no longer
+    /// known from this request. An edge that was written stays in the
+    /// store, under the ID of the call that wrote it.
+    Erased,
+}
+
+/// Everything stored for one nomination, read back. IDs, counts and keys
+/// of fixed sets. No text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NominationRecord {
+    pub bead: BeadId,
+    pub other: BeadId,
+    /// Whether each bead is still live. What a judge said of an erased
+    /// bead is erased with it.
+    pub bead_live: bool,
+    pub other_live: bool,
+    pub nominated_at: Timestamp,
+    pub state: NominatedState,
+    /// The calls of the read, then those of the check that settled it, in
+    /// the order they were permitted.
+    pub calls: Vec<NominatedCall>,
+    /// What the read said of the pair, and then what its check said.
+    pub verdicts: Vec<VerdictRecord>,
+    /// The edges those calls wrote. An arrow that was already an edge is
+    /// not written again, and is not here. Once a bead of the pair is
+    /// erased, only the read's own are found from the request.
+    pub edges: Vec<EdgeRecord>,
+    /// Name links the read wrote.
+    pub name_links: u32,
+    pub check: NominatedCheck,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1210,4 +1449,38 @@ pub trait Store {
 
     /// How much work of a kind is queued.
     fn work_counts(&mut self, purpose: Purpose) -> Result<WorkCounts, StoreError>;
+
+    // ---- a pair an operator names ----
+
+    /// Takes a nomination and reserves its read for the caller. A request
+    /// not seen before is stored, with its two beads, if both are live
+    /// beads of source content of the workspace. One seen before must name
+    /// the same two. The read is handed out only if no call was ever
+    /// permitted for the request, no other worker holds it, and no judge
+    /// is reading in the workspace.
+    fn claim_nomination(
+        &mut self,
+        claim: &NominationClaim<'_>,
+    ) -> Result<NominationClaimed, StoreError>;
+
+    /// Reserves the check of an arrow that waits between a nomination's
+    /// two beads, if its turn has come and no judge is reading in the
+    /// workspace. `None` if no such arrow waits, or its check may not be
+    /// made now. The work is a judge's own (see [`Store::claim_judgment`]):
+    /// a worker draining the queue makes the same check when it comes to
+    /// it.
+    fn claim_nominated_check(
+        &mut self,
+        claim: &NominationClaim<'_>,
+    ) -> Result<Option<JudgeBatch>, StoreError>;
+
+    /// What is stored for a request: its calls, what they said of the pair
+    /// and what they wrote. `None` if no nomination has that name in the
+    /// workspace. `now` decides whether a lease has run out.
+    fn nomination(
+        &mut self,
+        workspace: &str,
+        request: &str,
+        now: Timestamp,
+    ) -> Result<Option<NominationRecord>, StoreError>;
 }
