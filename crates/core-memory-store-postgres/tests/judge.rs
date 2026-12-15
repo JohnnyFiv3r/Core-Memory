@@ -2663,6 +2663,13 @@ fn what_is_later_is_looked_for_from_the_new_bead_and_no_further_than_asked() {
         bead(&mut w, &said(&format!("m{n}"), n / 60, "Statement."));
     }
     let mut client = w.db.connect();
+    // The plan is read as a store in use is planned, with its table
+    // vacuumed and counted. Left to chance it is not one plan: a table
+    // this small that has been counted but not yet vacuumed is cheaper to
+    // read whole, and whether autovacuum has reached it by now is luck.
+    client
+        .batch_execute("VACUUM (ANALYZE) core_memory.beads")
+        .unwrap();
     for place in [500i64, 999] {
         let row = client
             .query_one(
