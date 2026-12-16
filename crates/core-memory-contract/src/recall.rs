@@ -6,6 +6,12 @@
 //! model wrote stands in for the text. What a judge said comes as arrows of
 //! its directory between the beads returned, and as whether each bead is
 //! still current.
+//!
+//! What a judge said is a reading, made when the later of two beads was
+//! stored and without the question that is asked now. It comes beside the
+//! text and never instead of it: a match a judge ended is returned as any
+//! match is, marked, with what the judge said replaced it. Only a source's
+//! own later version of an event takes the earlier one out of an answer.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -62,18 +68,19 @@ pub struct RecallRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<String>>,
     /// Most matches to return, from 1 to 50. 10 if not given. A match
-    /// that is no longer current gives its place to what stands in for it,
-    /// or to the next match where that is in the answer already, unless
-    /// `include_ended` asks for such matches too.
+    /// whose source sent a later version of it gives its place to what
+    /// stands in for it, or to the next match where that is in the answer
+    /// already, unless `include_ended` asks for such matches too. A match
+    /// a judge ended keeps its place, and what follows it takes none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
     /// Steps to take along the judge's arrows from each match, from 0 to 2.
     /// 1 if not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<u32>,
-    /// Also return matches that are no longer current, marked so. Without
-    /// it, a match that was replaced or withdrawn is answered by what
-    /// replaced or withdrew it.
+    /// Also return matches whose source sent a later version of them,
+    /// marked `revised`. Without it, such a match is answered by the
+    /// version in force. A match a judge ended is returned either way.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_ended: bool,
     /// Search one way only: by the words, or by meaning. Without it the
@@ -200,9 +207,9 @@ pub enum MatchedBy {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RecallAnswer {
     pub found: RecallFound,
-    /// The matches, best first, each followed by what replaced it if it is
-    /// no longer current; then the beads reached along arrows, nearest
-    /// first and, at one distance, newest first.
+    /// The matches, best first, each followed by the current end of its
+    /// chain if it is no longer current; then the beads reached along
+    /// arrows, nearest first and, at one distance, newest first.
     pub beads: Vec<RecalledBead>,
     /// Every arrow a judge wrote between two of the beads returned.
     pub arrows: Vec<RecalledArrow>,
@@ -314,7 +321,9 @@ pub enum RecallVia {
         distance: Option<f32>,
     },
     /// It is the current end of the chain that replaced or withdrew a
-    /// match, or of the versions its source replaced it with.
+    /// match, or of the versions its source replaced it with. After a
+    /// match a judge ended it takes no place. For a match its source
+    /// replaced it takes that match's place.
     Successor { of: BeadId },
     /// It was reached from a match along `steps` arrows. An arrow that
     /// waits for its check counts as one from a match: see `proposed`.
@@ -336,7 +345,9 @@ pub struct RecalledBead {
     pub via: RecallVia,
     /// No `repl` or `withdraws` arrow points at it, and its source has
     /// sent no later version of its event. A bead stays current until one
-    /// of those ends it: a contradiction does not.
+    /// of those ends it: a contradiction does not. Where it is false,
+    /// `revised` says its source ended it and `ended_with` that a judge
+    /// did.
     pub current: bool,
     /// The bead that ended it, when it is not current and that bead is in
     /// a scope the caller may recall from: the bead whose arrow ended it,
@@ -344,6 +355,13 @@ pub struct RecalledBead {
     /// replaced it with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_by: Option<BeadId>,
+    /// The arrow a judge ended it with, `repl` or `withdraws`, when one
+    /// did and the caller may recall from the scope of `ended_by`. It is
+    /// what a judge read when the later bead was stored, without the
+    /// question asked now: a reading to weigh against the text of both,
+    /// which the answer carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_with: Option<Arrow>,
     /// Its source sent a later version of its event: one that names it as
     /// what it revises, or an edit of the same record. The source said so
     /// in the event's own fields; no model read it.
@@ -607,6 +625,7 @@ mod tests {
             via: RecallVia::Linked { steps: 2 },
             current: true,
             ended_by: None,
+            ended_with: None,
             revised: false,
             disputed: false,
             proposed: Vec::new(),
@@ -619,8 +638,10 @@ mod tests {
         assert_eq!(value["steps"], 2);
         assert!(value.get("text_omitted").is_none());
         // Said only of a bead whose source revised it, so an answer written
-        // before the key existed reads as it did.
+        // before the key existed reads as it did. So is the arrow a judge
+        // ended a bead with.
         assert!(value.get("revised").is_none());
+        assert!(value.get("ended_with").is_none());
         // And only of a bead an arrow waits on.
         assert!(value.get("proposed").is_none());
         let back: RecalledBead = serde_json::from_value(value).unwrap();
@@ -631,13 +652,33 @@ mod tests {
                 from_bead: BeadId(uuid::Uuid::max()),
                 arrow: Arrow::Replaces,
             }],
-            ..bead
+            ..bead.clone()
         };
         let value = serde_json::to_value(&waited_on).unwrap();
         assert_eq!(value["current"], true);
         assert_eq!(value["proposed"][0]["arrow"], "repl");
         let back: RecalledBead = serde_json::from_value(value).unwrap();
         assert_eq!(back, waited_on);
+
+        // A bead a judge ended names the bead and the arrow, by the arrow's
+        // key in the directory.
+        let ended = RecalledBead {
+            via: RecallVia::Match {
+                rank: 1.0,
+                by: MatchedBy::Words,
+                distance: None,
+            },
+            current: false,
+            ended_by: Some(BeadId(uuid::Uuid::nil())),
+            ended_with: Some(Arrow::from_name("repl").unwrap()),
+            ..bead
+        };
+        let value = serde_json::to_value(&ended).unwrap();
+        assert_eq!(value["via"], "match");
+        assert_eq!(value["current"], false);
+        assert_eq!(value["ended_with"], "repl");
+        let back: RecalledBead = serde_json::from_value(value).unwrap();
+        assert_eq!(back, ended);
     }
 
     #[test]

@@ -159,6 +159,13 @@ operator's, never the engine's: no code here finds, ranks or proposes one.
 - A bead is current while no `repl` or `withdraws` edge points at it and
   its source has sent no later version of its event. Nothing else ends it:
   a contradiction keeps both statements current.
+- What a judge said is a reading, made without the question a caller
+  asks, and recall gives it beside the text and never instead of it. A
+  match a judge's arrow ended is returned where it ranks, marked with the
+  bead and the arrow that ended it, and the end of its chain follows it.
+  No arrow takes a match out of an answer or gives its place to another:
+  every match an answer would hold with no judge, it holds with one. Only
+  a source's own revision takes a match out.
 - A source's revision is not a relationship. When an event names another
   as what it revises, or is a version of an editable record, the source
   has said the earlier version is replaced, and the engine acts on that:

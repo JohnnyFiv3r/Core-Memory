@@ -190,9 +190,10 @@ enum Command {
     },
     /// Find what is stored that holds some words, and what a judge said of
     /// how it relates. Prints one JSON answer: the matches, best first, with
-    /// their text verbatim; for a match that was replaced or withdrawn,
-    /// what now stands in its place; the beads the judge's arrows lead to;
-    /// and the arrows between them.
+    /// their text verbatim; after a match a judge read as replaced or
+    /// withdrawn, what the judge said now stands in its place; the beads
+    /// the judge's arrows lead to; and the arrows between them. What a
+    /// judge said is a reading to weigh against the text.
     Recall {
         /// The words to look for, or a question in plain language. Put
         /// `--` before a query that starts with `-`.
@@ -208,15 +209,16 @@ enum Command {
         /// Only this scope. Repeat it for more. Without it, every scope.
         #[arg(long = "scope", allow_hyphen_values = true)]
         scopes: Vec<String>,
-        /// Most matches, from 1 to 50. One that is no longer current gives
-        /// its place to what replaced it, or to the next match
+        /// Most matches, from 1 to 50. One whose source sent a later
+        /// version gives its place to that version, or to the next match
         #[arg(long, default_value_t = RECALL_DEFAULT_LIMIT)]
         limit: u32,
         /// Steps to take along the judge's arrows from each match, from 0
         /// to 2.
         #[arg(long, default_value_t = RECALL_DEFAULT_FOLLOW)]
         follow: u32,
-        /// Also return matches that are no longer current, marked so.
+        /// Also return matches whose source sent a later version of
+        /// them, marked so. One a judge ended is returned either way.
         #[arg(long)]
         include_ended: bool,
         /// Search one way only: `words`, which sends the query nowhere, or
@@ -1846,7 +1848,7 @@ fn check(config_path: &Path) -> Result<ExitCode, Stop> {
             "model": binding.model,
             "destination": binding.destination().map_err(|e| e.to_string())?,
             // The header each call carries its ID under, or null: its calls
-            // carry none and can never be accounted for afterwards.
+            // carry none, and one that never says how it ended stays open.
             "request_id_header": binding.request_id_header,
         }))?;
     }

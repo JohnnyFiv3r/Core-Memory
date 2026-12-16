@@ -992,14 +992,19 @@ fn recall_says_what_waits_for_its_check() {
     );
 
     // The check is made and agrees. The arrow is written, and the answer
-    // is what it is for any ended bead: nothing waits.
+    // is what it is for any bead a judge ended: the earlier statement is
+    // returned as ended, the later one follows it, and nothing waits.
     w.clock.advance_millis(61 * 60_000);
     assert_eq!(handled(round(&mut w, &transport)).chains, 1);
     let answer = recalled(&mut w, "Thursday", 1, None);
     assert_eq!(
         recalled_as(&answer),
-        [(friday(), "successor".into(), true, vec![])]
+        [
+            (thursday(), "match".into(), false, vec![]),
+            (friday(), "successor".into(), true, vec![]),
+        ]
     );
+    assert_eq!(answer.arrows.len(), 1);
 }
 
 #[test]
@@ -6665,19 +6670,13 @@ fn version_8_adds_nominations_and_changes_nothing_else_a_host_sees() {
 #[test]
 fn the_engine_role_reads_a_named_pair_and_the_tables_keep_what_was_asked() {
     use core_memory_core::store::{NominatedCheck, NominatedState, Nomination};
+    use core_memory_store_postgres::testing::TestRole;
 
     let w = judging("max_new_beads = 1\nmax_window_beads = 1\nmax_conflict_beads = 0");
-    let role = unique_name("cm_t_pair_engine");
+    let mut role = TestRole::new(&w.db, "pair_engine");
+    role.grant("GRANT core_memory_engine TO {role}");
+    let url = role.url.clone();
     let mut admin = w.db.connect();
-    admin
-        .batch_execute(&format!(
-            "CREATE ROLE {role} LOGIN PASSWORD 'synthetic';
-             GRANT core_memory_engine TO {role};"
-        ))
-        .unwrap();
-    let (scheme, rest) = w.db.url.split_once("://").unwrap();
-    let (_, host) = rest.split_once('@').unwrap();
-    let url = format!("{scheme}://{role}:synthetic@{host}");
     let mut store = PostgresStore::new(&ConnectConfig::new(url.clone())).unwrap();
     let mut beads = Vec::new();
     for (id, minutes, text) in [("1", 0, THURSDAY), ("2", 5, LUNCH), ("3", 9, FRIDAY)] {
@@ -7820,6 +7819,7 @@ fn a_finding_waits_for_a_result_being_written_and_what_follows_from_the_two_is_f
 #[test]
 fn a_call_that_carried_no_id_stays_unresolved_and_a_belief_is_not_evidence() {
     use core_memory_core::error::StoreError;
+    use core_memory_core::store::CallResult;
 
     // A binding that names no header, as every binding was before schema
     // version 9: nothing leaves the engine that could find a call again.
@@ -7829,7 +7829,7 @@ fn a_call_that_carried_no_id_stays_unresolved_and_a_belief_is_not_evidence() {
     let lease_ms = lease_of(&w);
     let first = bead(&mut w, &said("1", 0, THURSDAY));
     let second = bead(&mut w, &said("2", 9, FRIDAY));
-    let responder = Responder::new([Act::DieAfterReceipt]);
+    let responder = Responder::new([Act::DieAfterReceipt, Act::Reply(Box::new(nothing))]);
     dies(|| {
         nominate(&mut w, &responder, "r-1", second, first);
     });
@@ -7857,6 +7857,29 @@ fn a_call_that_carried_no_id_stays_unresolved_and_a_belief_is_not_evidence() {
             );
         }
     }
+
+    // A call that said how it ended is not such a call. Nothing is owed
+    // for it, and that is the answer whether or not it carried an ID: it
+    // is never told apart from an open one by what it happened to carry.
+    let answered = nominate(&mut w, &responder, "r-2", second, first).calls[0];
+    let known = outcome(&mut w, answered);
+    assert_eq!(
+        (known.request_id_header.as_deref(), known.effective),
+        (None, Effective::Ended(CallResult::Accepted))
+    );
+    for finding in [Finding::NotProcessed, Finding::Processed] {
+        assert_eq!(
+            w.store
+                .resolve_call(&evidence(&known, finding, "gateway-log:0002"))
+                .unwrap(),
+            Resolution::OutcomeKnown
+        );
+    }
+    assert_eq!(open_calls(&mut w), open);
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.call_resolutions"),
+        0
+    );
 
     // What an operator believes, what a clock shows, and a sentence where
     // a reference belongs are not evidence of anything, for any call.
@@ -8022,6 +8045,89 @@ fn a_call_that_is_being_made_takes_no_finding_until_its_lease_has_run_out() {
 }
 
 #[test]
+fn a_call_with_no_id_takes_no_finding_while_it_is_being_made_and_may_still_finish() {
+    use core_memory_core::store::CallResult;
+
+    // A binding that names no header, and a call through it that is being
+    // made: its worker holds a lease that has not run out.
+    let config = judge_config("second_read = false\n", "");
+    let mut w = World::with_config(&config);
+    allow(&w, "acme");
+    let reader = w.engine.judge().unwrap().reader_ref.clone();
+    bead(&mut w, &said("w", 0, "Said first."));
+    handled(round(&mut w, &FnTransport(nothing)));
+    bead(&mut w, &said("x", 10, "X was said at ten past."));
+    let really: i64 = w.count("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint");
+    w.clock.advance_millis(really - common::T0);
+    let now = w.clock.now();
+    let wanted = JudgeClaim {
+        lease_until: now.plus_millis(600_000),
+        ..claim(&w, 4)
+    };
+    let batch = w.store.claim_judgment(&wanted).unwrap().unwrap();
+    let JudgeWork::Window(leased) = &batch.work else {
+        panic!("not a window read");
+    };
+    let new: Vec<BeadId> = leased.iter().map(|leased| leased.bead_id).collect();
+    let mut request = permit_request(now, &reader, &new, &some_cost);
+    request.lease = wanted.lease_until;
+    let JudgePermit::Granted { call_id, .. } = w.store.permit_judgment(&request).unwrap() else {
+        panic!("not permitted");
+    };
+
+    // No finding can be recorded for it, and that is the answer now as it
+    // will be later: it is not told to ask again, as a call that carried
+    // its ID is.
+    let during = outcome(&mut w, call_id);
+    assert_eq!(
+        (during.request_id_header.as_deref(), during.effective),
+        (None, Effective::InFlight)
+    );
+    for finding in [Finding::NotProcessed, Finding::Processed] {
+        assert_eq!(
+            w.store
+                .resolve_call(&evidence(&during, finding, "gateway-log:0001"))
+                .unwrap(),
+            Resolution::NoRequestId
+        );
+    }
+    assert_eq!(open_calls(&mut w), std::slice::from_ref(&during));
+
+    // That answer says nothing of whether the call is over. Its worker
+    // finishes after all, and the call has said how it ended: the same
+    // receipt, nothing found and nothing sent again.
+    w.db.connect()
+        .execute(
+            "INSERT INTO core_memory.outbound_results (call_id, result, finished_at)
+             VALUES ($1, 'accepted', clock_timestamp())",
+            &[&call_id.0],
+        )
+        .unwrap();
+    let after = outcome(&mut w, call_id);
+    assert_eq!(after.effective, Effective::Ended(CallResult::Accepted));
+    assert_eq!(
+        (after.call_id, after.seq, after.reserved_tokens),
+        (during.call_id, during.seq, during.reserved_tokens)
+    );
+    for finding in [Finding::NotProcessed, Finding::Processed] {
+        assert_eq!(
+            w.store
+                .resolve_call(&evidence(&after, finding, "gateway-log:0001"))
+                .unwrap(),
+            Resolution::OutcomeKnown
+        );
+    }
+    assert!(open_calls(&mut w).is_empty());
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.call_resolutions"),
+        0
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.outbound_calls"),
+        1
+    );
+}
+#[test]
 fn a_call_found_not_processed_still_counts_against_the_days_budget() {
     use core_memory_core::store::NominatedState;
 
@@ -8143,6 +8249,7 @@ fn a_finding_about_a_read_of_the_queues_changes_nothing_of_the_work_it_was_for()
 #[test]
 fn only_a_governor_says_what_became_of_a_call_and_nobody_changes_what_was_said() {
     use core_memory_core::error::StoreError;
+    use core_memory_store_postgres::testing::TestRole;
 
     let (mut w, config) = accountable("", "");
     let lease_ms = lease_of(&w);
@@ -8166,21 +8273,13 @@ fn only_a_governor_says_what_became_of_a_call_and_nobody_changes_what_was_said()
     assert_eq!(open.len(), 2);
 
     let mut admin = w.db.connect();
-    let login = |admin: &mut postgres::Client, name: &str, of: &str| -> String {
-        let role = unique_name(name);
-        admin
-            .batch_execute(&format!(
-                "CREATE ROLE {role} LOGIN PASSWORD 'synthetic'; GRANT {of} TO {role};"
-            ))
-            .unwrap();
-        let (scheme, rest) = w.db.url.split_once("://").unwrap();
-        let (_, host) = rest.split_once('@').unwrap();
-        format!("{scheme}://{role}:synthetic@{host}")
-    };
-    let engine_url = login(&mut admin, "cm_t_call_engine", "core_memory_engine");
-    let governor_url = login(&mut admin, "cm_t_call_governor", "core_memory_governor");
+    let mut engine_role = TestRole::new(&w.db, "call_engine");
+    engine_role.grant("GRANT core_memory_engine TO {role}");
+    let mut governor_role = TestRole::new(&w.db, "call_governor");
+    governor_role.grant("GRANT core_memory_governor TO {role}");
+    let engine_url = engine_role.url.clone();
     let mut engine = PostgresStore::new(&ConnectConfig::new(engine_url.clone())).unwrap();
-    let mut governor = PostgresStore::new(&ConnectConfig::new(governor_url)).unwrap();
+    let mut governor = PostgresStore::new(&ConnectConfig::new(governor_role.url.clone())).unwrap();
     let said_of = evidence(&open[0], Finding::Processed, "gateway-log:0001");
 
     // The engine's role reads what became of a call. It cannot say.

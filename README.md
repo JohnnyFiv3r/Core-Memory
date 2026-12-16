@@ -39,7 +39,7 @@ Install the command. Each wheel carries the compiled engine for Linux or macOS, 
 
 ```bash
 uv tool install core-memory     # or: pipx install core-memory
-core-memory --version           # core-memory 2.8.0
+core-memory --version           # core-memory 2.9.0
 ```
 
 Start PostgreSQL 15 or newer:
@@ -155,7 +155,7 @@ Core Memory keeps its writes deterministic and puts every model call behind a ga
 
 **Judge:** With a judge configured, each new memory is shown beside the memories nearest it in time, however long ago they were, from every scope of the workspace that allows it, and beside the ones its source names as what it replies to, belongs under or is a revision of, however long ago they were. The judge says what each new memory is related to, with every arrow that holds, and of which memories it cannot tell. A memory stays current until a later statement replaces or withdraws it. Such a chain never branches, and a contradiction ends neither side. Finding related pairs across the whole store, beyond what the judge reads in time order, is a host's work and not the engine's: memoriesQL does it.
 
-**Recall:** Recall uses PostgreSQL's full-text search over the stored text and makes no model call. A match that was replaced is answered by its successor. Disputed statements are marked, and the judge's arrows are followed up to two steps.
+**Recall:** Recall uses PostgreSQL's full-text search over the stored text and makes no model call. A version its source replaced is answered by the version in force. A match a judge read as replaced is returned as any match is, marked, with what the judge said replaced it: an arrow is a reading to weigh against the text, and takes nothing out of an answer. Disputed statements are marked, and the judge's arrows are followed up to two steps.
 
 **Erase:** Erasing removes a message's text and everything derived from it in one transaction. The message's ID stays as a tombstone, so links to it never dangle and the same message is refused if it is offered again.
 
@@ -270,7 +270,9 @@ This is the real answer for the Quick Start's events. The IDs are the ones the e
 
 With a judge configured, the answer carries what the judge said:
 - `arrows` lists the judge's arrows between the beads returned.
-- A match that a later statement replaced is answered by that statement.
+- A match the judge read as replaced by a later statement comes marked
+  `current: false`, followed by that statement. Both texts are there to
+  weigh the judge's reading against.
 - `disputed` marks a statement that another current statement contradicts.
 - `proposed` marks a statement a later one may have replaced, withdrawn or
   contradicted, until the judge's later check confirms it or drops it.

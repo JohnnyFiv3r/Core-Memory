@@ -39,7 +39,7 @@ core-memory read run
 core-memory read checks
 core-memory read run
 core-memory recall billing page
-core-memory recall launch --include-ended
+core-memory recall launch
 core-memory recall sales demo
 ```
 
@@ -50,10 +50,12 @@ Run on 2026-11-21 with `core-memory` 2.0.1:
 - **The correction replaces the plan.** The judge said message 3 replaces
   message 1 (`repl`). The engine held that arrow until a second read, made
   without the first answer, gave it again. Only then was it written.
-- **Recall answers with what holds now.** `recall billing page` matches
-  only message 1, so it answers with message 3, marked as its successor.
-  `recall launch --include-ended` returns message 1 as well, with
-  `current: false`.
+- **Recall gives both statements and the judge's reading.** `recall
+  billing page` matches only message 1. It is returned marked
+  `current: false`, with message 3 as `ended_by` and `repl` as
+  `ended_with`, and message 3 follows it, marked as its successor. The
+  judge's reading is there to weigh against the two texts. (Through 2.9,
+  message 1 was left out unless `--include-ended` was given.)
 - **A hedge is not a replacement.** The judge read message 5 as
   contradicting message 4 (`!contradicts`), not replacing it. Both stay
   current, and both are marked `disputed`. An answer built on them should

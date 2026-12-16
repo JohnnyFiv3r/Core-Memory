@@ -581,9 +581,8 @@ each one it applies and refuses a database whose history differs.
 2.0.0 released migrations 1 and 2, 2.1.0 migration 3, 2.2.0 migration 4 and
 2.3.0 migration 5, and they no longer change. 2.4.0 and 2.5.0 added none,
 and 2.6.0 released migrations 6 and 7. 2.6.1, 2.6.2 and 2.7.0 added none,
-and 2.8.0 released migration 8. Migration 9 is not released yet and may
-still change. A database created by a build from before 2.0.0 must be
-recreated, not migrated.
+2.8.0 released migration 8 and 2.9.0 migration 9. A database created by a
+build from before 2.0.0 must be recreated, not migrated.
 
 Migration 9 adds `call_resolutions`, the view `call_outcomes` and the
 governance function `resolve_call` (see
@@ -957,9 +956,20 @@ It answers with one word:
 | `conflicts` | Something else is recorded for the call. It stands. |
 | `unknown_call` | The workspace has no call with that ID. |
 | `not_this_call` | The receipt's purpose, binding revision, destination or attempt is not what was said. Evidence about a repair, a check or a call through another binding is not taken for this one. |
-| `no_request_id` | The call carried no ID. |
-| `in_flight` | No result yet, and the lease the call's work was held under has not run out: it is being made. |
-| `outcome_known` | The call has a result that says what happened. |
+| `outcome_known` | The call has a result that says what happened. Nothing is owed for it, whether or not it carried an ID. |
+| `no_request_id` | The call has not said how it ended, and it carried no ID. No record can be known to be of it, so no finding is taken, now or later. |
+| `in_flight` | The call carried its ID, has no result yet, and the lease its work was held under has not run out: it is being made. |
+
+The last three are asked in that order, so each means one thing. A call
+that said how it ended is never answered as one nobody can account for.
+`no_request_id` comes before `in_flight` because asking again later would
+not get a finding taken. It says what can be recorded from outside, and
+nothing of whether the call is over: a call with no result may still
+record its own, while its lease runs or after it, and is then answered
+`outcome_known`. `effective` says where an open call stands: `in_flight`
+while its worker may yet be heard from within its lease, `unresolved`
+once that has run out. A host that lets an owner set an open call aside
+reads `effective` for that, never this answer.
 
 The engine checks that the evidence is bound to the right permit and that
 the call's outcome is open. It cannot check what a provider's record
@@ -986,6 +996,15 @@ The original is never overwritten: `result` and the token counts are what
 the engine recorded, a count the provider never gave is null and not
 zero, and a refused call whose usage is unknown is still `refused`, not
 an unanswered call.
+
+A call with a result that says what happened is closed, whatever the
+result. A check that was declined is one: `refused`, its token counts
+null, what it reserved still counted, and the check it was making set
+aside (`work_failed`). `core-memory call open` does not list it, and a
+finding for it is answered `outcome_known`. It is read by its ID with
+`core-memory call show`, or from the view, which holds every call. What
+is set aside is the queue's to put back, as before, and is no part of
+what became of the call.
 
 **A resolution is a statement about a call and changes nothing else.**
 The call's reservation stays counted against the day's budget, whatever
@@ -2136,16 +2155,61 @@ can be made again from the text.
 ### What is current
 
 A match that a `repl` or `withdraws` arrow points at is no longer current,
-and neither is one whose source has sent a later version of its event.
-Unless the caller asks for such matches, it is not returned, and the
-current end of its chain is returned in its place, marked as the successor
-of the match. A chain never branches, so it has one end. A step of it is a
-judge's arrow or a source's revision, and one chain may hold both. When
-that end was erased, or is in a scope the caller may not read, nothing is
-returned in the match's place: what an erased statement replaced does not
-become current again. Asked for, an ended match is returned marked
-`current: false`, with the bead that ended it when the caller may read
-that bead, and `revised: true` when its source replaced it.
+and neither is one whose source has sent a later version of its event. The
+two are answered differently, because they are said on different
+authority.
+
+A match whose source replaced it is not returned unless the caller asks
+for such matches, and the current end of its chain is returned in its
+place, marked as the successor of the match. The source said the earlier
+version is over, in the event's own fields, and no reading is involved.
+
+A match a judge's arrow ended is returned where it ranks, marked
+`current: false`, with the bead whose arrow ended it and that arrow
+(`ended_by`, `ended_with`) when the caller may read that bead. The current
+end of its chain follows it, marked as its successor.
+[What a judge's arrow is worth](#what-a-judges-arrow-is-worth) says why.
+A match that both hold of goes by its source: it gives its place away, and
+asked for, it comes marked with both.
+
+A chain never branches, so it has one end. A step of it is a judge's arrow
+or a source's revision, and one chain may hold both. When that end was
+erased, or is in a scope the caller may not read, nothing is returned for
+it: what an erased statement replaced does not become current again.
+Asked for with `include_ended`, a match its source replaced is returned
+marked `current: false` and `revised: true`, with the bead that stands in
+its place when the caller may read that bead.
+
+### What a judge's arrow is worth
+
+An arrow is a judge's reading of two statements, made when the later one
+was stored. The judge has the two texts and what lay near them. It does
+not have the question a caller will ask, and that can decide what the two
+are to each other: two priorities pull apart only when the options in
+front of someone force a choice between them, and a correction of one
+part of a statement leaves the rest of it standing for every question
+about the rest. A check by a second read lowers how often a reading is
+wrong. It cannot give the judge the question.
+
+So the engine acts on a source's statement and reports a judge's. In an
+answer:
+
+- an arrow adds: the bead it leads to, and the arrow;
+- an arrow takes no match out, and gives no match's place to another:
+  every match an answer would hold with no judge, it holds with one;
+- what a judge ended says so, by which bead and with which arrow, and its
+  text is there beside the text of what the judge said replaced it.
+
+Whoever answers from recall has the question, and decides with it.
+Through 2.9 a match a judge ended was left out of an answer unless the
+caller asked for it. A caller then had only the later statement and the
+judge's word, and a wrong ending could not be seen from the answer.
+
+The engine's own bookkeeping still goes by the arrows as written, because
+it has to settle on one account to stay consistent: `current` in an
+answer and in `bead_state`, a chain's one end, which disputes are open,
+and what a later judge is shown as no longer current. None of that
+removes text from an answer.
 
 A bead is `disputed` while a `!contradicts` arrow joins it to another bead
 and both are current. A contradiction ends neither.
@@ -2251,17 +2315,22 @@ seconds; the engine answers `busy` while a migration runs.
 ### Places in an answer
 
 A recall reads each search 2,000 matches deep, and fills the first `limit`
-places from them. A match that is no longer current takes no place unless
-the caller asked for such matches. What now stands in its place takes it,
-and where that is already in the answer, or is gone, the place goes to the
-next match. So an object with many replaced versions, or a statement
-replaced many times, takes one place and not the whole answer: three
-hundred versions of one record that all match better than anything else
-leave nine places of ten to other things.
+places from them. A match its source replaced takes no place unless the
+caller asked for such matches. What now stands in its place takes it, and
+where that is already in the answer, or is gone, the place goes to the
+next match. So an object with many replaced versions takes one place and
+not the whole answer: three hundred versions of one record that all match
+better than anything else leave nine places of ten to other things.
 
-Asked for with `include_ended`, a match that is no longer current takes a
-place as any other, the matches are the first `limit`, and what stands in
-the place of each follows it.
+A match a judge ended takes its own place, and the end of its chain
+follows it and takes none. An answer of `limit` places may so hold up to
+`limit` beads more, one for each match. A statement a judge read as
+replaced several times over takes a place for each of its statements that
+matches, as it would with no judge.
+
+Asked for with `include_ended`, a match its source replaced takes a place
+as any other, the matches are the first `limit`, and what stands in the
+place of each follows it.
 
 Each bead of a chain is read once in making an answer, however many
 matches lead through it. A match on the oldest version of a record with
@@ -2271,8 +2340,8 @@ force, which took under a second.
 Whether a bead is current, and whether it is disputed, is said whatever
 scope the bead that ended or disputes it belongs to: an answer that left
 it out would present a statement as current when the judge said it is not.
-That other bead, its ID and the arrow are shown only to a caller that may
-recall from its scope.
+That other bead, its ID and the arrow, `ended_with` included, are shown
+only to a caller that may recall from its scope.
 
 ### Following arrows
 
@@ -2289,18 +2358,20 @@ answer.
   its other side and no further. Nearness is not completed through it.
 - A bead in a scope the caller may not read is neither returned nor passed
   through, and no arrow to it is shown.
-- A match left out because it was ended is not brought back this way, and
-  nothing is reached through it.
+- A match left out because its source replaced it is not brought back
+  this way, and nothing is reached through it. A match a judge ended is in
+  the answer, and arrows are followed from it as from any match.
 
 ### What an answer holds
 
 Each bead comes with its kind, its event's ID and key, who the source said
 produced the event, its time, how it came into the answer (`match`,
 `successor` or `linked`), for a match which search found it and how near
-it is, whether it is current and disputed, what waits for its check
-(`proposed`: an ending or a dispute a first read gave and no check has
-confirmed, with the later bead it came from), the type the latest read of
-its chunk gave, and its text verbatim, chunk by chunk: one chunk for a
+it is, whether it is current and disputed, what ended it and whether a
+judge's arrow or its source did, what waits for its check (`proposed`: an
+ending or a dispute a first read gave and no check has confirmed, with the
+later bead it came from), the type the latest read of its chunk gave, and
+its text verbatim, chunk by chunk: one chunk for a
 message's bead, every chunk of a tool call. Nothing a model wrote stands in
 for the text. An answer carries
 at most 1 MiB of text, given to the beads in the answer's order; a bead
