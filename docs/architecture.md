@@ -1239,7 +1239,7 @@ through it.
 | `repl` replaces | `repl-by` | leadsto | a later statement on the very matter replaces the earlier: a changed date, a corrected figure, a reversed decision | SSTorytime |
 | `withdraws` | `withdrawn-by` | leadsto | a later statement takes the earlier back and puts nothing in its place | engine |
 | `has-pt` has a part | `pt-of` | contains | one is a whole, a plan, a list, a meeting, and the other one of its items | SSTorytime |
-| `same-memory` | | contains | the two are pieces of one message or document, or of one account its author runs on | engine |
+| `same-memory` | | contains | the two are pieces of one message or document, or of one account its author runs on at one sitting | engine |
 | `consists` consists of | `mkpt` | contains | not given by a judge: a group bead's edge to each member | SSTorytime |
 | `note` note/remark | `isnotefor` | express | one is a note or remark about the other | SSTorytime |
 | `e.g.` has example | `ex` | express | one is an example of what the other says | SSTorytime |
@@ -1562,8 +1562,10 @@ be said together, or if what it says would break a rule of the store:
   withdrawn;
 - a bead is ended twice, a statement ends more than two beads or both
   replaces and withdraws, or statements end each other in a circle;
-- its `same-memory` answers would make two recorded groups one, or join
-  two beads of which it says it cannot tell;
+- its `same-memory` answers would make two recorded groups one, join
+  two beads of which it says it cannot tell, name two beads of
+  different events that were written more than a day apart, or join two
+  such through others, unless one recorded group already holds both;
 - a name link joins beads that were not compared, or a tool call, which
   has no text to copy a name from.
 
@@ -1589,8 +1591,44 @@ beads that belong to none, and that was half of the fault. Several new
 beads of one account, read in one call and joined each to the one before,
 were still rejected on a host's judge and asked again, with a second call
 that listed every two of them. Revision 8 treats both alike. The one
-refusal left is of two groups that are already recorded: a bead belongs
+refusal left was of two groups that are already recorded: a bead belongs
 to one group, so two are never made one.
+
+**One memory is one telling.** A group is for what was said once and
+reached the store in pieces: the chunks of a long message, or an account
+its author ran on across several messages at one sitting. It is not for a
+matter someone comes back to. What a person says of their search for a
+flat on Tuesday and again on Thursday are two memories, and the second
+takes the arrow that says how it relates to the first: it reports on it,
+changes it, or ends it. A reply that only joins them records none of that.
+The two read as parts of one account, with no order between them, and
+where the later one ends the earlier, nothing is ended: the earlier one
+stays current until an arrow says otherwise.
+
+The instructions said "one account that its author runs on across
+messages", and judges read that widely. In our own hard cases a cheaper
+judge made one memory of three messages about a knee over six days, where
+the last ends the first. On conversations no one here had read, a judge
+made one memory of statements from several conversations, weeks apart,
+and two different matters with them. So the instructions now say "at one
+sitting" (rubric revision 14), and the validator holds a reply to it
+(judge validator revision 9): `same-memory` between two beads written
+more than a day apart is refused, and the repair is told to give the
+arrow instead. So is a reply that would make one memory of two such
+without naming them together, by joining them through others. A group
+already recorded is no exception: a bead joins it only within a day of
+every member of it the read was shown. Chunks of one event are one memory
+whatever their times.
+
+A day is a wide margin and meant as one. In every store measured, the
+longest pause between one member of a group and the next was under an
+hour or over a day, with none between. A group already recorded keeps its
+members, whatever an earlier read made of them: nothing stored is
+rewritten, and two beads one group already holds are not held to the day.
+A reply is held for what it adds. So three statements a day and a half
+from end to end are not one memory, whether one read took all three or a
+later read took the last of them. A member of a group that lies further
+back than the read was shown cannot be measured against.
 
 A name is looked for in its bead's text as a reader's quote is in a
 chunk's, loosely and by the same rules (judge validator revision 4), and
