@@ -1018,14 +1018,19 @@ fn recall_says_what_waits_for_its_check() {
     );
 
     // The check is made and agrees. The arrow is written, and the answer
-    // is what it is for any ended bead: nothing waits.
+    // is what it is for any bead a judge ended: the earlier statement is
+    // returned as ended, the later one follows it, and nothing waits.
     w.clock.advance_millis(61 * 60_000);
     assert_eq!(handled(round(&mut w, &transport)).chains, 1);
     let answer = recalled(&mut w, "Thursday", 1, None);
     assert_eq!(
         recalled_as(&answer),
-        [(friday(), "successor".into(), true, vec![])]
+        [
+            (thursday(), "match".into(), false, vec![]),
+            (friday(), "successor".into(), true, vec![]),
+        ]
     );
+    assert_eq!(answer.arrows.len(), 1);
 }
 
 #[test]

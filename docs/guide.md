@@ -1118,17 +1118,26 @@ bead's event key, and what a judge said of it:
   declared (`id`, `kind` and, where given, `role`), so a user's words can
   be told from an assistant's. An event whose source named no one has no
   `actor`.
-- **What is current.** A match that a later statement replaced or withdrew
-  is answered by that later statement, marked as its successor. So is a
-  match whose source has sent a later version of it: see
+- **What a judge ended.** A match that a judge read as replaced or
+  withdrawn by a later statement is returned where it ranks, marked
+  `current: false`, with `ended_by`, the later statement, and
+  `ended_with`, the arrow (`repl` or `withdraws`). The statement at the
+  end of its chain follows it, marked as its successor, and the arrow
+  that ended it is in `arrows` whenever the statement it runs from is in
+  the answer. Nothing has to be asked for, and no arrow takes a match out
+  of an answer: see
+  [What a judge's arrow is worth](#what-a-judges-arrow-is-worth).
+- **What a source replaced.** A match whose source has sent a later
+  version of it is answered by that version, marked as its successor: see
   [Versions of one thing](#versions-of-one-thing). Ask with
-  `include_ended` to see the old one too, marked `current: false`, and
-  `revised: true` where its source replaced it.
-- **Places.** `limit` is how many places the answer has. A match that is
-  no longer current gives its place to what stands in for it, or to the
-  next match where that is already in the answer, so replaced versions do
-  not crowd out other things. With `include_ended` they take places as any
-  match does.
+  `include_ended` to see the old one too, marked `current: false` and
+  `revised: true`.
+- **Places.** `limit` is how many places the answer has. A match its
+  source replaced gives its place to the version in force, or to the next
+  match where that is already in the answer, so replaced versions do not
+  crowd out other things. With `include_ended` they take places as any
+  match does. What follows a match a judge ended takes no place, so
+  every match an answer would hold with no judge, it holds with one.
 - **Disputes.** A bead is `disputed` while the judge says another current
   statement contradicts it.
 - **What waits for its check.** An ending or a dispute is confirmed some
@@ -1150,6 +1159,37 @@ its text, marked `text_omitted`.
 
 Recall reads paused and revoked scopes too: they stop capture, not reading.
 Erasing a message removes it from recall in the same transaction.
+
+### What a judge's arrow is worth
+
+An arrow is a reading, not a fact. A judge reads two statements when the
+later one is stored, and writes what it takes them to be to each other. It
+does not know what will be asked later, and that can decide the matter:
+two priorities pull apart only when the options in front of someone force
+a choice between them.
+
+So recall gives what a judge said beside the text and never instead of it.
+An arrow adds to an answer: the statement it leads to, and the arrow
+itself. It takes no match out and moves none.
+
+A host that answers from recall should read the text of both statements
+and decide with the question in front of it:
+
+- **An arrow is a pointer first.** It says two statements bear on one
+  matter, and brings the second to be read with the first. That is what
+  it is for.
+- **What follows from it is the host's to say.** `current: false` with
+  `ended_with` means a judge read the earlier statement as over. Where the
+  later one says so, or gives a new value for the same fact, it is. Where
+  it says something else about the same matter (another preference, a
+  limit, a correction of one part), both may still hold.
+- **A source's own revision is a fact.** `revised: true` means the source
+  sent a later version of the same thing, in the event's own fields. No
+  model read it, and the later version is the one to go by.
+
+The read views say the same things in the same words: `bead_state` gives
+`ended_by` and `ended_with` for a judge's arrow, and `revised_beads` what
+a source replaced.
 
 ### Searching for IDs
 
