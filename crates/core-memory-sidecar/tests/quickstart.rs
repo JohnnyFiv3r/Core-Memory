@@ -2519,6 +2519,100 @@ fn a_pair_an_operator_names_is_read_by_the_command_and_answered_from_what_is_sto
 }
 
 #[test]
+fn the_command_sends_a_named_pair_and_no_other_memory_in_its_read_or_its_check() {
+    const DECISION: &str = "Billing migration: we're going with the phased cutover.";
+    const GARDEN: &str = "The tomatoes need staking before the weekend.";
+    const CHANGE: &str = "Change of plan: big bang cutover on November 3 after all.";
+    const FERRY: &str = "The morning ferry now leaves at seven.";
+
+    let model = StandIn::start();
+    let q = Quickstart::ready();
+    // Four messages stored while no judge is configured: a decision,
+    // something unrelated, what changes the decision, and something
+    // unrelated that follows it.
+    let said = |id: &str, at: &str, text: &str| {
+        format!(
+            r#"{{"scope":"acme","source_ns":"slack/T01","external_id":"{id}","profile_id":"core.chat_transcript","occurred_at":{{"at":"{at}","precision":"second"}},"media_type":"text/plain","content":{{"text":"{text}"}},"parser_contract_version":"slack-export/1"}}"#
+        )
+    };
+    std::fs::write(
+        q.dir.path().join("four.jsonl"),
+        [
+            said("C1/1", "2026-10-20T15:00:00Z", DECISION),
+            said("C1/2", "2026-10-22T12:00:00Z", GARDEN),
+            said("C1/3", "2026-10-25T10:00:00Z", CHANGE),
+            said("C1/4", "2026-10-25T10:05:00Z", FERRY),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    q.ok(&["ingest", "--input", "four.jsonl"]);
+    // A judge with the settings a config that names none has: a check of
+    // its own is shown up to twenty-four memories that followed.
+    q.configure(&format!(
+        "\n[judge]\nbinding = \"local\"\n{}",
+        model.binding()
+    ));
+    q.ok(&["scope", "allow", "acme", "--binding", "local"]);
+    let records = q.ok(&["export"]);
+    let bead = |holds: &str| -> String {
+        of_kind(&records, "chunk")
+            .iter()
+            .find(|chunk| chunk["text"].as_str().unwrap().contains(holds))
+            .unwrap_or_else(|| panic!("no chunk holds {holds}"))["chunk_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (decision, change) = (bead("phased cutover"), bead("Change of plan"));
+
+    let output = q.run(&[
+        "read",
+        "pair",
+        "--workspace",
+        "demo",
+        "--request",
+        "review-1",
+        &change,
+        &decision,
+    ]);
+    let printed = lines(&output);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let line = &printed[0];
+    assert_eq!(
+        (&line["state"], &line["check"]["state"]),
+        (&json!("judged"), &json!("made"))
+    );
+    assert_eq!(line["sent"].as_array().unwrap().len(), 2);
+
+    // What left the engine: two requests, the read and its check, and
+    // each holds the two memories that were named and neither of the
+    // others.
+    let sent = model.requests();
+    assert_eq!(sent.len(), 2);
+    for request in &sent {
+        let body = request.to_string();
+        for named in [DECISION, CHANGE] {
+            assert!(body.contains(named), "{named} was not sent");
+        }
+        for other in [GARDEN, FERRY] {
+            assert!(!body.contains(other), "{other} was sent");
+        }
+    }
+    let after = q.ok(&["export"]);
+    let edges = of_kind(&after, "edge");
+    assert_eq!(edges.len(), 1);
+    assert_eq!(
+        (
+            &edges[0]["arrow"],
+            &edges[0]["from_bead"],
+            &edges[0]["to_bead"]
+        ),
+        (&json!("repl"), &json!(change), &json!(decision))
+    );
+}
+
+#[test]
 fn what_was_stored_before_a_judge_is_queued_for_it_when_asked() {
     let model = StandIn::start();
     let q = Quickstart::ready();

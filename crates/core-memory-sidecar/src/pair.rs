@@ -122,11 +122,13 @@ fn check(check: &NominatedCheck) -> Value {
             source,
             set_aside,
             problem,
+            shared,
         } => json!({
             "state": "pending",
             "source": source,
             "set_aside": set_aside,
             "problem": problem,
+            "shared": shared,
         }),
         NominatedCheck::Made { call_id } => json!({"state": "made", "call_id": call_id}),
         NominatedCheck::Dropped => json!({"state": "dropped"}),
@@ -210,6 +212,7 @@ mod tests {
                     source: bead(2),
                     set_aside: false,
                     problem: Some("no_consent".to_string()),
+                    shared: false,
                 },
             )),
             ..PairRound::default()
@@ -244,6 +247,7 @@ mod tests {
                 "source": "00000000-0000-0000-0000-000000000002",
                 "set_aside": false,
                 "problem": "no_consent",
+                "shared": false,
             })
         );
         assert_eq!(line["effects"], json!({"edges": [], "name_links": 0}));

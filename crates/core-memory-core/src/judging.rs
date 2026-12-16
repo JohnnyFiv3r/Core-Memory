@@ -300,6 +300,10 @@ struct Reading<'a> {
     /// For a check: the arrows that are held, and the beads they are
     /// about.
     held: Option<&'a HeldArrows>,
+    /// For a check: the most beads that followed its statement that it
+    /// asks to be shown. The store shows them only for an arrow a read of
+    /// the judge's own held.
+    later: u32,
     /// For the read of a pair an operator named.
     nominated: Option<Nominated>,
 }
@@ -434,6 +438,7 @@ impl Engine {
                 leased: leased.clone(),
                 lease: claim.lease_until,
                 held: None,
+                later: 0,
                 nominated: None,
             },
             JudgeWork::SecondRead { source, held } => Reading {
@@ -444,6 +449,7 @@ impl Engine {
                 leased: vec![*source],
                 lease: claim.lease_until,
                 held: Some(held),
+                later: judge.settings.max_check_later_beads,
                 nominated: None,
             },
         };
@@ -482,9 +488,12 @@ impl Engine {
     /// asked again. The same name with other beads is refused.
     ///
     /// If the read holds an arrow, its check is made here when its turn
-    /// has come. The check is a judge's own work: a worker draining the
-    /// queue makes it otherwise, and a request asked again gives it its
-    /// turn while it is still owed. No other work is taken.
+    /// has come, and shows the same two beads and no other. A worker
+    /// draining the queue makes it otherwise, and a request asked again
+    /// gives it its turn while it is still owed. A statement that waits
+    /// with an arrow of another read as well has one check for them all,
+    /// which shows more than the pair: that one is the queue's alone, and
+    /// no request makes it. No other work is taken.
     ///
     /// Returns `Err` only when the store fails.
     pub fn judge_pair(
@@ -530,6 +539,7 @@ impl Engine {
                     }],
                     lease: asked.lease_until,
                     held: None,
+                    later: 0,
                     nominated: Some(Nominated {
                         call_id,
                         other: [nomination.other],
@@ -575,6 +585,10 @@ impl Engine {
         }
 
         // ---- the check of what it held ----
+        // Handed out only while the statement waits with the arrow this
+        // request's read held and with no other, so the check shows the
+        // two beads again. It asks for nothing that followed them: every
+        // call a request makes is its pair and no other bead.
         let asked = claim(self.clock.now().truncated_to_micros());
         if let Some(batch) = store.claim_nominated_check(&asked)?
             && let JudgeWork::SecondRead { source, held } = &batch.work
@@ -587,6 +601,7 @@ impl Engine {
                 leased: vec![*source],
                 lease: asked.lease_until,
                 held: Some(held),
+                later: 0,
                 nominated: None,
             };
             let mut report = JudgeReport {
@@ -643,7 +658,7 @@ impl Engine {
         let window = match (reading.held, &reading.nominated) {
             (Some(_), _) => WindowOf::Held {
                 about: &held_beads,
-                later: settings.max_check_later_beads,
+                later: reading.later,
             },
             // The one bead the operator named, and no other: code adds
             // nothing to a pair it did not pick.

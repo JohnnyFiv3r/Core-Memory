@@ -6279,21 +6279,240 @@ fn a_bead_read_beside_a_named_one_is_still_owed_its_own_read() {
     assert_eq!(w.count("SELECT count(*) FROM core_memory.verdicts"), 2);
 }
 
+/// What each call was permitted to show and what its read is stored as
+/// having shown, oldest first: the purpose, how many beads the receipt
+/// names and their texts, the texts of the read's new beads, and those of
+/// the beads listed beside them.
+fn shown_by_calls(w: &World) -> Vec<Vec<String>> {
+    let texts = |ids: &str| {
+        format!(
+            "(SELECT string_agg(t.text, ' | ' ORDER BY t.text)
+                FROM core_memory.chunk_text AS t WHERE t.chunk_id = ANY ({ids}))"
+        )
+    };
+    rows(
+        w,
+        &format!(
+            "SELECT o.purpose, cardinality(o.bead_ids)::text, {}, {}, {}
+               FROM core_memory.outbound_calls AS o
+               LEFT JOIN core_memory.judge_reads AS r ON r.call_id = o.call_id
+              ORDER BY o.seq",
+            texts("o.bead_ids"),
+            texts("r.new_beads"),
+            texts("r.window_beads")
+        ),
+    )
+}
+
+const NOTE: &str = "The planning meeting is on Tuesday at ten.";
+const GARDEN: &str = "The tomatoes need staking before the weekend.";
+const CORRECTION: &str = "Correction: the planning meeting is on Wednesday at ten.";
+const FERRY: &str = "The morning ferry now leaves at seven.";
+
+/// Four memories stored in order by an engine that does not judge: a
+/// note, something unrelated, a correction of the note, and something
+/// unrelated again. Then a judge is configured and its destination
+/// allowed. Its checks are as a config that says nothing of them has
+/// them: made a day after an arrow is held, and shown up to twenty-four
+/// memories that followed the statement. Nothing is queued for it.
+/// Returns the note and the correction.
+fn a_note_and_its_correction_among_others() -> (World, BeadId, BeadId) {
+    let mut w = World::new();
+    let note = bead(&mut w, &said("1", 0, NOTE));
+    bead(&mut w, &said("2", 5, GARDEN));
+    let correction = bead(&mut w, &said("3", 9, CORRECTION));
+    bead(&mut w, &said("4", 12, FERRY));
+    let checks = "second_read = true\ncheck_after_ms = 86400000\nmax_check_later_beads = 24";
+    w.engine = common::engine_with(&judge_config(checks, ""), &w.clock);
+    allow(&w, "acme");
+    assert_eq!(w.count("SELECT count(*) FROM core_memory.work"), 0);
+    (w, note, correction)
+}
+
+/// That a call for the pair of [`a_note_and_its_correction_among_others`]
+/// showed the two and nothing else, in what was sent.
+fn shows_the_pair_alone(request: &ModelRequest) {
+    assert_eq!(
+        texts_shown(request),
+        (vec![NOTE.to_string()], vec![CORRECTION.to_string()])
+    );
+    for other in [GARDEN, FERRY] {
+        assert!(!request.user.contains(other) && !request.system.contains(other));
+    }
+}
+
+#[test]
+fn every_call_made_for_a_named_pair_shows_its_two_beads_and_no_other() {
+    use core_memory_core::store::NominatedCheck;
+
+    // What a receipt names and what a read is stored as having shown, for
+    // a call of the pair: the two, the correction as the new memory.
+    let of_the_pair = |purpose: &str| {
+        row(&[
+            purpose,
+            "2",
+            &format!("{CORRECTION} | {NOTE}"),
+            CORRECTION,
+            NOTE,
+        ])
+    };
+    let says = judge_saying(&[("Correction", "is on Tuesday", "repl")]);
+
+    // ---- the read, and its check at once ----
+    // A memory followed the correction, in a scope that allows the judge,
+    // and a check of the judge's own would be shown it. This one is not.
+    let (mut w, note, correction) = a_note_and_its_correction_among_others();
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        says(request)
+    });
+    let first = nominate(&mut w, &transport, "review-1", correction, note);
+    assert_eq!(first.made.len(), 2, "{first:?}");
+    assert!(matches!(
+        first.record.as_ref().expect("a record").check,
+        NominatedCheck::Made { .. }
+    ));
+    {
+        let sent = requests.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(!is_check(&sent[0]) && is_check(&sent[1]));
+        sent.iter().for_each(shows_the_pair_alone);
+    }
+    assert_eq!(
+        shown_by_calls(&w),
+        [of_the_pair("pair_read"), of_the_pair("second_read")]
+    );
+    assert_eq!(chain(&w), [row(&["repl", CORRECTION, NOTE])]);
+
+    // ---- a check that was put off, made by the queue's worker ----
+    // The scope takes its consent back while the pair is read, so the
+    // check is refused its permit. A day on, with consent given again, a
+    // worker draining the queue makes it: the same two beads.
+    let (mut w, note, correction) = a_note_and_its_correction_among_others();
+    let url = w.db.url.clone();
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let revoking = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        postgres::Client::connect(&url, postgres::NoTls)
+            .unwrap()
+            .batch_execute(&format!(
+                "SELECT core_memory.revoke_destination('acme', '{DESTINATION}')"
+            ))
+            .unwrap();
+        says(request)
+    });
+    let first = nominate(&mut w, &revoking, "review-1", correction, note);
+    assert_eq!(
+        first.record.expect("a record").check,
+        NominatedCheck::Pending {
+            source: correction,
+            set_aside: false,
+            problem: Some("no_consent".to_string()),
+            shared: false
+        }
+    );
+    allow(&w, "acme");
+    w.clock.advance_millis(24 * 3_600_000);
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        says(request)
+    });
+    let report = handled(round(&mut w, &transport));
+    assert!(report.second_read);
+    assert_eq!((report.new_beads, report.window_beads), (1, 1));
+    assert_eq!(round(&mut w, &transport), JudgeRound::Idle);
+    {
+        let sent = requests.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(!is_check(&sent[0]) && is_check(&sent[1]));
+        sent.iter().for_each(shows_the_pair_alone);
+    }
+    assert_eq!(
+        shown_by_calls(&w),
+        [of_the_pair("pair_read"), of_the_pair("second_read")]
+    );
+    assert_eq!(chain(&w), [row(&["repl", CORRECTION, NOTE])]);
+    // The request, asked again, is answered from what the worker's check
+    // stored.
+    let asked = nominate(&mut w, &FnTransport(unasked), "review-1", correction, note);
+    assert!(matches!(
+        asked.record.expect("a record").check,
+        NominatedCheck::Made { .. }
+    ));
+
+    // ---- a check whose call failed, made again by the same request ----
+    let (mut w, note, correction) = a_note_and_its_correction_among_others();
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let failing = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        if is_check(request) {
+            return Err(TransportError::Transient {
+                message: "overloaded".into(),
+                retry_after_ms: Some(5_000),
+            });
+        }
+        says(request)
+    });
+    let first = nominate(&mut w, &failing, "review-1", correction, note);
+    assert!(matches!(
+        first.record.expect("a record").check,
+        NominatedCheck::Pending { shared: false, .. }
+    ));
+    w.clock.advance_millis(5_000);
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        says(request)
+    });
+    let again = nominate(&mut w, &transport, "review-1", correction, note);
+    assert_eq!(again.made.len(), 1, "{again:?}");
+    assert!(again.made[0].second_read);
+    assert!(matches!(
+        again.record.expect("a record").check,
+        NominatedCheck::Made { .. }
+    ));
+    {
+        let sent = requests.lock().unwrap();
+        assert_eq!(
+            sent.iter().map(is_check).collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        sent.iter().for_each(shows_the_pair_alone);
+    }
+    // Three receipts, and each names the two. A call that failed stored
+    // no read.
+    assert_eq!(
+        shown_by_calls(&w),
+        [
+            of_the_pair("pair_read"),
+            row(&[
+                "second_read",
+                "2",
+                &format!("{CORRECTION} | {NOTE}"),
+                "",
+                ""
+            ]),
+            of_the_pair("second_read"),
+        ]
+    );
+    assert_eq!(chain(&w), [row(&["repl", CORRECTION, NOTE])]);
+}
+
 #[test]
 fn a_named_pair_is_checked_at_once_unless_its_statement_already_waits() {
     use core_memory_core::store::NominatedCheck;
     const DAY: i64 = 86_400_000;
     const INVITES: &str = "Invites for Friday went out.";
 
-    // A check waits a day here, and is shown up to two memories that
-    // followed its statement. One new bead to a read and one shown beside
-    // it, so the judge's own reads never show the first statement with
-    // the third.
+    // A check waits a day here, and one of the judge's own is shown up to
+    // two memories that followed its statement. One new bead to a read
+    // and one shown beside it, so the judge's own reads never show the
+    // first statement with the third.
     let settings = "max_new_beads = 1\nmax_window_beads = 1\nmax_conflict_beads = 0\n\
                     second_read = true\ncheck_after_ms = 86400000\nmax_check_later_beads = 2";
 
-    // Naming a pair asks for its check now. It is a check like any other,
-    // and is shown what followed the statement.
+    // Naming a pair asks for its check now, and the check shows the pair:
+    // not what followed the statement, which no one named.
     let mut w = judging(settings);
     let thursday = bead(&mut w, &said("1", 0, THURSDAY));
     bead(&mut w, &said("2", 5, LUNCH));
@@ -6317,17 +6536,12 @@ fn a_named_pair_is_checked_at_once_unless_its_statement_already_waits() {
     {
         let sent = requests.lock().unwrap();
         assert!(!is_check(&sent[0]) && is_check(&sent[1]));
-        assert_eq!(
-            texts_shown(&sent[0]),
-            (vec![THURSDAY.to_string()], vec![FRIDAY.to_string()])
-        );
-        assert_eq!(
-            texts_shown(&sent[1]),
-            (
-                vec![THURSDAY.to_string(), INVITES.to_string()],
-                vec![FRIDAY.to_string()]
-            )
-        );
+        for request in sent.iter() {
+            assert_eq!(
+                texts_shown(request),
+                (vec![THURSDAY.to_string()], vec![FRIDAY.to_string()])
+            );
+        }
     }
     assert_eq!(chain(&w), [row(&["repl", FRIDAY, THURSDAY])]);
 
@@ -6338,47 +6552,192 @@ fn a_named_pair_is_checked_at_once_unless_its_statement_already_waits() {
     let thursday = bead(&mut w, &said("1", 0, THURSDAY));
     bead(&mut w, &said("2", 5, LUNCH));
     let friday = bead(&mut w, &said("3", 9, FRIDAY));
+    bead(&mut w, &said("4", 12, INVITES));
     let says = judge_saying(&[
         ("moves to Friday", "Lunch was good", "!contradicts"),
         ("moves to Friday", "is on Thursday", "repl"),
     ]);
-    let transport = FnTransport(&says);
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        says(request)
+    });
     while round(&mut w, &transport) != JudgeRound::Idle {}
     assert_eq!(held(&w), [row(&[FRIDAY, "!contradicts", LUNCH])]);
 
+    // That one check would show the bead of each arrow, and what followed.
+    // It is more than the pair, so the request does not make it, and says
+    // that the statement's check is shared.
+    let shared = NominatedCheck::Pending {
+        source: friday,
+        set_aside: false,
+        problem: None,
+        shared: true,
+    };
     let first = nominate(&mut w, &transport, "review-1", friday, thursday);
     assert_eq!(first.made.len(), 1, "{first:?}");
     assert_eq!((first.made[0].second_read, first.made[0].held), (false, 1));
-    assert_eq!(
-        first.record.as_ref().expect("a record").check,
-        NominatedCheck::Pending {
-            source: friday,
-            set_aside: false,
-            problem: None
-        }
-    );
+    assert_eq!(first.record.as_ref().expect("a record").check, shared);
     assert_eq!(held(&w).len(), 2);
     assert!(chain(&w).is_empty());
 
-    // A moment before the day is over nothing is sent. Once it is, the
-    // same request makes the check, and the one check settles both.
+    // Not a moment before the day is over, and not after it: asked again,
+    // the request sends nothing. The check is the queue's, in its turn.
     w.clock.advance_millis(DAY - 1);
+    assert_eq!(round(&mut w, &FnTransport(unasked)), JudgeRound::Idle);
+    w.clock.advance_millis(1);
     let waiting = nominate(&mut w, &FnTransport(unasked), "review-1", friday, thursday);
     assert!(waiting.made.is_empty());
-    assert!(matches!(
-        waiting.record.as_ref().expect("a record").check,
-        NominatedCheck::Pending { .. }
-    ));
-    w.clock.advance_millis(1);
-    let settled = nominate(&mut w, &transport, "review-1", friday, thursday);
-    assert_eq!(settled.made.len(), 1, "{settled:?}");
-    assert!(settled.made[0].second_read);
+    assert_eq!(waiting.record.as_ref().expect("a record").check, shared);
+
+    // The worker makes it, as a check of the judge's own: the bead of each
+    // arrow and the memory that followed. The one check settles both.
+    let before = requests.lock().unwrap().len();
+    let report = handled(round(&mut w, &transport));
+    assert!(report.second_read);
+    {
+        let sent = requests.lock().unwrap();
+        assert_eq!(sent.len(), before + 1);
+        assert_eq!(
+            texts_shown(&sent[before]),
+            (
+                vec![THURSDAY.to_string(), LUNCH.to_string(), INVITES.to_string()],
+                vec![FRIDAY.to_string()]
+            )
+        );
+    }
+    let settled = nominate(&mut w, &FnTransport(unasked), "review-1", friday, thursday);
+    assert!(settled.made.is_empty());
     assert!(matches!(
         settled.record.as_ref().expect("a record").check,
         NominatedCheck::Made { .. }
     ));
     assert!(held(&w).is_empty());
     assert_eq!(chain(&w), [row(&["repl", FRIDAY, THURSDAY])]);
+}
+
+#[test]
+fn a_check_is_shown_what_followed_only_for_an_arrow_of_the_judges_own_reads() {
+    use core_memory_core::store::NominatedCheck;
+    const DAY: i64 = 86_400_000;
+    const INVITES: &str = "Invites for Friday went out.";
+    let settings = "max_new_beads = 1\nmax_window_beads = 1\nmax_conflict_beads = 0\n\
+                    second_read = true\ncheck_after_ms = 86400000\nmax_check_later_beads = 2";
+    // The memories a check of FRIDAY showed beside it.
+    let listed = |request: &ModelRequest| {
+        assert!(is_check(request));
+        let (listed, new) = texts_shown(request);
+        assert_eq!(new, [FRIDAY]);
+        listed
+    };
+
+    // ---- a named pair adds to a contradiction the judge's own read held ----
+    // The statement waits with one arrow, about two beads. A read of the
+    // judge's own held it first, so its check is shown what followed,
+    // whichever read added to it last.
+    let mut w = judging(settings);
+    let thursday = bead(&mut w, &said("1", 0, THURSDAY));
+    bead(&mut w, &said("2", 5, LUNCH));
+    let friday = bead(&mut w, &said("3", 9, FRIDAY));
+    bead(&mut w, &said("4", 12, INVITES));
+    let says = judge_saying(&[
+        ("moves to Friday", "Lunch was good", "!contradicts"),
+        ("moves to Friday", "is on Thursday", "!contradicts"),
+    ]);
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        says(request)
+    });
+    while round(&mut w, &transport) != JudgeRound::Idle {}
+    assert_eq!(held(&w), [row(&[FRIDAY, "!contradicts", LUNCH])]);
+    let first = nominate(&mut w, &transport, "review-1", friday, thursday);
+    assert_eq!(first.made.len(), 1, "{first:?}");
+    assert!(matches!(
+        first.record.expect("a record").check,
+        NominatedCheck::Pending { shared: true, .. }
+    ));
+    assert_eq!(
+        held(&w),
+        [row(&[
+            FRIDAY,
+            "!contradicts",
+            &format!("{LUNCH} | {THURSDAY}")
+        ])]
+    );
+    w.clock.advance_millis(DAY);
+    assert!(handled(round(&mut w, &transport)).second_read);
+    assert_eq!(
+        listed(requests.lock().unwrap().last().unwrap()),
+        [THURSDAY, LUNCH, INVITES]
+    );
+    assert!(held(&w).is_empty());
+
+    // ---- two named pairs of one statement ----
+    // The first request's check fails in transit and is owed again. A
+    // second request names the statement with another bead, and the
+    // statement now waits with an arrow about both. That check is more
+    // than either pair, so neither request makes it. The worker does, and
+    // shows the beads operators named and nothing that followed: no read
+    // of the judge's own held any of it.
+    let mut w = judging(settings);
+    let thursday = bead(&mut w, &said("1", 0, THURSDAY));
+    let lunch = bead(&mut w, &said("2", 5, LUNCH));
+    let friday = bead(&mut w, &said("3", 9, FRIDAY));
+    bead(&mut w, &said("4", 12, INVITES));
+    let quiet = FnTransport(nothing);
+    while round(&mut w, &quiet) != JudgeRound::Idle {}
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let failing = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        if is_check(request) {
+            return Err(TransportError::Transient {
+                message: "overloaded".into(),
+                retry_after_ms: Some(5_000),
+            });
+        }
+        says(request)
+    });
+    let first = nominate(&mut w, &failing, "review-1", friday, thursday);
+    assert!(matches!(
+        first.record.expect("a record").check,
+        NominatedCheck::Pending { shared: false, .. }
+    ));
+    assert_eq!(listed(requests.lock().unwrap().last().unwrap()), [THURSDAY]);
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        says(request)
+    });
+    w.clock.advance_millis(5_000);
+    let before = requests.lock().unwrap().len();
+    let second = nominate(&mut w, &transport, "review-2", friday, lunch);
+    assert_eq!(second.made.len(), 1, "{second:?}");
+    assert!(!second.made[0].second_read);
+    assert_eq!(
+        texts_shown(&requests.lock().unwrap()[before]),
+        (vec![LUNCH.to_string()], vec![FRIDAY.to_string()])
+    );
+    for (request, other) in [("review-1", thursday), ("review-2", lunch)] {
+        let asked = nominate(&mut w, &FnTransport(unasked), request, friday, other);
+        assert!(asked.made.is_empty());
+        assert!(matches!(
+            asked.record.expect("a record").check,
+            NominatedCheck::Pending { shared: true, .. }
+        ));
+    }
+    assert!(handled(round(&mut w, &transport)).second_read);
+    assert_eq!(
+        listed(requests.lock().unwrap().last().unwrap()),
+        [THURSDAY, LUNCH]
+    );
+    assert!(held(&w).is_empty());
+    for (request, other) in [("review-1", thursday), ("review-2", lunch)] {
+        let asked = nominate(&mut w, &FnTransport(unasked), request, friday, other);
+        assert!(matches!(
+            asked.record.expect("a record").check,
+            NominatedCheck::Made { .. }
+        ));
+    }
 }
 
 #[test]
@@ -6611,7 +6970,8 @@ fn a_named_pair_is_decided_again_before_its_check_and_before_anything_is_stored(
         NominatedCheck::Pending {
             source: friday,
             set_aside: false,
-            problem: Some("no_consent".to_string())
+            problem: Some("no_consent".to_string()),
+            shared: false
         }
     );
     assert!(record.edges.is_empty() && chain(&w).is_empty());
@@ -6886,7 +7246,8 @@ fn a_request_keeps_its_own_check_when_its_pair_is_named_again() {
         NominatedCheck::Pending {
             source: friday,
             set_aside: false,
-            problem: Some("no_consent".to_string())
+            problem: Some("no_consent".to_string()),
+            shared: false
         }
     );
     assert_eq!(w.count(waiting), 1);

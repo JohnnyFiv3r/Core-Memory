@@ -1701,7 +1701,12 @@ shown, beside the beads the arrows are about and those between, up to
 twenty-four beads that follow the statement in time
 (`max_check_later_beads`), nearest first. `window_ms` limits what a first
 read is shown and not these. A check is rare, so it can be shown a good
-deal. Each of those is decided on its own, as a bead between is. The check
+deal. They are shown for an arrow a read of the judge's own held, and for
+no other: a statement that waits only with arrows of pairs an operator
+named is shown none (see
+[A pair an operator names](#a-pair-an-operator-names)). The permit decides
+this from the reads that held the arrows, so it holds whoever asks for the
+check. Each of those is decided on its own, as a bead between is. The check
 answers for them as for any bead it is shown, and nothing comes of that
 answer: only a held arrow is settled by a check. A statement has one check
 for all its arrows, so where one is added to a statement that waits, the
@@ -1946,18 +1951,35 @@ bead, and a contradiction, are held for the check described under
 [What a read stores](#what-a-read-stores), whatever `second_read` is set
 to. A pair from far apart is read without what lay between and without
 the open disputes of the workspace, so nothing it would change is changed
-on one read. The check is the judge's ordinary work. The command makes it
-at once when its turn has come; otherwise a queue worker makes it, and
-the request asked again gives it its turn while it is still owed. It does
-not wait for `check_after_ms`: naming a pair asks for its check now, as a
-maintenance pass may for any check, and the statement was stored before
-it was named. A longer wait the statement's check already has, for an
-arrow of the judge's own reads or after a failed call, is kept, since a
-statement has one check. Like any check it is shown the beads that
-followed the statement, each decided on its own. A check
+on one read. The command makes the check at once when its turn has come;
+otherwise a queue worker makes it, and the request asked again gives it
+its turn while it is still owed. It does not wait for `check_after_ms`:
+naming a pair asks for its check now, as a maintenance pass may for any
+check, and the statement was stored before it was named. A check
 that says the earlier statement stands, or cannot tell, writes nothing,
 and the earlier statement stays current. An ending that is confirmed is
 one edge, under the check's own call.
+
+**The pair and no other bead, in every call.** The read shows the two
+beads. So does the repair of its reply, and so does the check: the same
+two, with nothing between them and nothing that followed. A check of the
+judge's own is shown what was said after its statement, because the read
+that held its arrow had seen what came before. No one named those beads
+here, and code adds nothing to a pair it did not pick. The permit decides
+it, from the read that held the arrow, so it is as true of a check a
+queue worker makes a week later as of the one the command makes at once,
+and no setting is needed for it.
+
+A statement has one check for all its arrows. Where it waits with an
+arrow of another read as well, of the judge's own or of another request,
+that check shows the beads of every arrow, which is more than this pair.
+So the request does not make it and makes no call for it, however often
+it is asked: `check` says `pending` and `shared`. A queue worker makes it
+in its turn, and keeps any wait the statement's check already had. It is
+shown what followed the statement only if a read of the judge's own held
+one of the arrows. A contradiction is one row for all the beads a
+statement is said to contradict: a named pair that adds a bead to one a
+read of the judge's own held leaves it that read's.
 
 **What is decided again when the reply is stored.** That both beads are
 live, that the scope of each is active, and that the worker still holds

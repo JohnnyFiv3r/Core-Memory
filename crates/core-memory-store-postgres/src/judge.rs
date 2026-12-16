@@ -516,6 +516,14 @@ fn between<C: GenericClient>(
 /// The beads of the workspace that follow a check's source in time,
 /// nearest first, up to `most` of them: what was said after the statement
 /// whose arrows are checked. Only beads that may be shown, as by time.
+///
+/// They are shown for an arrow a read of the judge's own held, and for no
+/// other. A pair an operator named is its two beads in every call made for
+/// it: code adds nothing to a pair it did not pick, in the check any more
+/// than in the read. A statement that waits only with arrows of named
+/// pairs is shown nothing that followed, whoever makes its check and
+/// however long after. This is decided here, where the call is permitted,
+/// and not by the caller that asks.
 fn after<C: GenericClient>(
     tx: &mut C,
     request: &JudgePermitRequest<'_>,
@@ -523,6 +531,21 @@ fn after<C: GenericClient>(
     most: u32,
 ) -> Result<Vec<Uuid>, StoreError> {
     if most == 0 {
+        return Ok(Vec::new());
+    }
+    let own: bool = tx
+        .query_one(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM core_memory.pending_chains AS p
+                   JOIN core_memory.outbound_calls AS o ON o.call_id = p.call_id
+                  WHERE p.workspace_id = $1 AND p.source_bead = ANY ($2)
+                    AND o.purpose <> 'pair_read')",
+            &[&request.workspace, &sources],
+        )
+        .map_err(backend)?
+        .get(0);
+    if !own {
         return Ok(Vec::new());
     }
     // The bounds come from the sources themselves, so the read is led by
@@ -2290,19 +2313,30 @@ fn store_judgment(
     // beads.
     for dispute in &disputes {
         let source = dispute.source.0;
-        let mut others: Vec<Uuid> = tx
+        let waiting = tx
             .query_opt(
-                "DELETE FROM core_memory.pending_chains
-                  WHERE source_bead = $1 AND arrow = '!contradicts'
-              RETURNING head_beads",
+                "DELETE FROM core_memory.pending_chains AS p
+                  WHERE p.source_bead = $1 AND p.arrow = '!contradicts'
+              RETURNING p.head_beads, p.call_id,
+                        (SELECT o.purpose = 'pair_read' FROM core_memory.outbound_calls AS o
+                          WHERE o.call_id = p.call_id)",
                 &[&source],
             )
-            .map_err(backend)?
-            .map(|row| row.get(0))
-            .unwrap_or_default();
+            .map_err(backend)?;
+        let mut others: Vec<Uuid> = waiting.as_ref().map(|row| row.get(0)).unwrap_or_default();
         if !others.contains(&dispute.other.0) {
             others.push(dispute.other.0);
         }
+        // The row is its latest read's. A pair an operator named does not
+        // take over one a read of the judge's own held: what a check is
+        // shown beyond the beads of its arrows goes by whose read held
+        // them, and a named pair brings nothing with it.
+        let held_by = match &waiting {
+            Some(row) if nominated.is_some() && !row.get::<_, Option<bool>>(2).unwrap_or(false) => {
+                row.get::<_, Uuid>(1)
+            }
+            _ => f.call_id.0,
+        };
         tx.execute(
             "INSERT INTO core_memory.pending_chains
                  (source_bead, workspace_id, arrow, head_beads, ordinal, call_id, proposed_at)
@@ -2312,7 +2346,7 @@ fn store_judgment(
                 &f.workspace,
                 &others,
                 &numbers.take()?,
-                &f.call_id.0,
+                &held_by,
                 &f.at.0,
             ],
         )
@@ -2620,6 +2654,28 @@ fn held_arrow(verdicts: &[VerdictRecord]) -> Option<(Uuid, Uuid)> {
         })
 }
 
+/// Whether the statement `source` waits with an arrow that is not the one
+/// the read `read` held between it and `head` alone: one about another
+/// bead, or one another read held. Its one check then shows more than
+/// those two beads, or is another read's to ask for.
+fn shares_its_check<C: GenericClient>(
+    tx: &mut C,
+    source: Uuid,
+    head: Uuid,
+    read: Uuid,
+) -> Result<bool, StoreError> {
+    Ok(tx
+        .query_one(
+            "SELECT EXISTS (
+                 SELECT 1 FROM core_memory.pending_chains AS p
+                  WHERE p.source_bead = $1
+                    AND (p.head_beads <> ARRAY[$2::uuid] OR p.call_id <> $3))",
+            &[&source, &head, &read],
+        )
+        .map_err(backend)?
+        .get(0))
+}
+
 /// The first check of the statement `source` that showed `head`, among
 /// those stored after change number `after`.
 ///
@@ -2885,6 +2941,14 @@ impl PostgresStore {
         if !waits {
             return Ok(None);
         }
+        // A statement has one check for all its arrows, and it shows the
+        // beads of every one of them. Where the statement waits with an
+        // arrow of another read as well, that check would show more than
+        // the two beads this request named: it is the queue's to make, in
+        // its turn, and this request makes no call for it.
+        if shares_its_check(&mut tx, source, head, read)? {
+            return Ok(None);
+        }
         if judge_reading(&mut tx, asked.workspace, claim.now)? {
             return Ok(None);
         }
@@ -2996,7 +3060,7 @@ impl PostgresStore {
         let held = held_arrow(&verdicts);
         let mut settled_by: Option<Uuid> = None;
         let check = match (stored, held) {
-            (Some((_, read_seq)), Some((source, head))) => {
+            (Some((read, read_seq)), Some((source, head))) => {
                 // The check that settled it is looked for first. The pair
                 // may have been named again since, and an arrow that
                 // waits now is then the later request's, not this one's.
@@ -3023,6 +3087,7 @@ impl PostgresStore {
                         source: BeadId(source),
                         set_aside: row.get::<_, Option<&str>>(0) == Some("failed"),
                         problem: row.get(1),
+                        shared: shares_its_check(&mut tx, source, head, read)?,
                     },
                     (None, None) => NominatedCheck::Dropped,
                 }

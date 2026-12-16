@@ -746,7 +746,10 @@ A check is not made at once. A statement that seems to change something
 is often explained, or undone, by what is said next, so the check waits a
 day (`check_after_ms`) and is shown up to twenty-four memories that
 followed the statement (`max_check_later_beads`), however much later they
-were written: `window_ms` does not limit them. Until then nothing is ended: the
+were written: `window_ms` does not limit them. The check of a pair you
+named yourself is shown the pair alone (see
+[Having the judge read a pair you name](#having-the-judge-read-a-pair-you-name)).
+Until then nothing is ended: the
 earlier memory stays current, and its verdict carries the note
 `awaits_second_read`, which is how a reader can tell a change is
 proposed. Recall says it too, as `proposed` on the earlier memory, with
@@ -799,12 +802,22 @@ same command asked again gives it its turn. Until a check confirms it,
 the earlier statement stays current.
 
 Naming a pair asks for its check now, so this check does not wait for
-`check_after_ms`: the statement was stored before you named it. If the
-statement already waits with an arrow of the judge's own reads, its one
-check keeps that wait, and `check.state` is `pending` until it is over.
-The check is one like any other, so beside the two it is shown the
-memories that followed `<bead>`, up to `max_check_later_beads`, each
-only while its scope allows the judge's destination.
+`check_after_ms`: the statement was stored before you named it.
+
+The check shows the same two memories and no other, as the read did.
+`max_check_later_beads` does not apply to it: what followed `<bead>` is
+shown to a check of the judge's own reads, and nobody named those
+memories here. That holds for every call made for the pair, whichever
+command makes it and however long after, so the two you named are all
+that is ever sent for them.
+
+If `<bead>` already waits with an arrow of another read, of the judge's
+own or of another request, a statement still has one check, and that
+check shows the memories of every arrow. It is more than your pair, so
+this command does not make it: `check.state` is `pending` with
+`"shared": true`, and asking again sends nothing. `core-memory read run`
+or `serve` makes it in its turn, keeping any wait it already had, and
+the same command then prints what it settled.
 
 The command does no other queued work. While a judge is reading in the
 workspace it sends nothing and says `judge_busy`; ask again.
@@ -858,10 +871,11 @@ read. To have the two read once more, give the request a new name. That
 sends their text again, which is why it is yours to decide.
 
 `check.state` is `not_needed`, `pending` (with the `problem` that last
-kept it from being made, and `set_aside` once its attempts are spent),
-`made` (with its call), `dropped` (it could no longer be written when its
-turn came) or `erased` (a memory of the pair was erased, and what was said
-of the pair went with it).
+kept it from being made, `set_aside` once its attempts are spent, and
+`shared` when the statement's check is not this command's to make, as
+above), `made` (with its call), `dropped` (it could no longer be written
+when its turn came) or `erased` (a memory of the pair was erased, and
+what was said of the pair went with it).
 
 The command exits 0 once the pair is judged, 75 when nothing was sent and
 the same command may do it later (`judge_busy`, `over_budget`,
