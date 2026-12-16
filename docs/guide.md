@@ -1524,8 +1524,8 @@ core-memory export --workspace demo --after 412   # what was written after chang
 ```
 
 Its last line on standard error gives the last `seq` it printed for each
-workspace. A follower that keeps these five rules holds, at every `seq`,
-what one whole export would give it:
+workspace. A follower of a workspace that keeps these five rules holds, at
+every `seq`, what one whole export would give it:
 
 1. **An event is whole with its chunks.** An `event` record says how many
    chunks it has (`chunk_count`), and that many `chunk` records follow it.
@@ -1548,7 +1548,10 @@ what one whole export would give it:
    names one of its beads. Keep the event's ID for good and refuse any
    `event` or `chunk` record that carries it, whenever it arrives. Drop a
    `bead` record once every bead it `consists` of is gone, and refuse it
-   after.
+   after: a group goes with its last member, and no record of its own
+   says so. That is for a follower of the whole workspace, which is shown
+   every member. One that follows a single scope keeps the record (see
+   below).
 5. **IDs alone are kept.** An `edge`, a `revision` and an `erasure` hold
    IDs and no content, and stay whatever became of what they name. That
    is why a statement an erased one replaced does not come back as
@@ -1567,6 +1570,18 @@ or a `name_link` joins two beads, and is exported for a scope only when
 both are that scope's. What a judge said across two scopes is in the
 workspace's export and in neither scope's. Resuming with `--after` a
 number that is not the scope's own misses nothing.
+
+A group is exported for a scope when the members it was made with are all
+that scope's. A member that joined it later from another scope is left
+out, with its edge. So a follower of one scope is not shown every member
+of a group and cannot tell when the last one went: it keeps a `bead`
+record whatever became of the members it was shown. While any member
+lives, in any scope, that is what an export of the scope made afresh
+gives. Once the last member has gone, and it was one of another scope,
+the follower still holds the group's record and a fresh export no longer
+lists it. The record is IDs and nothing of any text. Where the difference
+matters, follow the workspace, or compare the `bead` records with a fresh
+export of the scope.
 
 The export holds what was stored. It does not hold what is owed or what is
 true only now: the queue, an arrow that waits for its check, which beads a

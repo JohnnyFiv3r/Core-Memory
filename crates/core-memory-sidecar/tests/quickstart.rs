@@ -3261,9 +3261,21 @@ struct Follower {
     gone: std::collections::BTreeSet<String>,
     /// How many records it was handed that it already held.
     repeats: usize,
+    /// Whether it follows the export of one scope. That export leaves out
+    /// a member that joined a group from another scope, so its follower
+    /// cannot tell when a group's last member went.
+    one_scope: bool,
 }
 
 impl Follower {
+    /// A follower of one scope's export.
+    fn of_one_scope() -> Follower {
+        Follower {
+            one_scope: true,
+            ..Follower::default()
+        }
+    }
+
     /// Takes records in the order they were written, as far as they go.
     fn take(&mut self, records: &[Value]) {
         let mut records = records.iter();
@@ -3366,7 +3378,12 @@ impl Follower {
     }
 
     /// A group is its members: one whose members are all gone goes too.
+    /// Only a follower of the whole workspace is shown them all. One that
+    /// follows a scope keeps a group whatever became of those it was shown.
     fn settle(&mut self) {
+        if self.one_scope {
+            return;
+        }
         let groups: Vec<String> = of_kind_held(&self.held, "bead")
             .map(|bead| bead["bead_id"].as_str().unwrap().to_string())
             .collect();
@@ -3807,7 +3824,7 @@ fn the_export_of_one_scope_leaves_out_what_crosses_scopes() {
         );
     }
     for scoped in [&acme, &beta] {
-        let mut follower = Follower::default();
+        let mut follower = Follower::of_one_scope();
         follower.take(scoped);
         assert_eq!(follower.held, by_key(scoped));
     }
@@ -3871,4 +3888,140 @@ fn the_export_of_one_scope_leaves_out_what_crosses_scopes() {
         .position(|record| record["seq"].as_u64().is_some_and(|seq| seq > gap))
         .unwrap();
     assert_eq!(rest, acme[from..]);
+}
+
+#[test]
+fn a_follower_of_one_scope_keeps_a_group_whose_other_members_it_is_not_shown() {
+    let (model, q) = followed();
+    judge_everything(&q);
+    // The two messages about the new plan are one memory, and both are the
+    // first scope's. A message of the second scope says the same within
+    // the day, and the judge puts it with them.
+    put(
+        &q,
+        "joins.jsonl",
+        &[json!({
+            "scope": "beta", "source_ns": "slack/T02", "external_id": "C900/1730000011.001100",
+            "profile_id": "core.chat_transcript",
+            "occurred_at": {"at": "2026-10-25T10:20:00Z", "precision": "second"},
+            "media_type": "text/plain",
+            "content": {"text": "Ready for the big bang cutover on our side."},
+            "parser_contract_version": "slack-export/1",
+        })],
+    );
+    q.ok(&["ingest", "--input", "joins.jsonl"]);
+    run_reads(&q);
+    let calls = model.requests().len();
+
+    let consists = |records: &[Value]| -> usize {
+        of_kind(records, "edge")
+            .into_iter()
+            .filter(|edge| edge["arrow"] == "consists")
+            .count()
+    };
+    let all = q.ok(&["export", "--workspace", "demo"]);
+    let acme = q.ok(&["export", "--scope", "acme"]);
+    let beta = q.ok(&["export", "--scope", "beta"]);
+    // One group of three. It was made of the first scope's two, so that
+    // scope's export gives the group and those two. The member that joined
+    // from the other scope is in the workspace's export alone.
+    assert_eq!((of_kind(&all, "bead").len(), consists(&all)), (1, 3));
+    assert_eq!((of_kind(&acme, "bead").len(), consists(&acme)), (1, 2));
+    assert_eq!((of_kind(&beta, "bead").len(), consists(&beta)), (0, 0));
+    let group = of_kind(&all, "bead")[0]["record_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut whole = Follower::default();
+    whole.take(&all);
+    let mut scoped = Follower::of_one_scope();
+    scoped.take(&acme);
+    // One that follows the scope by the rule for a whole workspace.
+    let mut by_the_whole_rule = Follower::default();
+    by_the_whole_rule.take(&acme);
+    let event_of = |words: &str| -> String {
+        of_kind(&all, "chunk")
+            .into_iter()
+            .find(|chunk| chunk["text"].as_str().unwrap().contains(words))
+            .unwrap()["event_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // Erases an event and hands each follower what its export then adds.
+    let erase = |whole: &mut Follower, scoped: &mut Follower, words: &str| {
+        q.ok(&[
+            "erase",
+            "--reason",
+            "user_request",
+            "event",
+            &event_of(words),
+        ]);
+        let after = whole.acknowledged.to_string();
+        whole.take(&q.ok(&["export", "--workspace", "demo", "--after", &after]));
+        let after = scoped.acknowledged.to_string();
+        scoped.take(&q.ok(&["export", "--scope", "acme", "--after", &after]));
+    };
+    // What a follower of the first scope would hold if it started now.
+    let afresh = || -> Follower {
+        let mut follower = Follower::of_one_scope();
+        follower.take(&q.ok(&["export", "--scope", "acme"]));
+        follower
+    };
+    let live_groups = || {
+        count(
+            &q,
+            "SELECT count(*) FROM core_memory.beads WHERE kind = 'group' AND state = 'live'",
+        )
+    };
+
+    // Both of the first scope's members are erased. The group lives on in
+    // the member of the other scope, and every export still gives it.
+    erase(&mut whole, &mut scoped, "Change of plan:");
+    erase(&mut whole, &mut scoped, "write freeze");
+    assert_eq!(live_groups(), 1);
+    assert!(whole.held.contains_key(&group));
+    assert_eq!(whole.held, rebuilt(&q).held);
+    // The follower of the first scope was shown two members and both are
+    // gone. It keeps the group, as an export of its scope made now does.
+    assert!(scoped.held.contains_key(&group));
+    assert_eq!(scoped.held, afresh().held);
+    // By the rule for a whole workspace it would have dropped a group the
+    // engine still holds, and differed from that export by it.
+    let after = by_the_whole_rule.acknowledged.to_string();
+    by_the_whole_rule.take(&q.ok(&["export", "--scope", "acme", "--after", &after]));
+    assert!(!by_the_whole_rule.held.contains_key(&group));
+    assert_ne!(by_the_whole_rule.held, afresh().held);
+
+    // The last member is erased, and the group with it. The follower of
+    // the workspace is shown that member go and drops the group.
+    erase(&mut whole, &mut scoped, "Ready for the big bang cutover");
+    assert_eq!(live_groups(), 0);
+    assert!(!whole.held.contains_key(&group));
+    assert_eq!(whole.held, rebuilt(&q).held);
+    // The follower of the first scope is told nothing: the erasure is the
+    // other scope's. It still holds the group's record, which an export of
+    // its scope made now no longer gives. That record is all the two
+    // differ by, and it holds IDs and nothing of any text.
+    let fresh = afresh();
+    assert!(!fresh.held.contains_key(&group));
+    let stale: Vec<&String> = scoped
+        .held
+        .keys()
+        .filter(|key| !fresh.held.contains_key(*key))
+        .collect();
+    assert_eq!(stale, [&group]);
+    assert!(
+        fresh
+            .held
+            .iter()
+            .all(|(key, record)| scoped.held.get(key) == Some(record))
+    );
+    let record = &scoped.held[&group];
+    assert_eq!(record["bead_kind"], "group");
+    assert!(record.get("text").is_none(), "{record}");
+
+    // No model was asked for any of it.
+    assert_eq!(model.requests().len(), calls);
 }
