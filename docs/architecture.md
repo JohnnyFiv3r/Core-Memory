@@ -581,8 +581,9 @@ each one it applies and refuses a database whose history differs.
 2.0.0 released migrations 1 and 2, 2.1.0 migration 3, 2.2.0 migration 4 and
 2.3.0 migration 5, and they no longer change. 2.4.0 and 2.5.0 added none,
 and 2.6.0 released migrations 6 and 7. 2.6.1, 2.6.2 and 2.7.0 added none,
-2.8.0 released migration 8 and 2.9.0 migration 9. A database created by a
-build from before 2.0.0 must be recreated, not migrated.
+2.8.0 released migration 8 and 2.9.0 migration 9. 2.10.0 added none. A
+database created by a build from before 2.0.0 must be recreated, not
+migrated.
 
 Migration 9 adds `call_resolutions`, the view `call_outcomes` and the
 governance function `resolve_call` (see
