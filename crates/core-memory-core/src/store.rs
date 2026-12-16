@@ -1258,6 +1258,11 @@ pub enum NominatedCheck {
         /// The code of what last kept the check from being made, if
         /// anything did.
         problem: Option<String>,
+        /// Whether the statement waits with an arrow of another read as
+        /// well. Its one check then shows the beads of them all, which is
+        /// more than the two this request named: the queue makes it, in
+        /// its turn, and asking this request again makes no call.
+        shared: bool,
     },
     /// A check was made and settled the arrow. What it wrote, if anything,
     /// is among the record's edges, under this call.
@@ -1526,6 +1531,11 @@ pub trait Store {
     /// made now. The work is a judge's own (see [`Store::claim_judgment`]):
     /// a worker draining the queue makes the same check when it comes to
     /// it.
+    ///
+    /// Also `None` where the statement waits with an arrow of another
+    /// read as well. A statement has one check, which shows the beads of
+    /// all its arrows, and a request makes no call that shows more than
+    /// its own two beads: that check is the queue's alone.
     fn claim_nominated_check(
         &mut self,
         claim: &NominationClaim<'_>,

@@ -197,7 +197,9 @@ operator's, never the engine's: no code here finds, ranks or proposes one.
   contradiction: it is shown to every later read while it is open, and an
   edge is never deleted. A check shows the bead the arrows run from, the
   beads they are about, what the first read showed between them in time,
-  and a bounded number of beads that followed. Each bead is settled on its
+  and a bounded number of beads that followed. Those that followed are
+  shown only for an arrow a read of the judge's own held: the permit
+  decides it, not the caller. Each bead is settled on its
   own, by what both reads support: none
   is ended that two reads did not end, and none is put in dispute that two
   reads did not find at odds. The setting `second_read` turns this off;
@@ -215,6 +217,13 @@ operator's, never the engine's: no code here finds, ranks or proposes one.
   checks without a host. Naming a pair asks for its check at once, as a
   maintenance pass may: its statement was stored before it was named. A
   longer wait that statement's check already has is kept.
+- A pair an operator named is its two beads in every call made for it:
+  the read, the repair of its reply, and the check, whoever makes the
+  check and however long after. Code adds nothing to a pair it did not
+  pick. A request makes the check only of what its own read held. Where
+  the statement waits with an arrow of another read as well, its one
+  check shows the beads of them all, and that check is the queue's to
+  make: the request makes no call for it.
 - Recall never gives a held arrow as a written one. The bead it would end
   or dispute is current and not disputed on that account, and lists the
   arrow and the later bead as `proposed`; the answer's arrows are written

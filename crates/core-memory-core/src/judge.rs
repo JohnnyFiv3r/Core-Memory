@@ -408,7 +408,9 @@ pub struct JudgeConfig {
     /// Most beads that follow the new one in time that a check is shown,
     /// beside those the arrows are about and those between them. A check
     /// is rare, and what follows a statement is where its answer most
-    /// often is, so this is generous.
+    /// often is, so this is generous. It is for arrows the judge's own
+    /// reads held: the check of a pair an operator named shows the pair
+    /// and no other bead, whatever this is set to.
     #[serde(default = "default_max_check_later_beads")]
     pub max_check_later_beads: u32,
     /// Times a bead is handed to the judge before it is set aside as
