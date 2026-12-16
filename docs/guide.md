@@ -603,8 +603,8 @@ relationship does more harm than a wrong type.
 ```toml
 [judge]
 binding = "small"
-# max_window_beads = 48      # most memories shown beside the new ones, in all
-# window_ms = 604800000      # not set by default: also leave out any written further off than this
+# max_window_beads = 48      # memories shown beside the new ones; up to a third more, see below
+# window_ms = 604800000      # not set by default: how far off a memory chosen by time may be
 # max_window_bytes = 64000   # most bytes of their text, in all
 # max_conflict_beads = 6     # most memories of open disputes, taken first
 # max_new_beads = 8          # new memories in one read
@@ -613,21 +613,43 @@ binding = "small"
 # max_check_later_beads = 24 # most memories that followed the statement that a check is shown
 ```
 
-The list stops at `max_window_beads` or `max_window_bytes`, whichever is
-reached first. The memories of open disputes and those a source names are
-taken first, then the others nearest in time first, so the ones farthest in
-time are the first to be left out. The judge sees the chosen ones in time
-order. Raising `max_window_beads` adds text only if there are more memories to
-show and `max_window_bytes` leaves room.
+The list is filled in this order: the memories of open disputes, up to
+`max_conflict_beads`; then those of the events a new memory's source names;
+then the others nearest in time, written before or after it. The judge sees
+the chosen ones in time order. The list ends at the first memory that would
+pass its length or `max_window_bytes`, so fewer than `max_window_beads` may
+be shown. Raising `max_window_beads` adds text only if there are more
+memories to show and `max_window_bytes` leaves room.
 
-How many are shown is the only limit on how old they may be. A new memory
-is read beside the 48 before it whether they were written this morning or
-last spring, so a plan made in one month is still shown beside what became
-of it in the next. In a store that fills fast, 48 memories reach back
-hours. In a slow one they reach back as far as it takes, and every new
-memory is then worth a judge's call, where one with nothing near it in
-time used to be settled without one. Set `window_ms` to leave out what is
-older than that, as every version before 2.6 did at seven days.
+The list's length is `max_window_beads`, and up to a third more, 64 where
+it is 48, so that it can keep its start. A list of exactly 48 would begin
+with a different memory at every read. Instead, where no memory that may
+be shown was written after the new ones, however long after, it begins
+where the read before it began and grows, and where that would take more
+than 64 it starts again at 48. It does not grow either where more
+memories follow the new ones than the engine reads to look for one, fifty
+for each of `max_window_beads`, as with a long queue still to be judged.
+Where it does keep its start, a read often begins with the same text as
+the one before, and a provider that keeps what it was sent charges a
+fraction of the price for that part: Anthropic a tenth or less when the
+next read comes within five minutes, where the engine marks the part to
+keep, and OpenAI by itself. The text can differ all the same, as where a
+memory in it has since been ended, or its thread is now named because
+another memory of the thread is shown. A provider that keeps nothing is
+sent up to a third more memories for the same result, and how much more
+text that is depends on how long they are. `max_window_bytes` is a hard
+limit all the same, and a list it cuts short may not keep its start.
+
+The memories chosen by time are the nearest, however long ago they were
+written, so a plan made in one month is still shown beside what became of
+it in the next. In a store that fills fast, 48 memories reach back hours.
+In a slow one they reach back as far as it takes, and a new memory then
+nearly always has others to be read beside, which makes it worth a judge's
+call. A single new memory with nothing that may be shown beside it is
+settled without one. Set `window_ms` to leave out the memories chosen by
+time that lie further off than that, before or after. It does not leave out
+those of open disputes or of events a source names. Every version before
+2.6 set this limit, at seven days.
 
 The judge needs each scope's consent to its destination, as a reader does,
 and `core-memory read run`, `read status`, `read queue` and `serve` work for
@@ -691,7 +713,8 @@ What it says is stored as IDs and fixed words, never as text:
 Code decides nothing here but what the judge is shown, and it goes by time
 and by what a source names: an event's `revision_of`, `reply_to` or
 `parent` brings the beads of the event it names into the judge's view,
-however long ago it was. It never proposes a pair or an edge. What a source
+however long ago it was: up to four for each new memory, and one of each
+event named before a second of any. It never proposes a pair or an edge. What a source
 says it replaced is ended without the judge, as
 [Versions of one thing](#versions-of-one-thing) says; the judge is still
 shown it, and still says how the two relate.
@@ -1182,9 +1205,10 @@ curl -s localhost:7600/v1/search -H "Authorization: Bearer $TOKEN" \
  "hits": [{"bead_id": "0f2ad611-…", "rank": 7.4, "by": "words"}, …]}
 ```
 
-It is the search a recall makes, with the same `match`, `search` and
-`scopes`, the same use of an embedder and the same time limit, and a token
-needs `recall` for it as for a recall. What differs:
+It is the search a recall makes, with the same `match`, `search`, `scopes`
+and [sources](#searching-some-sources-only), the same use of an embedder
+and the same time limit, and a token needs `recall` for it as for a
+recall. What differs:
 
 - **Depth.** `hits` holds at most `depth` matches, best first: 200 unless
   asked, at most 2000. They come in the order a recall gives its matches,
@@ -1238,6 +1262,61 @@ of a real store, of about 1,300 bytes each, it took about 0.3 seconds.
 
 [Selecting over memory](#selecting-over-memory) shows the IDs joined to the
 store in one query.
+
+### Searching some sources only
+
+Every event carries the name of its source, `source_ns`. A recall or a
+search can be kept to what some sources sent, or to everything but what
+some sent. A store that holds an assistant's own memory notes beside the
+sessions they were written in can be asked for the notes alone, or for the
+sessions without them:
+
+```bash
+core-memory recall what did we decide about billing --source claude-code/memory
+core-memory search billing --except-source claude-code/memory --except-source codex/memory
+```
+
+```bash
+curl -s localhost:7600/v1/recall -H "Authorization: Bearer $TOKEN" \
+    -d '{"query": "what did we decide about billing", "sources": ["claude-code/memory"]}'
+```
+
+- **It is the search of those sources alone.** Which chunks match, how
+  much each word counts, how many matched and where `limit` or `depth`
+  cuts are all worked out from what those sources sent, by words and by
+  meaning. A better match from another source changes nothing in the
+  search, and `matched` and `compared` count nothing of another source. A
+  store that held only those sources would find the same matches.
+- **It confines the search and nothing after it.** What a judge said
+  replaced a match follows it, and the version in force stands in for a
+  match its source replaced, whichever source sent either: a note a later
+  message corrected comes with the message after it. Arrows are followed
+  from a match to what any source sent. To read one source's statements
+  only, keep the beads whose `event.key.source_ns` is that source.
+- **A name is matched whole.** `claude-code` does not name
+  `claude-code/memory`, and letters are compared as written. A name that
+  no event carries matches nothing, and the answer does not say which
+  names exist.
+- **One list or the other.** `sources` and `except_sources` each take 1 to
+  32 names and are not given together. An empty list, a longer one, a
+  name no event could carry and both lists at once are refused as
+  `bad_sources`.
+- **It only narrows.** A token's scopes still apply. With `chunks`, a
+  chunk is searched when it is named and its source is searched.
+- **The query is sent to the embedder only if something that would be
+  searched has a vector** to compare it with.
+
+It costs one lookup for each chunk that holds a word of the query, to find
+which source sent it, and the words are still looked up in the index of
+the whole store. So a search kept to a small source costs about what the
+same search of everything does, and one that keeps most of a store costs
+up to about twice that. Where measured, in a store of 100,000 chunks of 60
+words each, one in a hundred of them from the source named: a query whose
+words 7 in 100 chunks hold took 70 milliseconds of everything, 50 kept to
+that source and 115 with it left out; a query that nearly every chunk
+holds a word of took 0.7 seconds, 0.8 and 1.4. By meaning, every vector of
+the scopes is read as before and each is looked up the same way; that was
+not measured.
 
 ### Recalling by meaning
 

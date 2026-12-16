@@ -73,6 +73,7 @@ fn ask(query: &str) -> RecallQuery {
         include_ended: false,
         matching: core_memory_contract::RecallMatch::Any,
         search: core_memory_core::Search::Words,
+        sources: core_memory_core::Sources::All,
         meaning: core_memory_core::MeaningLeg::Without(
             core_memory_contract::RecallMeaning::NotAsked,
         ),

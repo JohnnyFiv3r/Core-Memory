@@ -226,6 +226,20 @@ enum Command {
         /// configured, and the answer says which were.
         #[arg(long, value_enum)]
         search: Option<SearchArg>,
+        /// Search only what came from this source, named by the
+        /// `source_ns` of its events. Repeat it for more, up to 32. Nothing
+        /// of another source is searched, counted or weighed. Without it,
+        /// every source.
+        #[arg(
+            long = "source",
+            allow_hyphen_values = true,
+            conflicts_with = "except_sources"
+        )]
+        sources: Vec<String>,
+        /// Leave out what came from this source. Repeat it for more, up to
+        /// 32. Not with `--source`.
+        #[arg(long = "except-source", allow_hyphen_values = true)]
+        except_sources: Vec<String>,
     },
     /// Find the beads that match some words, as IDs: the search a recall
     /// makes, read up to 2000 matches deep. Prints one JSON answer with
@@ -256,6 +270,20 @@ enum Command {
         /// weighed. Without it, every chunk of the scopes searched.
         #[arg(long = "chunk")]
         chunks: Vec<ChunkId>,
+        /// Search only what came from this source, named by the
+        /// `source_ns` of its events. Repeat it for more, up to 32. Nothing
+        /// of another source is searched, counted or weighed. Without it,
+        /// every source.
+        #[arg(
+            long = "source",
+            allow_hyphen_values = true,
+            conflicts_with = "except_sources"
+        )]
+        sources: Vec<String>,
+        /// Leave out what came from this source. Repeat it for more, up to
+        /// 32. Not with `--source`.
+        #[arg(long = "except-source", allow_hyphen_values = true)]
+        except_sources: Vec<String>,
     },
     /// Erase whole messages. Their text and metadata are removed for good;
     /// their IDs stay and refuse the same messages if they are offered again.
@@ -623,6 +651,8 @@ fn main() -> ExitCode {
             follow,
             include_ended,
             search,
+            sources,
+            except_sources,
         } => recall(
             config,
             RecallRequest {
@@ -639,6 +669,8 @@ fn main() -> ExitCode {
                     SearchArg::Words => RecallSearch::Words,
                     SearchArg::Meaning => RecallSearch::Meaning,
                 }),
+                sources: (!sources.is_empty()).then_some(sources),
+                except_sources: (!except_sources.is_empty()).then_some(except_sources),
             },
         ),
         Command::Search {
@@ -648,6 +680,8 @@ fn main() -> ExitCode {
             depth,
             search,
             chunks,
+            sources,
+            except_sources,
         } => search_ids(
             config,
             SearchRequest {
@@ -663,6 +697,8 @@ fn main() -> ExitCode {
                     SearchArg::Meaning => RecallSearch::Meaning,
                 }),
                 chunks: (!chunks.is_empty()).then_some(chunks),
+                sources: (!sources.is_empty()).then_some(sources),
+                except_sources: (!except_sources.is_empty()).then_some(except_sources),
             },
         ),
         Command::Erase {

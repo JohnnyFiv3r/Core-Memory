@@ -22,7 +22,7 @@ use core_memory_contract::{
 use crate::engine::ScopeGrants;
 use crate::error::StoreError;
 use crate::model::{BudgetConfig, Usage};
-use crate::recall::{RecallQuery, SearchQuery};
+use crate::recall::{RecallQuery, SearchQuery, Sources};
 
 /// Whether a scope takes new events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -783,9 +783,24 @@ pub enum WindowOf<'a> {
     /// bead. Up to `conflict_beads` beads of open disputes come first,
     /// whatever their time: two beads that contradict each other, or of
     /// which one says the other is wrong, while both are current.
+    ///
+    /// A window keeps its start. Where no bead that may be shown stands
+    /// after the new ones, however long after, it opens with the bead the
+    /// judge's read before this one opened with, and so holds more than
+    /// `max_beads`: `spare_beads` more at most. A window that would hold
+    /// more than that starts again from the nearest `max_beads`. So
+    /// whatever a window of `max_beads` would hold is shown. `max_bytes`
+    /// bounds every window: where the bytes do not reach back to that
+    /// bead, the window is the nearest beads that fit.
+    ///
+    /// A read that keeps its start usually opens with the same text as the
+    /// one before, which a provider that keeps what it was sent can charge
+    /// less for. Not always: how a bead is written depends on what else is
+    /// shown and what has been recorded since.
     Near {
         within_ms: Option<u64>,
         max_beads: u32,
+        spare_beads: u32,
         max_bytes: u64,
         conflict_beads: u32,
     },
@@ -1443,15 +1458,16 @@ pub trait Store {
     /// [`Store::finish_call`] records it.
     fn finish_embedding(&mut self, finish: &EmbedFinish<'_>) -> Result<CallFinished, StoreError>;
 
-    /// Whether a question asked of `scopes`, and of `chunks` alone if any
-    /// are named, could be compared with vectors of the embedder
-    /// `embedder_rev` at all, before anything is sent to have the question
-    /// embedded. Only vectors of scopes that allow `destination` now are
-    /// compared.
+    /// Whether a question asked of `scopes`, of `chunks` alone if any are
+    /// named and of `sources` alone, could be compared with vectors of the
+    /// embedder `embedder_rev` at all, before anything is sent to have the
+    /// question embedded. Only vectors of scopes that allow `destination`
+    /// now are compared.
     fn meaning_ready(
         &mut self,
         scopes: &ScopeGrants,
         chunks: Option<&[ChunkId]>,
+        sources: &Sources,
         destination: &str,
         embedder_rev: &Sha256Digest,
     ) -> Result<MeaningReady, StoreError>;

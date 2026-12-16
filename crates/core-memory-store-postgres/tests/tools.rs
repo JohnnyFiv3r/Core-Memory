@@ -157,6 +157,7 @@ fn a_tool_call_is_one_bead_read_whole_and_recorded_in_a_few_words() {
     let transport = ScriptedTransport::new(vec![tests_failed(&ModelRequest {
         system: String::new(),
         user: String::new(),
+        stable_cuts: Vec::new(),
         response_schema: Value::Null,
         enforce_schema: true,
         max_output_tokens: 0,
@@ -444,6 +445,7 @@ fn a_call_that_fails_is_recorded_and_tried_again_later() {
         tests_failed(&ModelRequest {
             system: String::new(),
             user: String::new(),
+            stable_cuts: Vec::new(),
             response_schema: Value::Null,
             enforce_schema: true,
             max_output_tokens: 0,
