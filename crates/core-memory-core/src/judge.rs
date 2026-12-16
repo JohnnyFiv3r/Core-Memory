@@ -302,13 +302,16 @@ Answer with JSON only. Give one item for every memory other than the new one, an
 pub struct JudgeConfig {
     /// The binding that judges. Configuring it turns judging on.
     pub binding: String,
-    /// How far in time a bead may lie from a new bead and still be shown
-    /// with it, before or after. Not set, there is no such limit: the
-    /// nearest beads are shown however long ago they were, and
-    /// `max_window_beads` alone says how many.
+    /// How far in time a bead chosen by time may lie from a new bead and
+    /// still be shown with it, before or after. The beads of open disputes
+    /// and of events a source names are not held to it. Not set, there is
+    /// no such limit: the nearest beads are shown however long ago they
+    /// were, as far as `max_window_beads` and `max_window_bytes` allow.
     #[serde(default)]
     pub window_ms: Option<u64>,
-    /// Most beads shown beside the new ones in one read.
+    /// How many beads are shown beside the new ones in one read, where
+    /// there are as many and `max_window_bytes` leaves room. A window may
+    /// hold up to a third more, to open where the read before it did.
     #[serde(default = "default_max_window_beads")]
     pub max_window_beads: u32,
     /// Most bytes of content shown beside the new ones in one read.
@@ -535,7 +538,15 @@ fn names_event(reference: &ObjectRef, from: &EventKey, target: &EventKey) -> boo
 /// it, before the stored beads that came after it. The handles say which
 /// are new, and the list after it names them again, as the ones the reply
 /// must have an entry for.
-fn user_message(shown: &Shown) -> String {
+///
+/// With the text come the places it may be cut ([`ModelRequest::stable_cuts`]):
+/// after every [`STABLE_STEP`] beads of the window that stand before the
+/// first new bead. A window keeps its start from one read to the next, so
+/// the next read of the workspace usually opens with the same bytes, which a
+/// provider that keeps prompts can charge less for. Not always: how a bead
+/// is written depends on what else is shown and recorded. Counted from the
+/// start, the cuts of one read are cuts of the next.
+fn user_message(shown: &Shown) -> (String, Vec<usize>) {
     let listing = Listing::of(shown);
     let beads = &listing.beads;
     let scopes = Handles::assign('S', beads.iter().map(|b| b.scope.as_str()), 1);
@@ -637,22 +648,43 @@ fn user_message(shown: &Shown) -> String {
     // The window and the new beads each come in the order of their times.
     // Sorted together, a bead keeps its place among those of its own time.
     memories.sort_by_key(|(order, _)| *order);
-    let memories: Vec<String> = memories.into_iter().map(|(_, memory)| memory).collect();
     let new: Vec<String> = (listing.window..beads.len())
         .map(|index| listing.handle(index))
         .collect();
-    format!(
-        "{{\"memories\":[\n{}\n],\n\"new\":{}}}",
-        memories.join(",\n"),
-        json!(new)
-    )
+    let mut text = String::from("{\"memories\":[\n");
+    let mut cuts = Vec::new();
+    // Whether every bead written so far is one of the window.
+    let mut stored_only = true;
+    for (place, ((_, _, index), memory)) in memories.iter().enumerate() {
+        if place > 0 {
+            text.push_str(",\n");
+            if stored_only && place % STABLE_STEP == 0 {
+                cuts.push(text.len());
+            }
+        }
+        stored_only &= !listing.is_new(*index);
+        text.push_str(memory);
+    }
+    // Writing to a String cannot fail.
+    let _ = write!(text, "\n],\n\"new\":{}}}", json!(new));
+    (text, cuts)
 }
+
+/// How many beads of the window stand between one place a read's text may
+/// be cut and the next. A provider finds what it kept only at a cut, so the
+/// last beads of a window, fewer than this, are sent as new each time. And
+/// it looks back a bounded number of cuts for what it kept, twenty at the
+/// one that says, so a window may grow by twenty times this between two
+/// reads and still be found.
+const STABLE_STEP: usize = 4;
 
 /// Builds the request for one read: what each new bead is related to.
 pub fn render(shown: &Shown, max_output_tokens: u32) -> ModelRequest {
+    let (user, stable_cuts) = user_message(shown);
     ModelRequest {
         system: SYSTEM_PROMPT.to_string(),
-        user: user_message(shown),
+        user,
+        stable_cuts,
         response_schema: reply_schema(),
         enforce_schema: true,
         max_output_tokens,
@@ -664,9 +696,11 @@ pub fn render(shown: &Shown, max_output_tokens: u32) -> ModelRequest {
 /// instructions and the reply are the check's own: it is asked one thing
 /// of every bead, and has to answer it.
 pub fn render_check(shown: &Shown, max_output_tokens: u32) -> ModelRequest {
+    // A check shows a few beads, once: nothing of it comes again.
     ModelRequest {
         system: CHECK_PROMPT.to_string(),
-        user: user_message(shown),
+        user: user_message(shown).0,
+        stable_cuts: Vec::new(),
         response_schema: check_schema(),
         enforce_schema: true,
         max_output_tokens,
@@ -4570,5 +4604,81 @@ mod tests {
         }
         // Every arrow but a group bead's own is one a judge may give.
         assert_eq!(judged_arrows().count(), Arrow::ALL.len() - 1);
+    }
+
+    /// `count` beads a minute apart, the first numbered `from`.
+    fn run(from: u8, count: u8) -> Vec<ShownBead> {
+        (from..from + count)
+            .map(|n| bead(n, i64::from(n), &format!("Statement {n}.")))
+            .collect()
+    }
+
+    #[test]
+    fn a_read_says_where_its_window_can_be_cut_and_the_next_read_opens_the_same() {
+        // Ten beads stored and one new: cut after the fourth and the
+        // eighth, each at the start of a line.
+        let first = render(&read_of(run(1, 10), run(11, 1)), 2000);
+        assert_eq!(first.stable_cuts.len(), 2);
+        for cut in &first.stable_cuts {
+            assert!(first.user[..*cut].ends_with(",\n"));
+            assert!(first.user[*cut..].starts_with("{\"id\":\"B"));
+        }
+        assert_eq!(
+            first.user[..first.stable_cuts[0]].matches("\"id\"").count(),
+            4
+        );
+        assert_eq!(
+            first.user[..first.stable_cuts[1]].matches("\"id\"").count(),
+            8
+        );
+
+        // The next read shows the same ten and the one that was new, and
+        // one more. All that stood before the last cut opens it unchanged,
+        // and it is cut in the same places and once more.
+        let next = render(&read_of(run(1, 11), run(12, 2)), 2000);
+        let kept = *first.stable_cuts.last().unwrap();
+        assert!(next.user.starts_with(&first.user[..kept]));
+        assert_eq!(next.stable_cuts[..2], first.stable_cuts[..]);
+        assert_eq!(next.stable_cuts.len(), 2);
+        let grown = render(&read_of(run(1, 13), run(14, 1)), 2000);
+        assert_eq!(grown.stable_cuts.len(), 3);
+        assert!(grown.user.starts_with(&next.user[..kept]));
+
+        // A window that opens with another bead has nothing in common
+        // with it: every bead's handle counts from the first.
+        let moved = render(&read_of(run(2, 10), run(12, 1)), 2000);
+        assert!(!moved.user.starts_with(&first.user[..first.stable_cuts[0]]));
+    }
+
+    #[test]
+    fn nothing_is_cut_after_a_new_bead_or_in_a_short_window_or_a_check() {
+        // A new bead written before the stored ones stands first in the
+        // list: nothing after it comes again.
+        let early = render(&read_of(run(2, 10), run(1, 1)), 2000);
+        assert!(early.stable_cuts.is_empty());
+        // One written among them ends the part that does.
+        let mut window = run(1, 5);
+        window.extend(run(7, 5));
+        let among = render(&read_of(window, run(6, 1)), 2000);
+        assert_eq!(among.stable_cuts.len(), 1);
+        // Fewer beads than one step: sent whole.
+        assert!(
+            render(&read_of(run(1, 3), run(4, 1)), 2000)
+                .stable_cuts
+                .is_empty()
+        );
+        // A window that ends at a step is cut at its end.
+        assert_eq!(
+            render(&read_of(run(1, 4), run(5, 1)), 2000)
+                .stable_cuts
+                .len(),
+            1
+        );
+        // A check shows a few beads once.
+        assert!(
+            render_check(&read_of(run(1, 10), run(11, 1)), 2000)
+                .stable_cuts
+                .is_empty()
+        );
     }
 }
