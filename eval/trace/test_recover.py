@@ -37,7 +37,7 @@ def export(arrows=(), groups=(), scope="demo"):
         name = f"s{n}"
         records.append(
             {"record_kind": "event", "event_id": f"e-{name}", "seq": n, "time_at": f"2024-01-{n:02d}T09:00:00Z",
-             "key": {"scope": scope, "external_id": name}}
+             "chunk_count": 1, "key": {"scope": scope, "external_id": name}}
         )
         records.append(
             {"record_kind": "chunk", "chunk_id": f"c-{name}", "event_id": f"e-{name}", "ordinal": 0,
@@ -354,6 +354,44 @@ not = ["ends"]
                 self.assertIn(said, done.stderr)
                 self.assertNotIn("truncated", done.stderr)
 
+    def test_an_export_that_lacks_a_chunk_is_not_scored(self):
+        # Every line is a record, and the last event's one chunk is not
+        # there: the file was cut short between two records.
+        cut = run(export()[:-1], pairs=PLAN)
+        self.assertNotEqual(cut.returncode, 0)
+        self.assertIn("one of its events has 0 of its chunks here, of 1", cut.stderr)
+        # Two chunks where it says one, and one numbered past the count.
+        for ordinal in (0, 1):
+            doubled = export()
+            doubled.append({**doubled[1], "chunk_id": "c-again", "ordinal": ordinal})
+            self.assertIn("has 2 of its chunks here, of 1", run(doubled, pairs=PLAN).stderr)
+        misnumbered = export()
+        misnumbered[1]["ordinal"] = 1
+        self.assertIn("has 1 of its chunks here, of 1", run(misnumbered, pairs=PLAN).stderr)
+        # An event of an export says how many chunks it has.
+        unsaid = export()
+        del unsaid[0]["chunk_count"]
+        done = run(unsaid, pairs=PLAN)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("does not say how many chunks it has", done.stderr)
+        for refused in (cut, done):
+            self.assertNotIn("rent the hall", refused.stderr)
+
+    def test_chunks_are_put_back_with_nothing_between_them(self):
+        # A chunk may end inside a word. Put back as stored, the word is
+        # whole and a search by it finds the statement.
+        records = export()
+        for record in records:
+            if record.get("chunk_id") == "c-s12":
+                record["text"] = "Street."
+        first = next(i for i, r in enumerate(records) if r.get("chunk_id") == "c-s1")
+        records[first - 1]["chunk_count"] = 2
+        records[first]["text"] = "We will rent the hall on Elm Str"
+        records.insert(first + 1, {**records[first], "chunk_id": "c-s1b", "ordinal": 1,
+                                   "text": "eet for the spring concert."})
+        rows = table(run(records, pairs=PLAN).stdout, "Looking back")
+        self.assertEqual(rows[0][1], "1")
+
     def test_a_history_that_undoes_nothing_gives_no_count_of_it(self):
         plan = [{"id": "plan", "statements": ["s1", "s6", "s12"]}]
         self.assertNotIn("no longer stands", run(export(arrows=[("s12", "s1")]), pairs=plan).stdout)
@@ -428,7 +466,7 @@ class Journal(unittest.TestCase):
         records = []
         for n, e in enumerate(events, 1):
             records.append({"record_kind": "event", "event_id": f"e{n}", "seq": n, "time_at": e["occurred_at"]["at"],
-                            "key": {"scope": "log", "external_id": e["external_id"]}})
+                            "chunk_count": 1, "key": {"scope": "log", "external_id": e["external_id"]}})
             records.append({"record_kind": "chunk", "chunk_id": f"c{n}", "event_id": f"e{n}", "ordinal": 0,
                             "text": e["content"]["text"]})
         done = run(records, journal=JOURNAL)

@@ -157,7 +157,9 @@ class Store:
             if r["record_kind"] == "chunk" and r["event_id"] in by_event:
                 bead[r["chunk_id"]] = by_event[r["event_id"]]
                 text[by_event[r["event_id"]]].append((r["ordinal"], r.get("text", "")))
-        self.text = {x: " ".join(t for _, t in sorted(text[x])) for x in self.ids}
+        # Chunks partition an event's text exactly, so they are put back with
+        # nothing between them: a word cut by a chunk's end is one word.
+        self.text = {x: "".join(t for _, t in sorted(text[x])) for x in self.ids}
         self.docs = {x: words(t) for x, t in self.text.items()}
         groups = {r["bead_id"] for r in records if r["record_kind"] == "bead" and r.get("bead_kind") == "group"}
         self.next = collections.defaultdict(set)
@@ -243,8 +245,24 @@ def read_export(path):
                 sys.exit(f"{path}, line {number} is not a record of an export. Export the scope again: a file cut "
                          "short or mixed with other output is not scored.")
             records.append(value)
-    if not any(r["record_kind"] == "event" for r in records):
+    events = [r for r in records if r["record_kind"] == "event"]
+    if not events:
         sys.exit(f"{path} holds no events, so there is nothing to score")
+    # An export writes each event with every chunk of it. One whose chunks
+    # are not all there was cut short, and would be searched by part of what
+    # it says.
+    held = collections.defaultdict(list)
+    for r in records:
+        if r["record_kind"] == "chunk":
+            held[r.get("event_id")].append(r.get("ordinal"))
+    for r in events:
+        count, mine = r.get("chunk_count"), held[r.get("event_id")]
+        if type(count) is not int:
+            sys.exit(f"{path}: one of its events does not say how many chunks it has, so this is not the export "
+                     "of a store.")
+        if len(mine) != count or sorted(o for o in mine if type(o) is int) != list(range(count)):
+            sys.exit(f"{path}: one of its events has {len(mine)} of its chunks here, of {count}. Export the "
+                     "scope again: a file cut short is not scored.")
     return records
 
 

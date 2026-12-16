@@ -233,6 +233,13 @@ causes is right to leave it.
 allowed and how many statements one returns, and `--window 48` how far
 apart a pair must lie. `--effort medium` is passed to the model.
 
+A search ranks a statement by all of its text and shows the judge the
+first 400 characters of it. Where what led to the new statement is said
+further in, the judge cannot read it, and the report says how many of the
+statements searched are longer than that. `--shown` sets the number, and
+`--shown 0` shows each statement whole, at the price of its length for
+every search that returns it.
+
 A model of another provider is called through a file of your own, given
 with `--driver`. It defines `Driver`, with the four methods of the
 `Anthropic` class in `explore.py`: begin a conversation, take one turn,

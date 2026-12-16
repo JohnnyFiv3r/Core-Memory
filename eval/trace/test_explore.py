@@ -111,7 +111,7 @@ def export(scope="demo"):
         name = f"s{n}"
         records.append(
             {"record_kind": "event", "event_id": f"e-{name}", "seq": n, "time_at": f"2024-01-{n:02d}T09:00:00Z",
-             "key": {"scope": scope, "external_id": name}, "actor": {"id": "Ana"}}
+             "chunk_count": 1, "key": {"scope": scope, "external_id": name}, "actor": {"id": "Ana"}}
         )
         records.append(
             {"record_kind": "chunk", "chunk_id": f"c-{name}", "event_id": f"e-{name}", "ordinal": 0,
@@ -187,6 +187,29 @@ def table(out, title):
 
 
 class Explore(unittest.TestCase):
+    def test_a_long_statement_is_shown_by_its_start_unless_asked_whole(self):
+        # The plan, and then far more than 400 characters, with a word at
+        # the very end that only the whole statement holds.
+        records = export()
+        for record in records:
+            if record.get("chunk_id") == "c-s1":
+                record["text"] = TEXT["s1"] + " and so on" * 60 + " LASTWORD"
+        hits = lambda ran: [hit for content in ran.sent("result") for hit in json.loads(content)]
+        ran = run(records=records, pairs=PLAN)
+        self.assertEqual(ran.returncode, 0, ran.err)
+        plan = [hit["text"] for hit in hits(ran) if "rent the hall" in hit["text"]]
+        self.assertTrue(plan and all(len(text) == 400 and "LASTWORD" not in text for text in plan), plan)
+        self.assertIn("Statements searched that are longer than the 400 characters a judge is shown of one: 1.",
+                      ran.out)
+        whole = run(records=records, pairs=PLAN, extra=("--window", "5", "--shown", "0"))
+        self.assertEqual(whole.returncode, 0, whole.err)
+        plan = [hit["text"] for hit in hits(whole) if "rent the hall" in hit["text"]]
+        self.assertTrue(plan and all(text.endswith("LASTWORD") for text in plan), plan)
+        self.assertNotIn("Statements searched that are longer", whole.out)
+        # Nothing is said of it where no statement is that long.
+        self.assertNotIn("Statements searched that are longer", run().out)
+        self.assertNotEqual(run(extra=("--shown", "-1")).returncode, 0)
+
     def test_the_judge_finds_by_its_own_searches_what_its_words_do_not(self):
         ran = run()
         self.assertEqual(ran.returncode, 0, ran.err)
@@ -639,7 +662,8 @@ class Explore(unittest.TestCase):
         records = []
         for n, e in enumerate(events, 1):
             records.append({"record_kind": "event", "event_id": f"e{n}", "seq": n, "time_at": e["occurred_at"]["at"],
-                            "key": {"scope": "log", "external_id": e["external_id"]}, "actor": e["actor"]})
+                            "chunk_count": 1, "key": {"scope": "log", "external_id": e["external_id"]},
+                            "actor": e["actor"]})
             records.append({"record_kind": "chunk", "chunk_id": f"c{n}", "event_id": f"e{n}", "ordinal": 0,
                             "text": e["content"]["text"]})
         with open(JOURNAL, "rb") as f:

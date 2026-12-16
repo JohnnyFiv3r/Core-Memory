@@ -4,7 +4,8 @@
                (--cases <cases.toml> | --journal <journal.toml> | --pairs <pairs.json>)
                [--driver <driver.py>] [--effort medium]
                [--also <events.jsonl> ...]
-               [--window 48] [--searches 6] [--results 8] [--out <details.jsonl>]
+               [--window 48] [--searches 6] [--results 8] [--shown 400]
+               [--out <details.jsonl>]
 
 This calls a live model and costs money. recover.py, beside it, does not.
 
@@ -348,14 +349,19 @@ def run(records, scope, entries, driver, args, also_text, also_who, out):
         return "\n".join(w)
 
     allowed = args.searches * args.results
-    found, sizes = {}, []
+    found, sizes, long = {}, [], set()
     for l in laters:
         memory = Memory(store, l, args.window, also)
         sizes.append(len(memory.docs))
         before = store.ids[max(0, pos[l] - 5):pos[l]]
         user = ("The statements just before it:\n" + "\n".join(f"- {who[x]}: {text[x]}" for x in before)
                 + f"\n\nThe new statement, by {who[l]}:\n{text[l]}")
-        got = explore(driver, memory, lambda x: text[x][:400], lambda x: who[x], user, args.searches, args.results)
+        # A search ranks a statement by all of its text and shows the judge
+        # its start. --shown says how much, and 0 shows it whole.
+        cut = (lambda x: text[x][:args.shown]) if args.shown else (lambda x: text[x])
+        if args.shown:
+            long.update(x for x in memory.docs if len(text[x]) > args.shown)
+        got = explore(driver, memory, cut, lambda x: who[x], user, args.searches, args.results)
         got["fixed"] = memory.ranked(store.docs[l])
         got["own"] = memory.own
         found[l] = got
@@ -380,6 +386,9 @@ def run(records, scope, entries, driver, args, also_text, also_who, out):
     w.append(f"{len(laters)} statements explored, the later one of {len(far)} pairs more than {args.window} "
              f"apart. The memory searched held {min(sizes)} to {max(sizes)} statements, {len(also)} of them "
              f"from --also.\n")
+    if long:
+        w.append(f"Statements searched that are longer than the {args.shown} characters a judge is shown of "
+                 f"one: {len(long)}. What one says past that it could not read. --shown 0 shows each whole.\n")
     names = {"history": "Histories", "control": "Controls"}
     w.append("| The earlier statement | " + " | ".join(f"{names[k]} ({len(of[k])})" for k in kinds) + " |")
     w.append("|---|" + "---|" * len(kinds))
@@ -475,14 +484,15 @@ def main():
     ap.add_argument("--window", type=int, default=48)
     ap.add_argument("--searches", type=int, default=6)
     ap.add_argument("--results", type=int, default=8)
+    ap.add_argument("--shown", type=int, default=400)
     ap.add_argument("--out")
     args = ap.parse_args()
     if sum(map(bool, (args.cases, args.pairs, args.journal))) != 1:
         sys.exit("explore.py: give --cases, --journal or --pairs, one of them")
     if not args.model:
         sys.exit("explore.py: give --model, the model that judges")
-    if args.searches < 1 or args.results < 1 or args.window < 0:
-        sys.exit("explore.py: --searches and --results are 1 or more, and --window 0 or more")
+    if args.searches < 1 or args.results < 1 or args.window < 0 or args.shown < 0:
+        sys.exit("explore.py: --searches and --results are 1 or more, and --window and --shown 0 or more")
     records = recover.read_export(args.export)
     if args.cases:
         entries = recover.cases_pairs(args.cases)
