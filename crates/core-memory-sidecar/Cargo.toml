@@ -27,6 +27,7 @@ core-memory-model-anthropic.workspace = true
 core-memory-model-chatgpt.workspace = true
 core-memory-model-http.workspace = true
 core-memory-model-openai.workspace = true
+core-memory-source-claude-code.workspace = true
 core-memory-source-jsonl.workspace = true
 core-memory-store-postgres.workspace = true
 getrandom.workspace = true

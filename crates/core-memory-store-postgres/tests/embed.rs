@@ -549,6 +549,8 @@ fn a_vector_is_stored_once_and_only_for_a_chunk_its_receipt_names() {
             },
             budget: None,
             at: now,
+            lease: now.plus_millis(60_000),
+            request_id_header: None,
         };
         match store.permit(&request).unwrap() {
             Permit::Granted { call_id, .. } => call_id,
@@ -634,6 +636,8 @@ fn a_vector_is_stored_once_and_only_for_a_chunk_its_receipt_names() {
         },
         budget: None,
         at: now,
+        lease: now.plus_millis(60_000),
+        request_id_header: None,
     };
     let Permit::Granted { call_id, .. } = w.store.permit(&request).unwrap() else {
         panic!("not permitted")
@@ -776,6 +780,8 @@ fn every_embedding_call_waits_for_a_migration_holding_nothing_else() {
         },
         budget: None,
         at: now,
+        lease: now.plus_millis(60_000),
+        request_id_header: None,
     };
     let Permit::Granted { call_id, .. } = store.permit(&request).unwrap() else {
         panic!("not permitted")
@@ -1745,4 +1751,65 @@ fn the_engine_role_embeds_and_recalls_by_meaning_and_can_change_no_vector() {
     admin
         .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role};"))
         .unwrap();
+}
+
+#[test]
+fn an_embedding_call_whose_worker_died_is_found_by_the_id_it_carried_and_its_chunks_stay_owed() {
+    let config = format!(
+        "{}request_id_header = \"{}\"\n",
+        embed_config(""),
+        common::ID_HEADER
+    );
+    let mut w = World::with_config(&config);
+    w.db.connect()
+        .batch_execute(&format!(
+            "SELECT core_memory.grant_destination('acme', '{DESTINATION}')"
+        ))
+        .unwrap();
+    // Where the server has the vector type, a question is compared by
+    // meaning further down.
+    let by_meaning = install_vectors(&w, "public");
+    w.accept(&chat("1", "The subscription fee goes up in March."));
+    w.accept(&chat("2", "The rollout is on Friday."));
+    let model = common::TakenIn::default();
+    common::dies(|| {
+        round(&mut w, &model);
+    });
+    let call = common::a_dead_call_is_found_and_its_work_stays_owed(
+        &mut w,
+        &config,
+        &model,
+        Purpose::Embed,
+        2,
+    );
+    // The queue embeds both chunks again by its own rules.
+    w.clock.advance_millis(3_600_000);
+    let report = handled(round(&mut w, &FnEmbedTransport(vectors)));
+    assert_eq!((report.calls, report.stored), (1, 2));
+    let found = w.store.call_outcome("w1", call).unwrap().expect("the call");
+    assert_eq!(found.effective.as_str(), "processed");
+    assert_eq!(found.work, core_memory_store_postgres::WorkOwed::default());
+    // A question's own vector is asked for with no receipt, and so with
+    // no ID: there is no call of the engine's to find again.
+    let asked = std::sync::Mutex::new(Vec::new());
+    #[derive(Debug)]
+    struct Asked<'a>(&'a std::sync::Mutex<Vec<bool>>);
+    impl EmbedTransport for Asked<'_> {
+        fn embed(
+            &self,
+            binding: &core_memory_core::model::BindingConfig,
+            request: &EmbedRequest,
+            call: Option<core_memory_contract::CallId>,
+        ) -> Result<EmbedResponse, TransportError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(binding.request_id(call).is_some());
+            vectors(request)
+        }
+    }
+    if by_meaning {
+        recall(&mut w, &Asked(&asked), &request("when does the fee change"));
+        assert_eq!(*asked.lock().unwrap(), [false]);
+    }
 }

@@ -27,7 +27,8 @@ auditable memory in PostgreSQL. For each SourceEvent it:
 6. asks a judge model how each new bead relates to the beads nearest it
    in time, across the scopes of its workspace, and to those of the events its
    source names, when a judge is configured and each bead's scope allows
-   the model's destination;
+   the model's destination; and, on the same terms, how two beads relate
+   that an operator names;
 7. asks an embedding model for a vector of each chunk that is not a tool
    call's, when an embedder is configured and the chunk's scope allows the
    model's destination.
@@ -49,7 +50,8 @@ confined to chunks the caller names, and is then the search of those
 chunks alone: nothing outside them is matched, weighed or counted. A recall
 or a search may be kept to the sources a caller names, or to all but
 those, on the same terms. That confines what is searched and nothing
-after it: what replaced a match answers for it, and arrows are followed,
+after it: what a judge said replaced a match follows it, the version a
+source replaced a match with stands in for it, and arrows are followed,
 whichever source sent them.
 
 PostgreSQL is the only store and the system of record. The engine owns the
@@ -143,7 +145,9 @@ names, and writes what the judge said. It never proposes an edge and never
 picks a pair; a score is never evidence. Structural links (reply-to,
 parent, revision-of) are facets and candidate seeds, not relationships: the
 beads of an event a source names are shown however far apart in time they
-are, and the judge decides how they relate.
+are, and the judge decides how they relate. An operator may name two beads
+for the judge to read together (`nominations`). The pair is the
+operator's, never the engine's: no code here finds, ranks or proposes one.
 
 - A relationship is an arrow of Mark Burgess's Semantic Spacetime, from the
   fixed directory `core_memory.arrows`, and of one of his four types:
@@ -160,6 +164,13 @@ are, and the judge decides how they relate.
 - A bead is current while no `repl` or `withdraws` edge points at it and
   its source has sent no later version of its event. Nothing else ends it:
   a contradiction keeps both statements current.
+- What a judge said is a reading, made without the question a caller
+  asks, and recall gives it beside the text and never instead of it. A
+  match a judge's arrow ended is returned where it ranks, marked with the
+  bead and the arrow that ended it, and the end of its chain follows it.
+  No arrow takes a match out of an answer or gives its place to another:
+  every match an answer would hold with no judge, it holds with one. Only
+  a source's own revision takes a match out.
 - A source's revision is not a relationship. When an event names another
   as what it revises, or is a version of an editable record, the source
   has said the earlier version is replaced, and the engine acts on that:
@@ -189,7 +200,11 @@ are, and the judge decides how they relate.
   time. Each bead is settled on its own, by what both reads support: none
   is ended that two reads did not end, and none is put in dispute that two
   reads did not find at odds. The setting `second_read` turns this off;
-  nothing else does.
+  nothing else does. For a pair an operator named it is never off: the two
+  were read without what lay between them.
+- A check settles only what it was asked. An arrow held while its
+  statement's check is under way makes the check owed again, and the one
+  in flight settles nothing.
 - A check is asked a question of its own and has to answer it: of every
   bead shown beside the new one, whether it still stands. A reply that
   leaves one out is rejected. A read that is asked what a bead is related
@@ -216,14 +231,14 @@ are, and the judge decides how they relate.
 - Only the engine writes the `core_memory` data tables. Hosts govern through
   the SQL functions and read through grants and policies of their own, on
   the tables or on the read views (`bead_state`, `bead_text`, `links`,
-  `revised_beads`), which run with the reader's rights. Row security stays
+  `revised_beads`, `call_outcomes`), which run with the reader's rights. Row security stays
   on for every table and nothing is granted to `PUBLIC`.
 - A read view a host already reads keeps the tables it reads. A rule that
   needs a new table is given a new view, so a host's grants still hold and
   its answers do not change under it.
 - The engine's database role can read and insert. It cannot change or delete
   what it stored, a vector included, change a scope's state, give model
-  consent, or erase. The queue of its own work (`work`) is the one table it
+  consent, say what became of a call, or erase. The queue of its own work (`work`) is the one table it
   changes in place, and an arrow that waits for its check
   (`pending_chains`) is the one other row it deletes.
 
@@ -375,11 +390,31 @@ Tests fail if a function or a store call takes another lock first.
   live, in a scope that is active, and whose work the call still holds
   under the lease its claim set. Whatever settles a judge's work names
   that lease: a worker whose lease ran out changes nothing.
+- A pair an operator names is read once for its request. The nomination
+  holds the ID its read's receipt takes, so a second call for it cannot be
+  permitted, whoever asks and whatever became of the first. Its work is
+  held under a lease from the moment it is written and is never handed
+  out by the queue. The caller gives two IDs and a name: no text, verdict,
+  model or instructions.
 - No receipt is written for a call that is not made: a bead with no other
   to be read with is settled without one, and the beads of a repair, and
   the beads the held arrows of a check are about, are shown all together
   or not at all. The beads a check shows between them are each decided on
   their own.
+- A call carries its receipt's ID out of the engine only under a header
+  its binding names (`request_id_header`), beside the request and never in
+  the prompt. Nothing else identifies a call outside the engine: no code
+  matches a record to a call by a time, a size or the beads it read.
+- What became of a call with no result, or one in doubt, is said only by
+  an operator, through `core_memory.resolve_call`, and only for a call
+  that carried its ID, named with the purpose, binding revision,
+  destination and attempt of its permit. A finding is a statement about
+  the call: one row of `call_resolutions`, and nothing else. It never
+  frees a reservation, stores or settles a read or a judgment, releases a
+  held arrow, queues or retries work, or permits a call. A call's own
+  result is never overwritten, and one that arrives after a finding is
+  stored as ever: where the two disagree both are kept and the call counts
+  as open.
 
 ---
 
