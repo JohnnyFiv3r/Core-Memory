@@ -11,6 +11,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -233,6 +234,63 @@ class TwoMemoriesMayHoldSeveralArrows(unittest.TestCase):
         self.assertIn("- a → b: **wrong**. Said cause + implorg; right: cause; anything but implem, implorg", out)
         code, out, err = self.said_also("source", "express", ruled_out)
         self.assertIn("- a → b: right. Said cause + source-of; right: cause; anything but implem, implorg", out)
+
+
+# The arrows by which one memory ends another, from the ending one's side.
+ENDING = ("repl", "withdraws")
+
+
+class AnEndingIsRightOnlyFromTheLaterMessage(unittest.TestCase):
+    """On the cases as they are checked in: wherever a case wants a memory
+    ended, a judge that ends the other one of the two is wrong."""
+
+    def report(self, arrow, direction):
+        """score.py's lines for every pair of cases.toml that expects an
+        ending, when the judge gave each of them `arrow` in `direction`."""
+        text = (HERE / "cases.toml").read_text(encoding="utf-8")
+        records, wanted = [], []
+        for thread in tomllib.loads(text)["thread"]:
+            at = {m["id"]: m.get("at", 0) for m in thread["message"]}
+            for name, m in ((m["id"], m) for m in thread["message"]):
+                records += [event("run", name), chunk("run", name, 0, m["text"])]
+            for pair in thread.get("pair", []):
+                if not set(pair.get("expect", [])) & {"ends", "repl", "repl-by", "withdraws", "withdrawn-by"}:
+                    continue
+                a, b = pair["a"], pair["b"]
+                self.assertGreater(at[a], at[b], f"{a} is the later message")
+                records.append(verdict("run", f"{b}1", f"{a}1", "leadsto", arrow, direction))
+                wanted.append(f"- {a} → {b}: ")
+        code, out, err = score(records, text)
+        self.assertEqual((code, err), (0, ""))
+        found = {w: [line for line in out.splitlines() if line.startswith(w)] for w in wanted}
+        self.assertTrue(found)
+        return found
+
+    def test_the_later_message_ending_the_earlier_is_right(self):
+        wrong = [lines for lines in self.report("repl", "later_to_earlier").values() if ": right." not in lines[0]]
+        self.assertEqual(wrong, [])
+
+    def test_the_earlier_message_ending_the_later_is_wrong(self):
+        for arrow in ENDING:
+            found = self.report(arrow, "earlier_to_later")
+            accepted = [lines[0] for lines in found.values() if ": **wrong**." not in lines[0]]
+            self.assertEqual(accepted, [], arrow)
+
+
+class SeveralRunsSayWhichMemoryAWrittenArrowEnded(unittest.TestCase):
+    def written(self, source, target):
+        edge = {"record_kind": "edge", "arrow": "repl"}
+        records = []
+        for scope in ("adversarial-1", "adversarial-2"):
+            records += run(scope)
+            records.append(dict(edge, from_bead=f"{scope}:{source}", to_bead=f"{scope}:{target}"))
+        code, out, err = score(records)
+        self.assertEqual((code, err), (0, ""))
+        return next(line for line in out.splitlines() if line.startswith("- T1 b → c "))
+
+    def test_the_written_arrow_is_named_from_the_pairs_first_message(self):
+        self.assertIn("no verdict → repl; no verdict → repl.", self.written("b1", "c1"))
+        self.assertIn("no verdict → repl-by; no verdict → repl-by.", self.written("c1", "b1"))
 
 
 HEADER = (

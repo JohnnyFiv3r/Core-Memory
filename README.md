@@ -274,6 +274,8 @@ With a judge configured, the answer carries what the judge said:
   `current: false`, followed by that statement. Both texts are there to
   weigh the judge's reading against.
 - `disputed` marks a statement that another current statement contradicts.
+- `proposed` marks a statement a later one may have replaced, withdrawn or
+  contradicted, until the judge's later check confirms it or drops it.
 
 ---
 

@@ -352,7 +352,8 @@ pub enum RecallVia {
     /// match a judge ended it takes no place. For a match its source
     /// replaced it takes that match's place.
     Successor { of: BeadId },
-    /// It was reached from a match along `steps` arrows.
+    /// It was reached from a match along `steps` arrows. An arrow that
+    /// waits for its check counts as one from a match: see `proposed`.
     Linked { steps: u32 },
 }
 
@@ -396,6 +397,14 @@ pub struct RecalledBead {
     /// A judge said another current bead contradicts it, and both are
     /// current: the dispute is open.
     pub disputed: bool,
+    /// What a judge's first read said later beads do to it, where the
+    /// check that confirms or drops that has not been made: an arrow that
+    /// would end it, or one that would open a dispute. Until the check is
+    /// made nothing has changed. It is current, and not disputed on this
+    /// account. Only beads in a scope the caller may recall from are
+    /// named, and nothing is listed for a bead that is no longer current.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed: Vec<ProposedArrow>,
     /// The type the most recent read of its chunk gave, if that read gave
     /// one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,6 +415,18 @@ pub struct RecalledBead {
     /// The text was left out because the answer had no room for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub text_omitted: bool,
+}
+
+/// An arrow a judge's first read gave that waits for its check. The check
+/// is made later, with what was said meanwhile in view, and writes the
+/// arrow or drops it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProposedArrow {
+    /// The later bead the arrow is said of.
+    pub from_bead: BeadId,
+    /// `repl` or `withdraws`, which would end the bead, or `!contradicts`,
+    /// which would put the two in dispute.
+    pub arrow: Arrow,
 }
 
 /// The event a bead belongs to.
@@ -634,6 +655,7 @@ mod tests {
             ended_with: None,
             revised: false,
             disputed: false,
+            proposed: Vec::new(),
             type_key: None,
             chunks: Vec::new(),
             text_omitted: false,
@@ -647,8 +669,23 @@ mod tests {
         // ended a bead with.
         assert!(value.get("revised").is_none());
         assert!(value.get("ended_with").is_none());
+        // And only of a bead an arrow waits on.
+        assert!(value.get("proposed").is_none());
         let back: RecalledBead = serde_json::from_value(value).unwrap();
         assert_eq!(back, bead);
+
+        let waited_on = RecalledBead {
+            proposed: vec![ProposedArrow {
+                from_bead: BeadId(uuid::Uuid::max()),
+                arrow: Arrow::Replaces,
+            }],
+            ..bead.clone()
+        };
+        let value = serde_json::to_value(&waited_on).unwrap();
+        assert_eq!(value["current"], true);
+        assert_eq!(value["proposed"][0]["arrow"], "repl");
+        let back: RecalledBead = serde_json::from_value(value).unwrap();
+        assert_eq!(back, waited_on);
 
         // A bead a judge ended names the bead and the arrow, by the arrow's
         // key in the directory.

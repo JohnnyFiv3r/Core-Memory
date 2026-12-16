@@ -475,6 +475,18 @@ enum ReadCommand {
         #[arg(long, allow_hyphen_values = true)]
         scope: Option<String>,
     },
+    /// Make the checks of held arrows due now. An arrow that would end a
+    /// memory, or put two in dispute, is held when a read gives it, and
+    /// its check waits for `judge.check_after_ms`, so that what is said
+    /// meanwhile can be shown to it. A maintenance pass that has decided
+    /// it is time runs this, and then `read run` makes the checks. A check
+    /// that was put off or has failed is left to its own time. Prints how
+    /// many were brought forward.
+    Checks {
+        /// Only this workspace's.
+        #[arg(long, allow_hyphen_values = true)]
+        workspace: Option<String>,
+    },
     /// Have the judge read one stored bead beside one other that you
     /// name, however far apart they are, and print where the request
     /// stands as one line: its calls and what each used, what was said of
@@ -994,6 +1006,12 @@ fn read(config_path: &Path, command: ReadCommand) -> Result<ExitCode, Stop> {
             store.check()?;
             let retried = store.retry_failed_reads(scope.as_deref(), now)?;
             report::print(json!({"scope": scope, "retried": retried}))?;
+        }
+        ReadCommand::Checks { workspace } => {
+            let mut store = open_store(&loaded)?;
+            store.check()?;
+            let due = store.checks_due_now(workspace.as_deref(), now)?;
+            report::print(json!({"workspace": workspace, "checks_due": due}))?;
         }
     }
     Ok(ExitCode::SUCCESS)
