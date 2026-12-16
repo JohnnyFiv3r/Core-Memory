@@ -9,7 +9,8 @@
 //! and where its entities, actions and outcomes are.
 //! [`Engine::read_tool_once`] has a model read a queued tool call: what it
 //! did and what came of it. [`Engine::judge_once`] has a judge model read
-//! new beads against the beads near them and say how they relate. Every
+//! new beads against the beads near them and say how they relate, and
+//! [`Engine::judge_pair`] has it read one pair an operator named. Every
 //! model call is permitted and receipted by the store before anything is
 //! sent. [`Engine::embed_once`] has a model give queued chunks a vector,
 //! on the same terms, and [`Engine::recall`] answers a query by its words
@@ -43,12 +44,14 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use embed::{CompiledEmbedder, EmbedReport, EmbedRound, EmbedderConfig};
 pub use engine::{Engine, EngineConfig, Limits, ScopeGrants, StartupError};
 pub use error::{ConfigError, EngineError, StoreError};
-pub use ident::is_identifier;
-pub use judging::{CompiledJudge, JudgeReport, JudgeRound};
+pub use ident::{is_identifier, is_request_id};
+pub use judging::{CompiledJudge, JudgeReport, JudgeRound, PairRefusal, PairRound};
 pub use model::{BindingConfig, EmbedTransport, ModelTransport};
 pub use profile::{ProfileRegistry, SourceProfile};
 pub use reader::{CompiledReader, ReadReport, ReadRound};
-pub use recall::{MeaningLeg, QuestionVector, RecallQuery, RecallRefusal, Search, SearchQuery};
+pub use recall::{
+    MeaningLeg, QuestionVector, RecallQuery, RecallRefusal, Search, SearchQuery, Sources,
+};
 pub use store::Store;
 pub use tool_reader::CompiledToolReader;
 pub use vocab::{LoadedVocabulary, TypeDef, Vocabulary};

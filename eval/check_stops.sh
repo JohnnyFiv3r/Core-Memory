@@ -29,7 +29,9 @@ case "${1:-} ${2:-}" in
   "read run")
     printf '%s' "${STANDIN_ROUND:-}"
     printf '%s\n' "${STANDIN_TOTALS:-}" >&2 ;;
-  "read status" | "migrate "* | "scope "* | "ingest "*) ;;
+  "read status") printf '%s' "${STANDIN_STATUS:-}" ;;
+  "read checks") printf '%s\n' "${STANDIN_CHECKS:-}" ;;
+  "migrate "* | "scope "* | "ingest "*) ;;
   "export "*)
     echo '{"record_kind":"event","event_id":"e1","key":{"scope":"adversarial-1","external_id":"R01"},"actor":{"id":"a"}}' ;;
   *)
@@ -44,7 +46,7 @@ export CORE_MEMORY_BIN="$tmp/bin/core-memory-standin"
 export CORE_MEMORY_DATABASE_URL=postgresql://stand-in.invalid/none
 export CORE_MEMORY_ANTHROPIC_KEY=stand-in
 export MAX_MINUTES=0 PAUSE_SECONDS=0 QUIET_RUNS=1
-unset MODELS_CA_FILE READER_ONLY READER_EFFORT JUDGE_MODEL JUDGE_EFFORT REPEATS
+unset STANDIN_STATUS STANDIN_CHECKS MODELS_CA_FILE READER_ONLY READER_EFFORT JUDGE_MODEL JUDGE_EFFORT REPEATS
 # The synthetic corpus holds conv-26 only, so a sample the caller set would
 # select nothing.
 export LOCOMO_SAMPLE=conv-26
@@ -56,7 +58,7 @@ set3="the queue is empty, but 3 items were set aside as failed; see report.md"
 set1="the queue is empty, but 1 item was set aside as failed; see report.md"
 
 # Totals in the engine's own lane names; lanes not named are 0.
-totals() { # ready failed lane
+totals() { # ready failed lane [calls]
   local lane=$3 l parts=()
   for l in chunk_read tool_read judge second_read; do
     if [ "$l" = "$lane" ]; then
@@ -66,13 +68,13 @@ totals() { # ready failed lane
     fi
   done
   local IFS=,
-  printf '{"read":{"calls":1},"queued":{%s}}' "${parts[*]}"
+  printf '{"read":{"calls":%s},"queued":{%s}}' "${4:-1}" "${parts[*]}"
 }
 
 failed=0
-# case, round, ready, failed, lane, expected why
+# case, round, ready, failed, lane, expected why, [calls]
 run_case() {
-  local name=$1 round=$2 ready=$3 nfail=$4 lane=$5 why=$6 runner dir got
+  local name=$1 round=$2 ready=$3 nfail=$4 lane=$5 why=$6 calls=${7:-1} runner dir got
   for runner in adversarial locomo-smoke; do
     dir="$tmp/$name-$runner"
     mkdir -p "$dir"
@@ -80,7 +82,7 @@ run_case() {
       echo '[{"sample_id":"conv-26","conversation":{"session_1_date_time":"1:56 pm on 8 May, 2023","session_1":[{"dia_id":"D1:1","speaker":"A","text":"hello"}]}}]' >"$dir/locomo10.json"
     fi
     export STANDIN_ROUND=$round
-    STANDIN_TOTALS=$(totals "$ready" "$nfail" "$lane")
+    STANDIN_TOTALS=$(totals "$ready" "$nfail" "$lane" "$calls")
     export STANDIN_TOTALS
     if ! timeout 60 bash "$here/$runner/run.sh" "$dir" >"$dir/stdout" 2>"$dir/stderr"; then
       echo "FAIL: $name $runner: the runner did not exit 0; see $dir/stderr" >&2
@@ -110,5 +112,12 @@ run_case failed-other-code '{"read":{"calls":1,"problem":"model_refused"}}' 0 3 
 run_case failed-one '{"read":{"calls":1}}' 0 1 chunk_read "$set1"
 run_case failed-judge '{"judged":{"calls":1}}' 0 3 judge "$set3"
 run_case clean '{"read":{"calls":1}}' 0 0 chunk_read "$clean"
+
+# A check that is brought forward every time and never made must not keep a
+# runner from its limits: first its time, then how often nothing was due.
+export STANDIN_STATUS='{"work":"second_read","ready":1,"leased":0,"failed":0,"problems":{}}'
+export STANDIN_CHECKS='{"checks_due":1}'
+run_case checks-never-made-time "" 1 0 second_read "the time limit of 0 minutes" 0
+MAX_MINUTES=60 run_case checks-never-made-quiet "" 1 0 second_read "nothing was due for 0 seconds" 0
 
 exit "$failed"

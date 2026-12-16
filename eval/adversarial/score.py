@@ -198,6 +198,15 @@ def token(v, a_bead):
     return arrow if source == a_bead else inverse
 
 
+def written(edge, a_bead):
+    """A written arrow's name from message a's side, as `token` names a
+    verdict's, so that which memory it ended can be read off. The two ways
+    round of a contradiction say the same."""
+    arrow = edge["arrow"]
+    inverse, _ = ARROWS[arrow]
+    return arrow if inverse is None or edge["from_bead"] == a_bead else inverse
+
+
 def matches(tok, answers):
     """Whether a token is one of the answers: an arrow from a's side, a type
     (any arrow of it, either way, but a negative one), `ends` (an arrow that
@@ -270,7 +279,7 @@ class Scored:
                 tok = " + ".join(dict.fromkeys(first)) if first else None
                 right = pair_right(pair, first) if first else None
                 chain = next(
-                    (e["arrow"] for e in stored.chains if {e["from_bead"], e["to_bead"]} == {a, b}),
+                    (written(e, a) for e in stored.chains if {e["from_bead"], e["to_bead"]} == {a, b}),
                     None,
                 )
                 self.pairs.append((thread, pair, tok, second, right, chain))

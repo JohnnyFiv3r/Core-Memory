@@ -17,7 +17,7 @@ use std::fmt;
 use std::time::Duration;
 
 use core_memory_core::model::{
-    BindingConfig, ModelRequest, ModelResponse, ModelTransport, TransportError, Usage,
+    BindingConfig, CallId, ModelRequest, ModelResponse, ModelTransport, TransportError, Usage,
 };
 use core_memory_model_http::{ClientError, HttpClient, parse_body, status_error};
 use serde_json::{Value, json};
@@ -136,7 +136,7 @@ impl AnthropicTransport {
                 "text": request.system,
                 "cache_control": {"type": "ephemeral"},
             }],
-            "messages": [{"role": "user", "content": request.user}],
+            "messages": [{"role": "user", "content": user_content(request)}],
         });
         if !output_config.is_empty() {
             body["output_config"] = Value::Object(output_config);
@@ -146,6 +146,33 @@ impl AnthropicTransport {
         }
         body
     }
+}
+
+/// The user message: its text whole, or the same text in pieces where the
+/// request says the start of it will come again. The pieces end at the
+/// request's cuts and the last of them is marked, so the provider keeps
+/// what it has read up to there and charges a fraction for it the next
+/// time. It finds what it kept only at a piece's end, a bounded number of
+/// pieces back, which is why the earlier cuts are made too. A cut that
+/// cannot be made, out of order, outside the text or inside a character,
+/// is left out: the text is sent in full either way.
+fn user_content(request: &ModelRequest) -> Value {
+    let text = request.user.as_str();
+    let mut pieces = Vec::new();
+    let mut from = 0;
+    for &cut in &request.stable_cuts {
+        if cut <= from || cut >= text.len() || !text.is_char_boundary(cut) {
+            continue;
+        }
+        pieces.push(json!({"type": "text", "text": &text[from..cut]}));
+        from = cut;
+    }
+    let Some(last) = pieces.last_mut() else {
+        return json!(text);
+    };
+    last["cache_control"] = json!({"type": "ephemeral"});
+    pieces.push(json!({"type": "text", "text": &text[from..]}));
+    Value::Array(pieces)
 }
 
 /// Keywords the API's structured outputs do not take: bounds on a number,
@@ -215,17 +242,24 @@ impl ModelTransport for AnthropicTransport {
         &self,
         binding: &BindingConfig,
         request: &ModelRequest,
+        call: Option<CallId>,
     ) -> Result<ModelResponse, TransportError> {
         Self::check_binding(binding).map_err(|message| TransportError::Permanent { message })?;
         let url = format!("{}/v1/messages", binding.endpoint.trim_end_matches('/'));
-        let reply = self.client.post_json(
-            &url,
-            &[
-                ("x-api-key", &self.api_key),
-                ("anthropic-version", API_VERSION),
-            ],
-            &Self::body(binding, request),
-        )?;
+        // The call's own ID, under the header the binding names. The
+        // Messages API keeps no record by an ID a client sends, so this is
+        // of use where the endpoint is a gateway that does.
+        let request_id = binding.request_id(call);
+        let headers: Vec<(&str, &str)> = [
+            ("x-api-key", self.api_key.as_str()),
+            ("anthropic-version", API_VERSION),
+        ]
+        .into_iter()
+        .chain(request_id.iter().map(|(name, id)| (*name, id.as_str())))
+        .collect();
+        let reply = self
+            .client
+            .post_json(&url, &headers, &Self::body(binding, request))?;
         if !(200..300).contains(&reply.status) {
             return Err(status_error(PROVIDER, &reply, too_long));
         }
@@ -301,6 +335,7 @@ mod tests {
         ModelRequest {
             system: "classify".into(),
             user: "{\"chunks\": []}".into(),
+            stable_cuts: Vec::new(),
             response_schema: json!({"type": "object", "additionalProperties": false, "properties": {}}),
             enforce_schema: true,
             max_output_tokens: 4096,
@@ -318,7 +353,7 @@ mod tests {
                           "cache_creation_input_tokens": 5, "output_tokens": 7}}"#,
         );
         let transport = AnthropicTransport::new("sk-test", Duration::from_secs(5));
-        let response = transport.send(&binding(&url), &request()).unwrap();
+        let response = transport.send(&binding(&url), &request(), None).unwrap();
         assert_eq!(response.text, "{\"items\": []}");
         // Every input token, and of them those read from and written to the
         // provider's cache.
@@ -348,6 +383,49 @@ mod tests {
         );
         assert!(sent.get("temperature").is_none());
         assert!(sent.get("fallbacks").is_none());
+    }
+
+    #[test]
+    fn text_that_comes_again_is_cut_and_its_end_is_marked() {
+        let mut request = request();
+        request.user = "one,\ntwo,\nthree,\nnew".into();
+        request.stable_cuts = vec![5, 10];
+        let body = AnthropicTransport::body(&binding("http://127.0.0.1:1"), &request);
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": "one,\n"},
+                {"type": "text", "text": "two,\n", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "three,\nnew"},
+            ])
+        );
+        // The pieces are the text, whole and in order.
+        let sent: String = body["messages"][0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|piece| piece["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(sent, request.user);
+    }
+
+    #[test]
+    fn a_cut_that_cannot_be_made_is_left_out() {
+        let mut request = request();
+        request.user = "é,\nnew".into();
+        // Inside a character, out of order, at the end and past it.
+        request.stable_cuts = vec![1, 4, 3, 7, 99];
+        let body = AnthropicTransport::body(&binding("http://127.0.0.1:1"), &request);
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": "é,\n", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "new"},
+            ])
+        );
+        request.stable_cuts = vec![0, 99];
+        let body = AnthropicTransport::body(&binding("http://127.0.0.1:1"), &request);
+        assert_eq!(body["messages"][0]["content"], json!("é,\nnew"));
     }
 
     #[test]
@@ -432,7 +510,9 @@ mod tests {
     fn overload_is_transient_with_retry_after() {
         let (url, _server) = serve_once(529, &[("retry-after", "7")], r#"{"type": "error"}"#);
         let transport = AnthropicTransport::new("sk-test", Duration::from_secs(5));
-        let err = transport.send(&binding(&url), &request()).unwrap_err();
+        let err = transport
+            .send(&binding(&url), &request(), None)
+            .unwrap_err();
         assert!(
             matches!(
                 err,
@@ -474,7 +554,9 @@ mod tests {
             r#"{"content": [], "stop_reason": "refusal", "stop_details": {"category": "cyber"}}"#,
         );
         let transport = AnthropicTransport::new("sk-test", Duration::from_secs(5));
-        let err = transport.send(&binding(&url), &request()).unwrap_err();
+        let err = transport
+            .send(&binding(&url), &request(), None)
+            .unwrap_err();
         assert!(
             matches!(&err, TransportError::Refused { message } if message.contains("declined")),
             "{err:?}"
@@ -485,7 +567,9 @@ mod tests {
             &[],
             r#"{"content": [{"type": "text", "text": "{\"it"}], "stop_reason": "max_tokens"}"#,
         );
-        let err = transport.send(&binding(&url), &request()).unwrap_err();
+        let err = transport
+            .send(&binding(&url), &request(), None)
+            .unwrap_err();
         assert!(
             matches!(&err, TransportError::DidNotFit { message } if message.contains("max_output_tokens"))
         );
@@ -501,7 +585,9 @@ mod tests {
                 "message": "prompt is too long: 215000 tokens > 200000 maximum"},
                 "request_id": "req_1"}"#,
         );
-        let err = transport.send(&binding(&url), &request()).unwrap_err();
+        let err = transport
+            .send(&binding(&url), &request(), None)
+            .unwrap_err();
         assert!(
             matches!(&err, TransportError::DidNotFit { message } if message.contains("prompt is too long")),
             "{err:?}"
@@ -514,7 +600,9 @@ mod tests {
             r#"{"type": "error", "error": {"type": "invalid_request_error",
                 "message": "max_tokens: Field required"}}"#,
         );
-        let err = transport.send(&binding(&url), &request()).unwrap_err();
+        let err = transport
+            .send(&binding(&url), &request(), None)
+            .unwrap_err();
         assert!(matches!(err, TransportError::Permanent { .. }), "{err:?}");
     }
 
@@ -537,5 +625,39 @@ mod tests {
     fn debug_output_hides_the_key() {
         let transport = AnthropicTransport::new("sk-secret", Duration::from_secs(5));
         assert!(!format!("{transport:?}").contains("sk-secret"));
+    }
+
+    #[test]
+    fn a_call_carries_its_id_under_the_header_its_binding_names_and_nowhere_else() {
+        // Anthropic keeps no record a caller can search by an ID of its
+        // own. A gateway in front of it may, under a header of its own.
+        let call: CallId = "0f5b7a52-9a55-4d0c-8a0c-2f6f6f1f3c11".parse().unwrap();
+        let transport = AnthropicTransport::new("sk-test", Duration::from_secs(5));
+        let sent = |named: bool, call: Option<CallId>| {
+            let (url, server) = serve_once(
+                200,
+                &[("content-type", "application/json")],
+                r#"{"content": [{"type": "text", "text": "{\"items\": []}"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 100, "output_tokens": 7}}"#,
+            );
+            let mut binding = binding(&url);
+            if named {
+                binding.request_id_header = Some("x-gateway-request-id".into());
+            }
+            transport.send(&binding, &request(), call).unwrap();
+            server.join().unwrap()
+        };
+        let received = sent(true, Some(call));
+        assert_eq!(
+            received.header("x-gateway-request-id"),
+            Some(call.to_string().as_str())
+        );
+        assert_eq!(received.header("x-api-key"), Some("sk-test"));
+        assert_eq!(received.header("anthropic-version"), Some(API_VERSION));
+        assert!(!received.body.contains(&call.to_string()));
+        for received in [sent(false, Some(call)), sent(true, None)] {
+            assert_eq!(received.header("x-gateway-request-id"), None);
+        }
     }
 }
