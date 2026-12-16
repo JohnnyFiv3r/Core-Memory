@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use postgres::error::SqlState;
 use postgres::{Client, NoTls};
 
 use crate::connect::ConnectConfig;
@@ -250,7 +251,7 @@ impl Drop for TestDb {
 /// A role that can sign in, for one test. A role belongs to the server and
 /// not to a database, so dropping the test's database leaves it behind.
 /// This removes it, with whatever it owns and was granted, when the test
-/// ends, however it ends.
+/// ends, however it ends, and fails the test if it could not.
 ///
 /// Make it after the database and before anything that signs in as it:
 /// values go in the reverse of the order they were made in, so its sessions
@@ -301,11 +302,38 @@ impl std::fmt::Debug for TestRole {
     }
 }
 
+/// How often a role's removal is asked again after PostgreSQL ended it to
+/// break a deadlock.
+const REMOVALS: u32 = 5;
+
 impl Drop for TestRole {
     fn drop(&mut self) {
-        let _ = self
-            .admin
-            .batch_execute(&format!("DROP OWNED BY {0}; DROP ROLE {0}", self.name));
+        let remove = format!("DROP OWNED BY {0}; DROP ROLE {0}", self.name);
+        // Taking away what the role was granted changes a table's row in the
+        // catalog and then waits for the table, to drop a policy made for
+        // the role. An autovacuum that is analysing that table holds it and
+        // waits for the row, and PostgreSQL ends one of the two: sometimes
+        // this one. Nothing was changed then, so it is asked again.
+        let mut ended = 0;
+        let failed = loop {
+            match self.admin.batch_execute(&remove) {
+                Ok(()) => return,
+                Err(e)
+                    if e.code() == Some(&SqlState::T_R_DEADLOCK_DETECTED) && ended < REMOVALS =>
+                {
+                    ended += 1;
+                }
+                Err(e) => break e,
+            }
+        };
+        // A role left behind is on the server for every later run, so the
+        // test that left it says so. One that is already failing keeps the
+        // failure it has.
+        assert!(
+            std::thread::panicking(),
+            "the role {} was not removed: {failed}",
+            self.name
+        );
     }
 }
 
@@ -411,5 +439,60 @@ mod tests {
             .unwrap();
         assert!(refused.is_err(), "a second CREATE DATABASE went through");
         assert_eq!(before, after, "the database was replaced");
+    }
+
+    /// Taking a role away revokes its grants on a table, which changes the
+    /// table's row in the catalog, and then waits for the table to drop a
+    /// policy made for the role. An autovacuum that is analysing the table
+    /// holds it and waits for that row, and PostgreSQL ends one of the two.
+    /// Here a session stands in for the autovacuum, and the role's removal
+    /// is the one that is ended.
+    #[cfg(feature = "postgres-tests")]
+    #[test]
+    fn a_role_is_removed_though_postgres_ended_its_removal_to_break_a_deadlock() {
+        let db = super::TestDb::create();
+        let mut role = super::TestRole::new(&db, "leaver");
+        role.grant(
+            "GRANT USAGE ON SCHEMA core_memory TO {role};
+             GRANT SELECT (kind) ON core_memory.work TO {role};
+             CREATE POLICY leaver ON core_memory.work FOR SELECT TO {role} USING (true)",
+        );
+        let name = role.name.clone();
+        let mut analysing = db.connect();
+        analysing
+            .batch_execute("BEGIN; LOCK TABLE core_memory.work IN SHARE UPDATE EXCLUSIVE MODE")
+            .unwrap();
+        let leaving = std::thread::spawn(move || drop(role));
+
+        let mut watching = db.connect();
+        let mut waited = 0;
+        while !watching
+            .query_one(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_locks
+                      WHERE relation = 'core_memory.work'::regclass
+                        AND mode = 'AccessExclusiveLock' AND NOT granted)",
+                &[],
+            )
+            .unwrap()
+            .get::<_, bool>(0)
+        {
+            waited += 1;
+            assert!(waited < 2000, "the removal never waited for the table");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Whichever of the two PostgreSQL ends, the table is let go after.
+        let _ = analysing.batch_execute("ANALYZE core_memory.work");
+        let _ = analysing.batch_execute("ROLLBACK");
+        leaving.join().unwrap();
+
+        let left: bool = watching
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)",
+                &[&name],
+            )
+            .unwrap()
+            .get(0);
+        assert!(!left, "{name} is still on the server");
     }
 }
