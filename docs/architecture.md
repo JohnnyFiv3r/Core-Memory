@@ -2035,8 +2035,19 @@ its arrow and the arrow's type.
 An erased event's own records, and what was read in it or judged of it, are
 not exported. An edge is: it holds two IDs. So is a `revision`, which names
 the event a source replaced and the event that replaced it, at the `seq` it
-was recorded. Each record carries its `seq`,
-and `export --workspace W --after N` resumes after it.
+was recorded. Every record but a `chunk` carries its `seq`,
+and `export --workspace W --after N` resumes after it. A chunk has a key of
+its own and no place in the order of its own: its place is its event's,
+whose record says how many chunks follow it (`chunk_count`). A
+`record_key` names one record for good, so a record delivered twice is
+kept once.
+
+An export holds what was stored. What is owed, and what is true only now,
+is not in it: the queue, an arrow that waits for its check, the beads a
+judge's read showed, a receipt, a nomination, a scope's state and its
+consent. Those are read in place, by a role that is granted them. So a
+record can say that two beads were compared, and no export says that two
+were not.
 
 A judge reads across the scopes of a workspace, so what it says can join
 beads of two scopes. `export --scope S` leaves such records out: it gives

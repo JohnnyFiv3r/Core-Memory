@@ -1500,6 +1500,222 @@ refuses the login, has no such database or fails the TLS check is a failure
 (1): running the command again would end the same way. So is a result that
 could not be written because nothing reads the command's output any more.
 
+## Following what is stored
+
+A system that keeps a copy of memory, or acts when memory changes, follows
+a workspace's history. Every row the engine writes for a workspace takes
+the next number of that workspace's counter, its `seq`, and rows commit in
+that order. So a follower keeps one number, the last `seq` it took in
+whole, and asks for what came after it. Nothing is ever written behind a
+number it holds.
+
+There are two ways to read the history. They give the same rows.
+
+### From the export
+
+`core-memory export` is an operator's command. It reads as the database
+login it is configured with, every scope of the workspace, and prints
+records as JSON Lines in `seq` order. `core-memory schema record` prints
+their contract:
+
+```bash
+core-memory export --workspace demo               # from the start
+core-memory export --workspace demo --after 412   # what was written after change 412
+```
+
+Its last line on standard error gives the last `seq` it printed for each
+workspace. A follower that keeps these five rules holds, at every `seq`,
+what one whole export would give it:
+
+1. **An event is whole with its chunks.** An `event` record says how many
+   chunks it has (`chunk_count`), and that many `chunk` records follow it.
+   A chunk has a `record_key` of its own and no `seq`: its place is its
+   event's. Keep an event, and acknowledge its `seq`, only once every one
+   of its chunks is in hand. If the stream stops before the last, keep
+   none of them and ask again from the `seq` before.
+2. **A key names one record.** The same `record_key` is always the same
+   record, so a record delivered twice is kept once, and a page delivered
+   again changes nothing.
+3. **A record needs what it names.** Keep a `chunk_read` only while you
+   hold its chunk, a `tool_outcome` while you hold its event, and a
+   `verdict` or a `name_link` while you hold both of its beads. A bead's
+   ID is its chunk's, its tool call's event's, or a `bead` record's (a
+   group a judge made). In `seq` order this always holds. It is what
+   keeps a late or repeated record from bringing back something erased.
+4. **An `erasure` removes, and its ID stays.** Drop the event it names,
+   that event's chunks, every `chunk_read` of those chunks, every
+   `tool_outcome` of the event, and every `verdict` and `name_link` that
+   names one of its beads. Keep the event's ID for good and refuse any
+   `event` or `chunk` record that carries it, whenever it arrives. Drop a
+   `bead` record once every bead it `consists` of is gone, and refuse it
+   after.
+5. **IDs alone are kept.** An `edge`, a `revision` and an `erasure` hold
+   IDs and no content, and stay whatever became of what they name. That
+   is why a statement an erased one replaced does not come back as
+   current.
+
+Later records are about earlier ones. A read, a verdict or an edge has the
+`seq` of when it was written, so what a model read in an old event, or a
+judge said of it, arrives after the number a follower holds, however old
+the event is. A check that confirms a held arrow arrives as its own
+verdicts (`read_no` 2) and the edges it wrote.
+
+`--scope S` gives one scope's part of the same history, with the same
+numbers, so there are gaps in them: a number missing from one scope's
+export was written for another scope, or for two. A `verdict`, an `edge`
+or a `name_link` joins two beads, and is exported for a scope only when
+both are that scope's. What a judge said across two scopes is in the
+workspace's export and in neither scope's. Resuming with `--after` a
+number that is not the scope's own misses nothing.
+
+The export holds what was stored. It does not hold what is owed or what is
+true only now: the queue, an arrow that waits for its check, which beads a
+judge was shown, a call's receipt, a pair an operator named, a scope's
+state or its consent. So an export can show that a comparison was made and
+never that one was not. Those are read in place:
+[What was read and what was compared](#what-was-read-and-what-was-compared).
+
+### From the tables
+
+A role of the database follows the same history with a query, held to the
+scopes your policies allow it. Beside the grants of
+[What was read and what was compared](#what-was-read-and-what-was-compared)
+it needs the journal of erasures, without who asked and why, what sources
+revised, and the name links:
+
+<!-- tested: follow-grants -->
+```sql
+GRANT SELECT (workspace_id, seq, event_id, scope, erased_at)
+   ON core_memory.erasures TO app_reader;
+GRANT SELECT ON core_memory.revisions, core_memory.name_links TO app_reader;
+
+CREATE POLICY app_reader ON core_memory.erasures FOR SELECT TO app_reader
+    USING (app.may_read_scope(scope));
+CREATE POLICY app_reader ON core_memory.revisions FOR SELECT TO app_reader
+    USING (app.may_read_scope(scope));
+CREATE POLICY app_reader ON core_memory.name_links FOR SELECT TO app_reader
+    USING (app.may_read_scope(a_scope) AND app.may_read_scope(b_scope));
+```
+
+One query lists what changed, oldest first, as the number of each change
+and the table its row is in. `$1` is the workspace, `$2` the last `seq`
+taken in whole and `$3` how many changes to take:
+
+<!-- tested: follow-changes -->
+```sql
+SELECT seq, kind
+  FROM (SELECT e.seq, 'event' AS kind FROM core_memory.events AS e
+         WHERE e.workspace_id = $1 AND e.seq > $2 AND e.state = 'live'
+        UNION ALL
+        SELECT r.seq, 'chunk_read' FROM core_memory.chunk_reads AS r
+         WHERE r.workspace_id = $1 AND r.seq > $2
+        UNION ALL
+        SELECT o.seq, 'tool_outcome' FROM core_memory.tool_outcomes AS o
+         WHERE o.workspace_id = $1 AND o.seq > $2
+        UNION ALL
+        SELECT j.seq, 'judge_read' FROM core_memory.judge_reads AS j
+         WHERE j.workspace_id = $1 AND j.seq > $2
+        UNION ALL
+        SELECT v.seq, 'verdict' FROM core_memory.verdicts AS v
+         WHERE v.workspace_id = $1 AND v.seq > $2
+        UNION ALL
+        SELECT x.seq, 'edge' FROM core_memory.edges AS x
+         WHERE x.workspace_id = $1 AND x.seq > $2
+        UNION ALL
+        SELECT g.seq, 'group' FROM core_memory.beads AS g
+         WHERE g.workspace_id = $1 AND g.seq > $2
+           AND g.kind = 'group' AND g.state = 'live'
+        UNION ALL
+        SELECT l.seq, 'name_link' FROM core_memory.name_links AS l
+         WHERE l.workspace_id = $1 AND l.seq > $2
+        UNION ALL
+        SELECT n.seq, 'nomination' FROM core_memory.nominations AS n
+         WHERE n.workspace_id = $1 AND n.seq > $2
+        UNION ALL
+        SELECT s.seq, 'revision' FROM core_memory.revisions AS s
+         WHERE s.workspace_id = $1 AND s.seq > $2
+        UNION ALL
+        SELECT d.seq, 'erasure' FROM core_memory.erasures AS d
+         WHERE d.workspace_id = $1 AND d.seq > $2) AS changes
+ ORDER BY seq
+ LIMIT $3;
+```
+
+A statement reads one snapshot, and a snapshot holds every row up to the
+highest `seq` in it, of those the role may read. So the last number of a
+page can be acknowledged once its rows are read, each from its table by
+`workspace_id` and `seq`. An event's chunks and their text are read by its
+`event_id`. To have the rows agree with the list, read them in the same
+transaction and open it with `BEGIN ISOLATION LEVEL REPEATABLE READ READ
+ONLY`. Read in separate statements, a row may have been erased in between:
+then it is gone, and its `erasure` is further on in the list. The five
+rules above hold here as they do for the export, the fourth above all: the
+rows of an erased event are deleted where they were, and a copy of them is
+the follower's to delete when it meets the `erasure`.
+
+This list has two things an export has not: a judge's read as a row of its
+own, and a pair an operator named. Both are IDs and outlast an erasure.
+Under the policies above a role is shown a judge's read through a verdict
+it may read, so a read whose every verdict was erased leaves that role's
+list, though its row is still there. What a model read or a judge said
+(`chunk_read`, `tool_outcome`, `verdict`) exists only while its event
+does, so no state is checked for it. The tables of the engine's own
+accounts, `outbound_calls`, `call_resolutions` and `chunk_vectors`, have a
+`seq` and page the same way, for a role that is granted them.
+
+Three tables have no `seq`, and take their order from the row they belong
+to: `chunks` and `chunk_text` from their event, and `chunk_read_spans`
+from their read (`read_seq`).
+
+### What reading on does not tell
+
+The rest is present state. It is changed where it is, has no `seq`, and no
+record or row of the history says that it changed. A follower that needs
+it asks, each time it matters:
+
+| What changed | Where it is | Is it in the history |
+|---|---|---|
+| A scope was paused, revoked or resumed | `scopes.state`, `state_changed_at`; `core-memory scope list` | No |
+| Consent to send a scope's text to a model was given or taken back | `scope_destinations`; `allowed` in `scope list` | No |
+| Who may read what a scope holds | Your own records, asked by every query | No, and not in the engine at all |
+| Work was queued, put off, failed or done | `work`; `core-memory read status` | No. What the work stored is |
+| An arrow waits for its check | `pending_chains` | The held verdict is (`note`: `awaits_second_read`). That it still waits is not |
+| A model call was answered | `outbound_results`; `call_outcomes`; `core-memory call show` | No. Its receipt has a `seq`, and so has an operator's finding |
+| A reader's position moved | `checkpoints`; `GET /v1/checkpoints` | No |
+
+These are three different permissions, and taking one back leaves the
+other two as they were:
+
+- **To take more in.** A scope that is paused or revoked is refused new
+  events, and none of its text is sent to a model. What it already holds
+  stays, is exported, and is read and recalled as before.
+- **To send text to a model.** Consent is a scope's, to one destination.
+  Taken back, nothing more of the scope is read, judged or embedded there:
+  the work waits. Nothing stored changes, and no read or verdict already
+  stored is removed.
+- **To read what is stored.** This is yours to give, by grants and
+  policies on the tables or by the scopes of an HTTP token. The engine is
+  not told when it changes and writes nothing. A role that loses a scope
+  stops seeing its rows, and every row that joins it to another scope, at
+  its next query.
+
+Only an erasure removes what is stored, and only an erasure is something a
+follower must act on.
+
+### Over HTTP alone
+
+The HTTP service admits events and answers recall and search. A caller
+that has nothing else can send events, read a reader's checkpoint, and ask
+what is stored now in the scopes its token recalls. It cannot follow the
+history: no endpoint pages by `seq`, exports records, lists erasures, says
+what was read or compared, names a pair or governs a scope. Those are the
+command's and the database's.
+
+So a copy kept by an HTTP caller cannot be kept true. It is not told of an
+erasure, and learns of one only when a recall no longer returns the text.
+An answer's arrows are the ones written, with any that wait given as
+`proposed`. A match with no arrow may never have been shown to a judge.
+
 ## Running inside another system's database
 
 The engine owns one schema, `core_memory`, and can share a database with the
@@ -1529,10 +1745,14 @@ Both roles belong to the database cluster. If one cluster holds several Core
 Memory databases with different operators, revoke `CONNECT` on each database
 from the logins of the others.
 
-Every row in `events`, `beads`, `erasures`, `chunk_reads`, `tool_outcomes`,
-`verdicts`, `edges` and `name_links` has a `seq`. Within a workspace, rows
-commit in `seq` order, so a reader that pages by
+Every row the engine writes for a workspace has a `seq`: in `events`,
+`beads`, `erasures`, `revisions`, `chunk_reads`, `tool_outcomes`,
+`judge_reads`, `verdicts`, `edges`, `name_links`, `nominations`,
+`outbound_calls`, `call_resolutions` and `chunk_vectors`. Within a
+workspace, rows commit in `seq` order, so a reader that pages by
 `workspace_id = $1 AND seq > $2` never misses a row.
+[Following what is stored](#following-what-is-stored) has the query and
+says what has no `seq`.
 
 What became of each model call is in one more view,
 `core_memory.call_outcomes`, with a row for each call: the receipt
@@ -1746,6 +1966,339 @@ Three things to know before relying on it:
   trust is the reader's decision.
 - **It shows what is still stored.** The views list live beads, so what
   has been erased since is not shown as having been held.
+
+### What was read and what was compared
+
+A memory nobody compared with anything and a memory that was compared and
+found unrelated look the same in an answer: neither has a link. The store
+keeps them apart. For one bead, three questions have a stored answer:
+
+- was its text read by a model, and what came of it;
+- which other beads a judge read it with, in which read, and what the
+  judge said of each pair;
+- what is still owed to it.
+
+These are reads of the engine's tables, for a role of yours. Nothing is
+kept for them, and no call is made.
+
+**A role held to some scopes.** The policies of
+[Reading in place](#reading-in-place) let a role read every edge and every
+chunk's ranges, those of scopes it may not read included: IDs and no text.
+Where a role must not learn that anything else exists, give it these
+instead. A table with a `scope` is decided by the scope. A table without
+one is read only through rows the role may already read, and the two lists
+of a judge's read, which name every bead of every scope it showed, are not
+granted at all:
+
+<!-- tested: coverage-grants -->
+```sql
+GRANT USAGE ON SCHEMA core_memory TO app_reader;
+GRANT SELECT ON core_memory.bead_state, core_memory.bead_text, core_memory.links,
+                core_memory.arrows, core_memory.beads, core_memory.events,
+                core_memory.chunks, core_memory.chunk_text, core_memory.chunk_reads,
+                core_memory.chunk_read_spans, core_memory.tool_outcomes,
+                core_memory.verdicts, core_memory.edges, core_memory.nominations,
+                core_memory.pending_chains
+   TO app_reader;
+-- A judge's read, without the lists of what it was shown.
+GRANT SELECT (call_id, workspace_id, seq, read_no, rubric_rev, binding_id, binding_rev,
+              model, judged_at)
+   ON core_memory.judge_reads TO app_reader;
+-- The queue, without why an item failed or how often it was tried.
+GRANT SELECT (kind, item_id, scope, state) ON core_memory.work TO app_reader;
+
+CREATE POLICY app_reader ON core_memory.arrows FOR SELECT TO app_reader
+    USING (true);   -- the directory of arrows and their names
+CREATE POLICY app_reader ON core_memory.beads FOR SELECT TO app_reader
+    USING (app.may_read_scope(scope));
+CREATE POLICY app_reader ON core_memory.events FOR SELECT TO app_reader
+    USING (app.may_read_scope(scope));
+CREATE POLICY app_reader ON core_memory.chunk_text FOR SELECT TO app_reader
+    USING (app.may_read_scope(scope));
+CREATE POLICY app_reader ON core_memory.chunk_reads FOR SELECT TO app_reader
+    USING (app.may_read_scope(scope));
+CREATE POLICY app_reader ON core_memory.tool_outcomes FOR SELECT TO app_reader
+    USING (app.may_read_scope(scope));
+-- A verdict is about two beads, and is read by a role that may read both.
+CREATE POLICY app_reader ON core_memory.verdicts FOR SELECT TO app_reader
+    USING (app.may_read_scope(earlier_scope) AND app.may_read_scope(later_scope));
+-- The rest have no scope of their own. Each is read through rows the role
+-- may read: a subquery in a policy runs with the role's own rights.
+CREATE POLICY app_reader ON core_memory.chunks FOR SELECT TO app_reader
+    USING (EXISTS (SELECT 1 FROM core_memory.events AS e
+                    WHERE e.event_id = chunks.event_id));
+CREATE POLICY app_reader ON core_memory.chunk_read_spans FOR SELECT TO app_reader
+    USING (EXISTS (SELECT 1 FROM core_memory.chunk_reads AS r
+                    WHERE r.workspace_id = chunk_read_spans.workspace_id
+                      AND r.seq = chunk_read_spans.read_seq));
+CREATE POLICY app_reader ON core_memory.judge_reads FOR SELECT TO app_reader
+    USING (EXISTS (SELECT 1 FROM core_memory.verdicts AS v
+                    WHERE v.call_id = judge_reads.call_id));
+CREATE POLICY app_reader ON core_memory.edges FOR SELECT TO app_reader
+    USING (EXISTS (SELECT 1 FROM core_memory.beads AS b WHERE b.bead_id = edges.from_bead)
+       AND EXISTS (SELECT 1 FROM core_memory.beads AS b WHERE b.bead_id = edges.to_bead));
+CREATE POLICY app_reader ON core_memory.nominations FOR SELECT TO app_reader
+    USING (EXISTS (SELECT 1 FROM core_memory.beads AS b
+                    WHERE b.bead_id = nominations.new_bead)
+       AND EXISTS (SELECT 1 FROM core_memory.beads AS b
+                    WHERE b.bead_id = nominations.other_bead));
+-- An arrow that waits, when the role may read the statement and every bead
+-- the arrow is about.
+CREATE POLICY app_reader ON core_memory.pending_chains FOR SELECT TO app_reader
+    USING (EXISTS (SELECT 1 FROM core_memory.beads AS b
+                    WHERE b.bead_id = pending_chains.source_bead)
+       AND NOT EXISTS (SELECT 1 FROM unnest(pending_chains.head_beads) AS h (bead_id)
+                        WHERE NOT EXISTS (SELECT 1 FROM core_memory.beads AS b
+                                           WHERE b.bead_id = h.bead_id)));
+-- Queued work of the role's scopes. A check is listed only with an arrow
+-- the role may read: by itself it would say that a statement proposes to
+-- change something, when what it would change is hidden.
+CREATE POLICY app_reader ON core_memory.work FOR SELECT TO app_reader
+    USING (app.may_read_scope(scope)
+       AND (kind <> 'second_read'
+            OR EXISTS (SELECT 1 FROM core_memory.pending_chains AS p
+                        WHERE p.source_bead = work.item_id)));
+```
+
+`app.may_read_scope` is yours: the engine keeps no record of who may read
+what. It is asked afresh by every query, so a reader loses and regains a
+scope the moment your own records change, and nothing in the engine's
+tables or its export says that it did.
+
+**Was it read.** A message's bead is one chunk, and what a model read in it
+is the chunk's newest row of `chunk_reads`:
+
+<!-- tested: coverage-read -->
+```sql
+-- $1: the bead of a message
+SELECT c.chunk_id,
+       CASE WHEN r.seq IS NOT NULL THEN r.status     -- 'typed' or 'abstained'
+            WHEN w.state = 'failed' THEN 'failed'    -- tried as often as it may be
+            WHEN w.state IS NOT NULL THEN 'pending'  -- queued, or being read now
+            ELSE 'unread' END AS read_state,
+       r.type_key, r.type_rev, r.abstained,
+       r.seq AS read_seq, r.call_id, r.binding_id, r.binding_rev, r.model, r.prompt_rev,
+       r.read_at, w.state AS queued
+  FROM core_memory.beads AS b
+  JOIN core_memory.chunks AS c ON c.chunk_id = b.chunk_id
+  LEFT JOIN LATERAL (SELECT * FROM core_memory.chunk_reads AS r
+                      WHERE r.chunk_id = c.chunk_id
+                      ORDER BY r.seq DESC LIMIT 1) AS r ON true
+  LEFT JOIN core_memory.work AS w ON w.kind = 'chunk_read' AND w.item_id = c.chunk_id
+ WHERE b.bead_id = $1 AND b.state = 'live';
+```
+
+`abstained` is the model's own answer that no type fits, that the text does
+not say enough, or that it could be read two ways. It is a judgment, and it
+is stored and not retried. `unread` says only that no read is stored and
+none is queued, as when the store had no reader as the message arrived.
+Neither says the text has no type. An erased message has no row here: what
+was read in it went with it.
+
+What the read found is in `chunk_read_spans`, as byte ranges of the chunk.
+A chunk is itself a byte range of its event's content, so the two add up to
+where the words stand in what the source sent:
+
+<!-- tested: coverage-spans -->
+```sql
+-- $1: the bead of a message
+SELECT s.read_seq, s.ordinal, s.kind, s.entity_kind,
+       s.byte_start, s.byte_end,                       -- counted from the start of the chunk
+       c.byte_start + s.byte_start AS event_byte_start,
+       c.byte_start + s.byte_end AS event_byte_end,    -- and of the event's content
+       convert_from(substring(convert_to(t.text, 'UTF8')
+                              FROM s.byte_start::int + 1
+                              FOR (s.byte_end - s.byte_start)::int),
+                    'UTF8') AS quoted
+  FROM core_memory.chunk_read_spans AS s
+  JOIN core_memory.chunks AS c USING (chunk_id)
+  JOIN core_memory.chunk_text AS t USING (chunk_id)
+ WHERE s.chunk_id = $1
+ ORDER BY s.read_seq, s.ordinal;
+```
+
+`read_seq` is the `seq` of the read that found the span, so each span leads
+back to its read, and through `call_id` to the call that made it.
+
+A tool call's bead is the call's event, and what a model wrote about it is
+the event's newest row of `tool_outcomes`:
+
+<!-- tested: coverage-tool -->
+```sql
+-- $1: the bead of a tool call
+SELECT CASE WHEN o.seq IS NOT NULL THEN 'read'
+            WHEN w.state = 'failed' THEN 'failed'
+            WHEN w.state IS NOT NULL THEN 'pending'
+            ELSE 'unread' END AS read_state,
+       o.status, o.action, o.outcome,
+       o.seq AS read_seq, o.call_id, o.binding_id, o.binding_rev, o.model, o.prompt_rev,
+       o.compressor_id, o.compressor_rev, o.read_at
+  FROM core_memory.beads AS b
+  LEFT JOIN LATERAL (SELECT * FROM core_memory.tool_outcomes AS o
+                      WHERE o.event_id = b.event_id
+                      ORDER BY o.seq DESC LIMIT 1) AS o ON true
+  LEFT JOIN core_memory.work AS w ON w.kind = 'tool_read' AND w.item_id = b.event_id
+ WHERE b.bead_id = $1 AND b.kind = 'tool' AND b.state = 'live';
+```
+
+`status` is what the model made of the call: `succeeded`, `failed`,
+`partial` or `unknown`. `unknown` is an answer, that the call's own text
+does not say how it ended. A judge is shown a tool call only as this
+record, so a call that is `unread`, `pending` or `failed` here has been
+compared with nothing.
+
+**Which comparisons were made.** Every pair a judge was shown has a row of
+`verdicts`, a no included, so the rows that name a bead are the comparisons
+that were stored for it:
+
+<!-- tested: coverage-comparisons -->
+```sql
+-- $1: a bead
+SELECT v.seq,
+       CASE WHEN v.earlier_bead = $1 THEN v.later_bead ELSE v.earlier_bead END AS other_bead,
+       CASE WHEN n.call_id IS NOT NULL THEN 'named pair'
+            WHEN r.read_no = 2 THEN 'check'
+            WHEN (v.columns ->> CASE WHEN v.earlier_bead = $1 THEN 'earlier_is_new'
+                                     ELSE 'later_is_new' END)::boolean THEN 'read as new'
+            ELSE 'shown beside a new memory' END AS compared_as,
+       CASE WHEN v.verdict = 'unsure' THEN 'unsure'
+            WHEN v.verdict = 'none' AND r.read_no = 2 THEN 'stands'
+            WHEN v.verdict = 'none' THEN 'no relationship recorded'
+            WHEN e.seq IS NOT NULL THEN 'written'
+            WHEN v.note = 'awaits_second_read' THEN 'held for its check'
+            ELSE 'not written' END AS outcome,
+       v.verdict, v.arrow, v.direction, v.note, e.seq AS edge_seq,
+       n.request_id, v.call_id, r.read_no, r.rubric_rev, r.binding_id, r.binding_rev,
+       r.model, r.judged_at
+  FROM core_memory.verdicts AS v
+  JOIN core_memory.judge_reads AS r USING (call_id)
+  LEFT JOIN core_memory.nominations AS n ON n.call_id = v.call_id
+  LEFT JOIN core_memory.edges AS e
+    ON e.call_id = v.call_id AND e.arrow = v.arrow
+   AND e.from_bead IN (v.earlier_bead, v.later_bead)
+   AND e.to_bead IN (v.earlier_bead, v.later_bead)
+ WHERE $1 IN (v.earlier_bead, v.later_bead)
+ ORDER BY v.seq;
+```
+
+`compared_as` is the bead's part in the read. `read as new`: the judge was
+asked what it relates to, among the memories shown beside it and the other
+new ones. `shown beside a new memory`: it was one of those shown, and the
+question was asked of the other bead. `named pair`: an operator named the
+two (`request_id` is the name the request was given). `check`: the second
+read of a statement that would replace, withdraw or contradict.
+
+`outcome` is what came of the pair in that read:
+
+| `outcome` | What it says |
+|---|---|
+| `written` | The judge gave the arrow and this read wrote its edge. |
+| `held for its check` | A first read gave an arrow that would end or dispute a memory. Nothing is changed until a check gives it again. Whether it still waits is the next query's to say. |
+| `not written` | The judge gave an arrow and no edge came of it; `note` says why (`not_current`, `chain_taken`), or, at a check, that the check did not give the arrow again (`second_read_differs`). |
+| `no relationship recorded` | A first read related the two in no way. The judge is not asked to rule a pair out, and a reply that leaves a pair unmentioned is a valid one: this is the absence of a relationship in that read, not a finding that there is none. |
+| `stands` | A check found that the earlier memory still stands beside the statement. It answers the check's question and no other: it does not say the two are unrelated. |
+| `unsure` | The judge said it could not tell. Never a no. |
+
+Two beads may take several arrows, and each is a row. Count comparisons by
+`call_id` and `other_bead`, not by rows.
+
+A pair that has no row was not stored as compared, and the query cannot
+say more than that. Any of these leaves no row: the store had no judge
+when the bead arrived; the bead had no other near it and was settled
+without a call, which leaves no record; its read is still queued or has
+failed, which the next query shows; or the bead was compared with one the
+role may not read. A role held to some scopes sees a comparison only when
+it may read both beads, so for it a missing row is always "not known",
+never "not compared".
+
+**What is still owed.**
+
+<!-- tested: coverage-owed -->
+```sql
+-- $1: a bead
+SELECT w.kind AS owed, w.state, NULL::text AS arrow, NULL::uuid AS about
+  FROM core_memory.work AS w
+ WHERE w.item_id = $1 AND w.kind IN ('judge', 'second_read')
+UNION ALL
+SELECT 'held arrow', NULL, p.arrow, h.bead_id
+  FROM core_memory.pending_chains AS p
+ CROSS JOIN LATERAL unnest(p.head_beads) AS h (bead_id)
+ WHERE p.source_bead = $1;
+```
+
+`judge` is the bead's own read as a new memory, and `second_read` the one
+check of the arrows it waits with. `ready` and `leased` are still to come;
+`failed` was tried as often as it may be and waits for an operator
+(`core-memory read queue`). A `held arrow` is one arrow the statement would
+end or dispute `about` with. A statement has one check however many arrows
+it holds, so count held arrows from their own rows and never from the
+checks.
+
+A role held to some scopes is shown a held arrow only when it may read
+every bead the arrow is about, and a check only with such an arrow. It can
+still tell a proposed change from a verdict it may read (`held for its
+check`), and should then report the check as not known.
+
+**Where a memory came from.** Everything above is IDs. The bead's event
+says who sent it and when:
+
+<!-- tested: coverage-provenance -->
+```sql
+-- $1: a bead of a message or a tool call
+SELECT b.workspace_id, b.scope, b.state, e.source_ns, e.external_id, e.revision,
+       b.event_id, b.bead_id, b.chunk_id, c.ordinal, c.byte_start, c.byte_end,
+       e.info -> 'actor' AS actor,              -- id, kind and role, as the source gave them
+       e.info -> 'structure' AS structure,      -- thread, session and what the event names
+       e.info -> 'occurred_at' AS occurred_at,  -- the source's own time and its precision
+       b.time_at, b.time_basis,                 -- the time the bead is ordered by, and its basis
+       e.captured_at, b.created_at AS stored_at
+  FROM core_memory.beads AS b
+  JOIN core_memory.events AS e USING (event_id)
+  LEFT JOIN core_memory.chunks AS c ON c.chunk_id = b.chunk_id
+ WHERE b.bead_id = $1;
+```
+
+Once a message is erased its `state` is `erased`, and its key, its actor
+and its source's time are gone: what stays is IDs and the engine's own
+times.
+
+**A chunk's vector.** With an embedder, each chunk that is not a tool
+call's has a vector. It is read where it is and is never exported. Text
+can be guessed back from a vector, so grant it apart from everything
+above, and only to a role that may read the text:
+
+<!-- tested: coverage-vectors -->
+```sql
+GRANT SELECT ON core_memory.chunk_vectors TO app_reader;
+CREATE POLICY app_reader ON core_memory.chunk_vectors FOR SELECT TO app_reader
+    USING (app.may_read_scope(scope));
+```
+
+A row is one chunk's vector from one embedder: `chunk_id`, `vector`,
+`dimensions`, the embedder (`embedder_rev`, `binding_id`, `model`), how
+many bytes of the text it was made from (`input_bytes`), its call and
+when. It is deleted by the statement that deletes its text.
+
+An operator's own role, with every column and row, reads three things
+more. The lists of a judge's read say every bead it showed, compared or
+not: `SELECT call_id FROM core_memory.judge_reads WHERE new_beads @>
+ARRAY[$1::uuid] OR window_beads @> ARRAY[$1::uuid]`. `work.problem` and
+`work.attempts` say why queued work failed, as a fixed code. And
+`core_memory.call_outcomes` says what became of each call, one that stored
+nothing included.
+
+Three things a reader should know about what these rows can and cannot
+establish:
+
+- **`seq` is the workspace's counter.** A role held to some scopes sees
+  gaps in it, and so can tell that rows it may not read were written. It
+  cannot tell what they were.
+- **A judge reads across scopes.** A memory of a scope the role may not
+  read can take a place in a read, and so decide which others were shown.
+  The role sees the comparisons it may read and no trace of the rest.
+- **A bead ended by a statement the role may not read is current to it.**
+  The policy that hides the edge hides what it says. Recall differs: it
+  says such a bead has ended, without saying by what.
 
 ## Connecting to the database
 

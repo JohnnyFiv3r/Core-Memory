@@ -504,3 +504,16 @@ pub fn a_dead_call_is_found_and_its_work_stays_owed(
     assert!(w.store.open_calls("w1", 0, 100).unwrap().is_empty());
     call.call_id
 }
+
+/// The SQL the guide gives under the marker `<!-- tested: name -->`, so
+/// that a test runs what a reader of the guide would copy.
+pub fn documented_sql(name: &str) -> &'static str {
+    const GUIDE: &str = include_str!("../../../../docs/guide.md");
+    let marker = format!("<!-- tested: {name} -->\n```sql\n");
+    let start = GUIDE
+        .find(&marker)
+        .unwrap_or_else(|| panic!("the guide has no SQL marked `{name}`"))
+        + marker.len();
+    let end = GUIDE[start..].find("\n```").expect("the block is closed");
+    &GUIDE[start..start + end]
+}

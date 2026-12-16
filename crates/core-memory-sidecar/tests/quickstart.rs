@@ -3245,3 +3245,630 @@ fn a_call_whose_worker_was_killed_is_shown_open_and_resolved_from_the_record_of_
     assert!(of_kind(&records, "verdict").is_empty());
     assert!(of_kind(&records, "edge").is_empty());
 }
+
+/// What follows an export, built as the guide's "Following what is stored"
+/// tells a consumer to be built. It knows the records and nothing of the
+/// engine's tables.
+#[derive(Clone, Debug, Default)]
+struct Follower {
+    /// Every record it holds, by its key.
+    held: std::collections::BTreeMap<String, Value>,
+    /// The last change number it took in whole. It asks for what came
+    /// after this.
+    acknowledged: u64,
+    /// The IDs of erased events and of what was theirs. Nothing of them is
+    /// taken again.
+    gone: std::collections::BTreeSet<String>,
+    /// How many records it was handed that it already held.
+    repeats: usize,
+}
+
+impl Follower {
+    /// Takes records in the order they were written, as far as they go.
+    fn take(&mut self, records: &[Value]) {
+        let mut records = records.iter();
+        while let Some(record) = records.next() {
+            let kind = record["record_kind"].as_str().unwrap();
+            assert_ne!(kind, "chunk", "a chunk came with no event before it");
+            if kind == "event" {
+                // An event is whole only with every chunk it counts. One
+                // that was cut short is not kept and its number is not
+                // acknowledged, so it is asked for again.
+                let count = record["chunk_count"].as_u64().unwrap() as usize;
+                let chunks: Vec<&Value> = records.by_ref().take(count).collect();
+                assert!(
+                    chunks.iter().all(|chunk| chunk["record_kind"] == "chunk"
+                        && chunk["event_id"] == record["event_id"]),
+                    "an event's chunks follow it"
+                );
+                if chunks.len() < count {
+                    break;
+                }
+                self.keep(record);
+                for chunk in chunks {
+                    self.keep(chunk);
+                }
+            } else {
+                if kind == "erasure" {
+                    self.erase(record["event_id"].as_str().unwrap());
+                }
+                self.keep(record);
+            }
+            self.acknowledged = self.acknowledged.max(record["seq"].as_u64().unwrap());
+        }
+        self.settle();
+    }
+
+    /// Keeps a record under its key, unless it is of something erased or
+    /// names something that is not held.
+    fn keep(&mut self, record: &Value) {
+        let id = |field: &str| record[field].as_str().unwrap().to_string();
+        let kept = match record["record_kind"].as_str().unwrap() {
+            "event" => !self.gone.contains(&id("event_id")),
+            "chunk" => {
+                let erased = self.gone.contains(&id("event_id"));
+                if erased {
+                    self.gone.insert(id("chunk_id"));
+                }
+                !erased
+            }
+            "chunk_read" => self.held.contains_key(&format!("chunk:{}", id("chunk_id"))),
+            "tool_outcome" => self.held.contains_key(&format!("event:{}", id("event_id"))),
+            "verdict" => self.holds_bead(&id("earlier_bead")) && self.holds_bead(&id("later_bead")),
+            "name_link" => self.holds_bead(&id("a_bead")) && self.holds_bead(&id("b_bead")),
+            "bead" => !self.gone.contains(&id("bead_id")),
+            // IDs and nothing else: kept whatever became of what they name.
+            "edge" | "revision" | "erasure" => true,
+            other => panic!("a record of a kind that is not known: `{other}`"),
+        };
+        if !kept {
+            return;
+        }
+        let key = id("record_key");
+        match self.held.get(&key) {
+            Some(held) => {
+                assert_eq!(held, record, "`{key}` named two records");
+                self.repeats += 1;
+            }
+            None => {
+                self.held.insert(key, record.clone());
+            }
+        }
+    }
+
+    /// A bead is a chunk, a tool call's event, or a group a judge made.
+    fn holds_bead(&self, bead: &str) -> bool {
+        ["chunk", "event", "bead"]
+            .iter()
+            .any(|kind| self.held.contains_key(&format!("{kind}:{bead}")))
+    }
+
+    /// Removes an erased event: its record, its chunks, what a model read
+    /// in them and what a judge said of them. Its ID is kept, and theirs.
+    fn erase(&mut self, event_id: &str) {
+        let mut gone: std::collections::BTreeSet<String> = [event_id.to_string()].into();
+        for record in self.held.values() {
+            if record["record_kind"] == "chunk" && record["event_id"] == event_id {
+                gone.insert(record["chunk_id"].as_str().unwrap().to_string());
+            }
+        }
+        self.held.retain(|_, record| {
+            let of = |field: &str| record[field].as_str().is_some_and(|id| gone.contains(id));
+            match record["record_kind"].as_str().unwrap() {
+                "event" | "chunk" | "tool_outcome" => !of("event_id"),
+                "chunk_read" => !of("chunk_id"),
+                "verdict" => !(of("earlier_bead") || of("later_bead")),
+                "name_link" => !(of("a_bead") || of("b_bead")),
+                _ => true,
+            }
+        });
+        self.gone.extend(gone);
+    }
+
+    /// A group is its members: one whose members are all gone goes too.
+    fn settle(&mut self) {
+        let groups: Vec<String> = of_kind_held(&self.held, "bead")
+            .map(|bead| bead["bead_id"].as_str().unwrap().to_string())
+            .collect();
+        for group in groups {
+            let members: Vec<&str> = of_kind_held(&self.held, "edge")
+                .filter(|edge| edge["arrow"] == "consists" && edge["from_bead"] == group.as_str())
+                .map(|edge| edge["to_bead"].as_str().unwrap())
+                .collect();
+            if !members.is_empty() && members.iter().all(|member| self.gone.contains(*member)) {
+                self.held.remove(&format!("bead:{group}"));
+                self.gone.insert(group);
+            }
+        }
+    }
+
+    /// The kinds of the records it holds, with how many of each.
+    fn kinds(&self) -> std::collections::BTreeMap<String, usize> {
+        let mut kinds = std::collections::BTreeMap::new();
+        for record in self.held.values() {
+            *kinds
+                .entry(record["record_kind"].as_str().unwrap().to_string())
+                .or_default() += 1;
+        }
+        kinds
+    }
+}
+
+fn of_kind_held<'a>(
+    held: &'a std::collections::BTreeMap<String, Value>,
+    kind: &'a str,
+) -> impl Iterator<Item = &'a Value> {
+    held.values()
+        .filter(move |record| record["record_kind"] == kind)
+}
+
+/// The records of an export by their keys. A key names one record.
+fn by_key(records: &[Value]) -> std::collections::BTreeMap<String, Value> {
+    let mut keyed = std::collections::BTreeMap::new();
+    for record in records {
+        let key = record["record_key"].as_str().unwrap().to_string();
+        assert!(
+            keyed.insert(key.clone(), record.clone()).is_none(),
+            "{key} was exported twice"
+        );
+    }
+    keyed
+}
+
+/// A follower that was handed a whole export, and that export by its keys.
+fn rebuilt(q: &Quickstart) -> Follower {
+    let all = q.ok(&["export", "--workspace", "demo"]);
+    let mut follower = Follower::default();
+    follower.take(&all);
+    assert_eq!(follower.held, by_key(&all), "a whole export is kept whole");
+    follower
+}
+
+fn put(q: &Quickstart, file: &str, events: &[Value]) {
+    let lines: String = events.iter().map(|event| format!("{event}\n")).collect();
+    std::fs::write(q.dir.path().join(file), lines).unwrap();
+}
+
+fn count(q: &Quickstart, sql: &str) -> i64 {
+    q.db.connect().query_one(sql, &[]).unwrap().get(0)
+}
+
+/// A store for the tests of following an export: the quickstart's four
+/// events, a note that is cut into several chunks, and a message in a
+/// second scope of the same workspace. A reader and a judge are configured
+/// and neither scope has allowed their model yet.
+fn followed() -> (StandIn, Quickstart) {
+    let model = StandIn::start();
+    let q = Quickstart::ready();
+    q.configure(&format!(
+        "\n[[profile]]\nid = \"acme.notes\"\nrev = 1\nsource_type = \"document\"\ncontent = \"text\"\nchunker = {{ id = \"text.structural\", rev = 1, max = 48 }}\n{}",
+        model.config_with_judge("")
+    ));
+    q.ok(&["scope", "add", "beta", "--workspace", "demo"]);
+    put(
+        &q,
+        "note.jsonl",
+        &[json!({
+            "scope": "acme", "source_ns": "docs/wiki", "external_id": "export-runbook",
+            "profile_id": "acme.notes",
+            "occurred_at": {"at": "2026-10-22T09:00:00Z", "precision": "second"},
+            "media_type": "text/plain",
+            "content": {"text": "Runbook for the ledger export.\n\nStep one: pause the nightly job.\n\nStep two: run the export by hand.\n\nStep three: check that the row counts match."},
+            "parser_contract_version": "wiki/1",
+        })],
+    );
+    put(
+        &q,
+        "beta.jsonl",
+        &[json!({
+            "scope": "beta", "source_ns": "slack/T02", "external_id": "C900/1730000003.000300",
+            "profile_id": "core.chat_transcript",
+            "occurred_at": {"at": "2026-10-20T15:10:00Z", "precision": "second"},
+            "media_type": "text/plain",
+            "content": {"text": "Agreed on our side too."},
+            "parser_contract_version": "slack-export/1",
+        })],
+    );
+    for file in ["events.jsonl", "note.jsonl", "beta.jsonl"] {
+        let outcomes = q.ok(&["ingest", "--input", file]);
+        assert!(
+            outcomes
+                .iter()
+                .all(|o| o["result"]["outcome"] == "accepted"),
+            "{outcomes:?}"
+        );
+    }
+    (model, q)
+}
+
+/// Runs everything that is due and fails if any of it had a problem.
+fn run_reads(q: &Quickstart) -> Vec<Value> {
+    let rounds = q.ok(&["read", "run"]);
+    for round in &rounds {
+        for part in round.as_object().unwrap().values() {
+            assert!(part["problem"].is_null(), "{rounds:?}");
+        }
+    }
+    rounds
+}
+
+/// Has every chunk read and every bead judged, then stores what brings
+/// the other kinds of record: a change of plan, whose replacement of the
+/// decision is held and then written by its check; a second message about
+/// the new plan, which is one memory with the first; and an edit of the
+/// CRM record by its source.
+fn judge_everything(q: &Quickstart) {
+    for scope in ["acme", "beta"] {
+        q.ok(&["scope", "allow", scope, "--binding", "local"]);
+    }
+    run_reads(q);
+    put(
+        q,
+        "more.jsonl",
+        &[
+            json!({
+                "scope": "acme", "source_ns": "slack/T01", "external_id": "C042/1730000009.000900",
+                "profile_id": "core.chat_transcript",
+                "occurred_at": {"at": "2026-10-25T10:00:00Z", "precision": "second"},
+                "media_type": "text/plain",
+                "content": {"text": "Change of plan: big bang cutover on November 3 after all."},
+                "parser_contract_version": "slack-export/1",
+            }),
+            json!({
+                "scope": "acme", "source_ns": "slack/T01", "external_id": "C042/1730000010.001000",
+                "profile_id": "core.chat_transcript",
+                "occurred_at": {"at": "2026-10-25T10:05:00Z", "precision": "second"},
+                "media_type": "text/plain",
+                "content": {"text": "The big bang cutover needs a write freeze from Friday."},
+                "parser_contract_version": "slack-export/1",
+            }),
+        ],
+    );
+    q.ok(&["ingest", "--input", "more.jsonl"]);
+    let held: u64 = judged(&run_reads(q))
+        .iter()
+        .map(|round| round["held"].as_u64().unwrap())
+        .sum();
+    assert_eq!(held, 1);
+    assert_eq!(q.ok(&["read", "checks"])[0]["checks_due"], 1);
+    let written: u64 = judged(&run_reads(q))
+        .iter()
+        .map(|round| round["chains"].as_u64().unwrap())
+        .sum();
+    assert_eq!(written, 1);
+
+    // The CRM record again, with another amount and no revision of its
+    // source's: the profile says the record is edited in place.
+    let events = std::fs::read_to_string(q.dir.path().join("events.jsonl")).unwrap();
+    let mut edit: Value = events
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["profile_id"] == "acme.crm")
+        .unwrap();
+    edit["content"]["json"]["Amount"] = json!(52000);
+    edit["occurred_at"]["at"] = json!("2026-10-26T09:00:00Z");
+    put(q, "edit.jsonl", &[edit]);
+    let outcomes = q.ok(&["ingest", "--input", "edit.jsonl"]);
+    assert_eq!(outcomes[0]["result"]["outcome"], "accepted", "{outcomes:?}");
+    run_reads(q);
+}
+
+/// The change numbers of the records that carry one, in the order given.
+fn seqs(records: &[Value]) -> Vec<u64> {
+    records
+        .iter()
+        .filter_map(|record| record["seq"].as_u64())
+        .collect()
+}
+
+#[test]
+fn an_export_cut_off_inside_an_event_is_resumed_with_no_gap_and_no_repeat() {
+    let (model, q) = followed();
+
+    // Six events and their chunks. The note has four chunks, and the
+    // stream stops after the third: the follower's process died there.
+    let first = q.ok(&["export", "--workspace", "demo"]);
+    let note = first
+        .iter()
+        .position(|record| record["key"]["external_id"] == "export-runbook")
+        .unwrap();
+    let chunks = first[note]["chunk_count"].as_u64().unwrap() as usize;
+    assert_eq!(chunks, 4);
+    // A chunk has a key of its own and no place in the order of its own:
+    // its place is its event's.
+    for chunk in &first[note + 1..=note + chunks] {
+        assert_eq!(chunk["record_kind"], "chunk");
+        assert!(chunk.get("seq").is_none(), "{chunk}");
+        assert_eq!(
+            chunk["record_key"],
+            format!("chunk:{}", chunk["chunk_id"].as_str().unwrap())
+        );
+    }
+    let mut follower = Follower::default();
+    follower.take(&first[..note + chunks]);
+    // Nothing of the note is kept, and the last number it acknowledged is
+    // that of the event before.
+    let before = seqs(&first[..note]).pop().unwrap();
+    assert_eq!(follower.acknowledged, before);
+    assert_eq!(follower.held, by_key(&first[..note]));
+
+    // It starts again and asks for what came after that number. The note
+    // comes whole, and with what followed it the follower holds what the
+    // first export held.
+    let after = follower.acknowledged.to_string();
+    let resumed = q.ok(&["export", "--workspace", "demo", "--after", &after]);
+    assert_eq!(resumed[0], first[note]);
+    follower.take(&resumed);
+    assert_eq!(follower.held, by_key(&first));
+    assert_eq!(follower.repeats, 0);
+
+    // Later, models read every chunk and a judge every bead, an arrow is
+    // held and then written, and a source edits a record. All of it comes
+    // after the number the follower holds, the reads and judgments of the
+    // first events included: a row's number is when it was written, not
+    // when what it is about was.
+    judge_everything(&q);
+    let calls = model.requests().len();
+    let receipts = count(&q, "SELECT count(*) FROM core_memory.outbound_calls");
+    assert!(calls > 0 && receipts > 0);
+    let after = follower.acknowledged.to_string();
+    let later = q.ok(&["export", "--workspace", "demo", "--after", &after]);
+    assert!(seqs(&later).iter().all(|seq| *seq > follower.acknowledged));
+    follower.take(&later);
+    assert_eq!(
+        follower.kinds().keys().collect::<Vec<_>>(),
+        [
+            "bead",
+            "chunk",
+            "chunk_read",
+            "edge",
+            "event",
+            "name_link",
+            "revision",
+            "verdict"
+        ]
+    );
+    assert_eq!(follower.repeats, 0);
+
+    // It holds what a follower built from one whole export holds, record
+    // for record: nothing was skipped and nothing is there twice.
+    let whole = rebuilt(&q);
+    assert_eq!(follower.held, whole.held);
+    assert_eq!(follower.acknowledged, whole.acknowledged);
+    // The number it holds is the one the command prints as its last, for
+    // whoever keeps the output and not the records.
+    let printed = q.run(&["export", "--workspace", "demo"]);
+    let said: Value = serde_json::from_str(stderr(&printed).lines().last().unwrap()).unwrap();
+    assert_eq!(said["exported"]["last_seq"]["demo"], follower.acknowledged);
+
+    // Every page delivered again changes nothing. Each record is the one
+    // already held under its key.
+    for page in [&first, &resumed, &later] {
+        follower.take(page);
+    }
+    assert_eq!(follower.held, whole.held);
+    assert_eq!(follower.repeats, first.len() + resumed.len() + later.len());
+    assert_eq!(follower.acknowledged, whole.acknowledged);
+
+    // None of this asked a model for anything. An export reads, and so
+    // does a follower. Nothing is due, so a run of the readers and the
+    // judge sends nothing either.
+    assert!(q.ok(&["read", "run"]).is_empty());
+    assert_eq!(model.requests().len(), calls);
+    assert_eq!(
+        count(&q, "SELECT count(*) FROM core_memory.outbound_calls"),
+        receipts
+    );
+    assert_eq!(rebuilt(&q).held, whole.held);
+}
+
+#[test]
+fn an_erasure_reaches_a_follower_in_whatever_order_its_records_come() {
+    let (model, q) = followed();
+    judge_everything(&q);
+    let calls = model.requests().len();
+    let before = q.ok(&["export", "--workspace", "demo"]);
+    let mut follower = Follower::default();
+    follower.take(&before);
+    // A copy of what it holds now, as a backup would keep it.
+    let backup = follower.clone();
+    let event_of = |words: &str| -> (String, String) {
+        let chunk = of_kind(&before, "chunk")
+            .into_iter()
+            .find(|chunk| chunk["text"].as_str().unwrap().contains(words))
+            .unwrap();
+        (
+            chunk["event_id"].as_str().unwrap().to_string(),
+            chunk["chunk_id"].as_str().unwrap().to_string(),
+        )
+    };
+    // Erases an event and hands the follower what the export then adds.
+    let erase = |follower: &mut Follower, event: &str| -> Vec<Value> {
+        q.ok(&["erase", "--reason", "user_request", "event", event]);
+        let after = follower.acknowledged.to_string();
+        let page = q.ok(&["export", "--workspace", "demo", "--after", &after]);
+        // The one thing an erasure adds is the record that says so.
+        assert_eq!(page.len(), 1, "{page:?}");
+        assert_eq!(page[0]["record_key"], format!("erasure:{event}"));
+        follower.take(&page);
+        page
+    };
+
+    // The decision is erased: what the plan was, which a later message
+    // replaced, another followed from, and one in the other scope agreed
+    // with.
+    let (decision, decision_bead) = event_of("phased cutover");
+    let mut pages = vec![erase(&mut follower, &decision)];
+    let whole = rebuilt(&q);
+    assert_eq!(follower.held, whole.held);
+    // Its text went, with what was read in it and every verdict and name
+    // link it was part of.
+    assert!(
+        follower
+            .held
+            .values()
+            .all(|record| !record.to_string().contains("phased cutover"))
+    );
+    let lost: std::collections::BTreeSet<&str> = backup
+        .held
+        .iter()
+        .filter(|(key, _)| !follower.held.contains_key(*key))
+        .map(|(_, record)| record["record_kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        lost.into_iter().collect::<Vec<_>>(),
+        ["chunk", "chunk_read", "event", "name_link", "verdict"]
+    );
+    // Its edges stayed, as IDs: the arrow that replaced it among them, so
+    // nothing takes it for current again.
+    let edges = |follower: &Follower| -> Vec<Value> {
+        of_kind_held(&follower.held, "edge").cloned().collect()
+    };
+    assert_eq!(edges(&follower), edges(&backup));
+    let about: Vec<&str> = of_kind_held(&follower.held, "edge")
+        .filter(|edge| edge.to_string().contains(&decision_bead))
+        .map(|edge| edge["arrow"].as_str().unwrap())
+        .collect();
+    assert_eq!(about.len(), 3, "{about:?}");
+    assert!(about.contains(&"repl"));
+
+    // Records from before the erasure, delivered again, bring nothing
+    // back: the erased event's ID is refused for good.
+    follower.take(&before);
+    assert_eq!(follower.held, whole.held);
+    // A follower that was told of the erasure before it was handed the
+    // records the erasure is about never keeps them.
+    let mut out_of_order = Follower::default();
+    out_of_order.take(&pages[0]);
+    out_of_order.take(&before);
+    assert_eq!(out_of_order.held, whole.held);
+
+    // The two messages about the new plan are one memory, and a judge
+    // made a group of them. Without the first the group still has a
+    // member. Without both it is gone.
+    let group = |follower: &Follower| of_kind_held(&follower.held, "bead").count();
+    assert_eq!(group(&follower), 1);
+    let (change, _) = event_of("Change of plan:");
+    let (freeze, _) = event_of("write freeze");
+    pages.push(erase(&mut follower, &change));
+    assert_eq!(group(&follower), 1);
+    assert_eq!(follower.held, rebuilt(&q).held);
+    pages.push(erase(&mut follower, &freeze));
+    assert_eq!(group(&follower), 0);
+    let whole = rebuilt(&q);
+    assert_eq!(follower.held, whole.held);
+    assert_eq!(
+        of_kind_held(&whole.held, "erasure").count(),
+        3,
+        "{:?}",
+        whole.kinds()
+    );
+
+    // The backup is put back: it holds all three messages again. Reading
+    // on from the number it had acknowledged takes them out.
+    let mut restored = backup.clone();
+    assert!(
+        restored
+            .held
+            .values()
+            .any(|record| record.to_string().contains("phased cutover"))
+    );
+    let after = restored.acknowledged.to_string();
+    restored.take(&q.ok(&["export", "--workspace", "demo", "--after", &after]));
+    assert_eq!(restored.held, whole.held);
+    // And the three erasures first, newest first, then everything older.
+    let mut backwards = Follower::default();
+    for page in pages.iter().rev() {
+        backwards.take(page);
+    }
+    backwards.take(&before);
+    assert_eq!(backwards.held, whole.held);
+
+    // No model was asked for any of it.
+    assert!(q.ok(&["read", "run"]).is_empty());
+    assert_eq!(model.requests().len(), calls);
+}
+
+#[test]
+fn the_export_of_one_scope_leaves_out_what_crosses_scopes() {
+    let (_model, q) = followed();
+    judge_everything(&q);
+    let all = q.ok(&["export", "--workspace", "demo"]);
+    let keyed = by_key(&all);
+    let acme = q.ok(&["export", "--scope", "acme"]);
+    let beta = q.ok(&["export", "--scope", "beta"]);
+
+    // Each is part of the whole, record for record, and a follower of
+    // one scope keeps all of it: nothing in it names what it leaves out.
+    for record in acme.iter().chain(&beta) {
+        assert_eq!(
+            keyed.get(record["record_key"].as_str().unwrap()),
+            Some(record)
+        );
+    }
+    for scoped in [&acme, &beta] {
+        let mut follower = Follower::default();
+        follower.take(scoped);
+        assert_eq!(follower.held, by_key(scoped));
+    }
+    // The second scope holds one message, and its export is that event,
+    // its chunk and what a model read in it.
+    assert_eq!(
+        beta.iter()
+            .map(|record| record["record_kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["event", "chunk", "chunk_read"]
+    );
+    let beta_bead = beta[1]["chunk_id"].as_str().unwrap();
+
+    // The judge read the scopes together. It compared that message with
+    // those of the first scope and gave it an arrow from the decision.
+    // Those records are in neither scope's export: reading one needs
+    // leave to read both of its ends.
+    let own: std::collections::BTreeSet<&str> = acme
+        .iter()
+        .chain(&beta)
+        .map(|record| record["record_key"].as_str().unwrap())
+        .collect();
+    let crossing: Vec<&Value> = all
+        .iter()
+        .filter(|record| !own.contains(record["record_key"].as_str().unwrap()))
+        .collect();
+    let kinds: std::collections::BTreeSet<&str> = crossing
+        .iter()
+        .map(|record| record["record_kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds.into_iter().collect::<Vec<_>>(), ["edge", "verdict"]);
+    assert_eq!(
+        of_kind(&all, "edge").len() - of_kind(&acme, "edge").len(),
+        1
+    );
+    for record in &crossing {
+        assert!(record.to_string().contains(beta_bead), "{record}");
+        if record["record_kind"] == "verdict" {
+            assert_ne!(record["earlier_scope"], record["later_scope"]);
+        }
+    }
+    // Nothing in the first scope's export names the other scope's bead.
+    assert!(
+        acme.iter()
+            .all(|record| !record.to_string().contains(beta_bead))
+    );
+
+    // The numbers are the workspace's. One scope's have gaps where the
+    // other's rows and the crossing ones were written.
+    let (numbers, every) = (seqs(&acme), seqs(&all));
+    assert!(numbers.len() < every.len());
+    let gap = *every
+        .iter()
+        .find(|seq| **seq > numbers[0] && !numbers.contains(seq))
+        .unwrap();
+    // Resuming from a number that is not the scope's own gives what the
+    // scope holds after it and misses nothing.
+    let rest = q.ok(&["export", "--scope", "acme", "--after", &gap.to_string()]);
+    let from = acme
+        .iter()
+        .position(|record| record["seq"].as_u64().is_some_and(|seq| seq > gap))
+        .unwrap();
+    assert_eq!(rest, acme[from..]);
+}
