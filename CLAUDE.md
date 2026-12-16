@@ -47,7 +47,12 @@ It is never evidence, and what is returned is always the chunk's stored
 text. A search is a recall's search alone, read up to 2,000 matches deep
 and answered with IDs, for a caller that reads the store itself. It may be
 confined to chunks the caller names, and is then the search of those
-chunks alone: nothing outside them is matched, weighed or counted.
+chunks alone: nothing outside them is matched, weighed or counted. A recall
+or a search may be kept to the sources a caller names, or to all but
+those, on the same terms. That confines what is searched and nothing
+after it: what a judge said replaced a match follows it, the version a
+source replaced a match with stands in for it, and arrows are followed,
+whichever source sent them.
 
 PostgreSQL is the only store and the system of record. The engine owns the
 `core_memory` schema. A host such as memoriesQL runs the engine against its
@@ -159,6 +164,13 @@ operator's, never the engine's: no code here finds, ranks or proposes one.
 - A bead is current while no `repl` or `withdraws` edge points at it and
   its source has sent no later version of its event. Nothing else ends it:
   a contradiction keeps both statements current.
+- What a judge said is a reading, made without the question a caller
+  asks, and recall gives it beside the text and never instead of it. A
+  match a judge's arrow ended is returned where it ranks, marked with the
+  bead and the arrow that ended it, and the end of its chain follows it.
+  No arrow takes a match out of an answer or gives its place to another:
+  every match an answer would hold with no judge, it holds with one. Only
+  a source's own revision takes a match out.
 - A source's revision is not a relationship. When an event names another
   as what it revises, or is a version of an editable record, the source
   has said the earlier version is replaced, and the engine acts on that:
@@ -225,14 +237,14 @@ operator's, never the engine's: no code here finds, ranks or proposes one.
 - Only the engine writes the `core_memory` data tables. Hosts govern through
   the SQL functions and read through grants and policies of their own, on
   the tables or on the read views (`bead_state`, `bead_text`, `links`,
-  `revised_beads`), which run with the reader's rights. Row security stays
+  `revised_beads`, `call_outcomes`), which run with the reader's rights. Row security stays
   on for every table and nothing is granted to `PUBLIC`.
 - A read view a host already reads keeps the tables it reads. A rule that
   needs a new table is given a new view, so a host's grants still hold and
   its answers do not change under it.
 - The engine's database role can read and insert. It cannot change or delete
   what it stored, a vector included, change a scope's state, give model
-  consent, or erase. The queue of its own work (`work`) is the one table it
+  consent, say what became of a call, or erase. The queue of its own work (`work`) is the one table it
   changes in place, and an arrow that waits for its check
   (`pending_chains`) is the one other row it deletes.
 
@@ -345,6 +357,7 @@ Tests fail if a function or a store call takes another lock first.
   the embedder without a receipt, and only when a scope that would be
   searched holds vectors of that embedder and allows its destination now.
   A search confined to chunks sends it only when one of those chunks does.
+  One kept to some sources sends it only when a chunk they sent does.
   Asked for the words only, it is sent nowhere. It is never stored or
   logged. Only vectors of scopes that allow the destination now are
   compared, so a scope that takes its consent back is no longer searched
@@ -394,6 +407,20 @@ Tests fail if a function or a store call takes another lock first.
   the beads the held arrows of a check are about, are shown all together
   or not at all. The beads a check shows between them are each decided on
   their own.
+- A call carries its receipt's ID out of the engine only under a header
+  its binding names (`request_id_header`), beside the request and never in
+  the prompt. Nothing else identifies a call outside the engine: no code
+  matches a record to a call by a time, a size or the beads it read.
+- What became of a call with no result, or one in doubt, is said only by
+  an operator, through `core_memory.resolve_call`, and only for a call
+  that carried its ID, named with the purpose, binding revision,
+  destination and attempt of its permit. A finding is a statement about
+  the call: one row of `call_resolutions`, and nothing else. It never
+  frees a reservation, stores or settles a read or a judgment, releases a
+  held arrow, queues or retries work, or permits a call. A call's own
+  result is never overwritten, and one that arrives after a finding is
+  stored as ever: where the two disagree both are kept and the call counts
+  as open.
 
 ---
 

@@ -17,7 +17,7 @@ use core_memory_core::store::{
     PermittedChunk, PinKind, PinResult, Purpose, ReadBatch, ScopeInfo, ScopeState, Sending, Store,
     StoredEvent, WorkCounts, WorkItem, WorkNext, WorkUpdate,
 };
-use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, StoreError};
+use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, Sources, StoreError};
 use postgres::types::{Json, ToSql};
 use postgres::{Client, GenericClient, IsolationLevel, Row, SimpleQueryMessage, Transaction};
 use time::OffsetDateTime;
@@ -234,7 +234,11 @@ impl PostgresStore {
     // ---- governance: the functions a host or an operator calls ----
 
     /// Runs one governance function and returns its one row.
-    fn govern(&mut self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Row, StoreError> {
+    pub(crate) fn govern(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Row, StoreError> {
         let row = self
             .client()
             .and_then(|client| client.query_one(sql, params).map_err(governed));
@@ -1190,10 +1194,11 @@ impl Store for PostgresStore {
         &mut self,
         scopes: &ScopeGrants,
         chunks: Option<&[ChunkId]>,
+        sources: &Sources,
         destination: &str,
         embedder_rev: &Sha256Digest,
     ) -> Result<MeaningReady, StoreError> {
-        let ready = self.read_meaning_ready(scopes, chunks, destination, embedder_rev);
+        let ready = self.read_meaning_ready(scopes, chunks, sources, destination, embedder_rev);
         self.settled(ready)
     }
 
@@ -2238,10 +2243,11 @@ impl PostgresStore {
                 "INSERT INTO core_memory.outbound_calls (
                      call_id, workspace_id, seq, purpose, scope, destination,
                      binding_id, binding_rev, model, attempt, repairs,
-                     chunk_ids, bytes_sent, reserved_tokens, permitted_at
+                     chunk_ids, bytes_sent, reserved_tokens, permitted_at,
+                     held_until, request_id_header
                  ) VALUES (
                      gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                     $11, $12, $13, $14
+                     $11, $12, $13, $14, $15, $16
                  ) RETURNING call_id",
                 &[
                     &workspace,
@@ -2258,6 +2264,8 @@ impl PostgresStore {
                     &to_i64(bytes, "bytes sent")?,
                     &to_i64(reserved, "reserved tokens")?,
                     &request.at.0,
+                    &request.lease.0,
+                    &request.request_id_header,
                 ],
             )
             .map_err(backend)?;

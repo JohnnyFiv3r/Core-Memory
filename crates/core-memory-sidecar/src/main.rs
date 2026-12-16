@@ -11,15 +11,17 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use core_memory_contract::schema::Contract;
 use core_memory_contract::{
-    AdmissionOutcome, BeadId, BusyCause, Checkpoint, ChunkId, EventId, EventKey, FieldError,
-    RECALL_DEFAULT_FOLLOW, RECALL_DEFAULT_LIMIT, RecallMatch, RecallRequest, RecallSearch, Record,
-    RecordKind, RefusalReason, SEARCH_DEFAULT_DEPTH, SearchRequest, Sha256Digest, SourceEvent,
+    AdmissionOutcome, BeadId, BusyCause, CallId, Checkpoint, ChunkId, EventId, EventKey,
+    FieldError, RECALL_DEFAULT_FOLLOW, RECALL_DEFAULT_LIMIT, RecallMatch, RecallRequest,
+    RecallSearch, Record, RecordKind, RefusalReason, SEARCH_DEFAULT_DEPTH, SearchRequest,
+    Sha256Digest, SourceEvent,
 };
 use core_memory_core::store::{Change, Nomination, Purpose, ScopeState, Store};
 use core_memory_core::{
     Clock, Engine, EngineConfig, EngineError, RecallQuery, ScopeGrants, Search, SearchQuery,
     StoreError, SystemClock,
 };
+use core_memory_sidecar::call;
 use core_memory_sidecar::config::Loaded;
 use core_memory_sidecar::login;
 use core_memory_sidecar::pair::{self, Standing};
@@ -32,7 +34,9 @@ use core_memory_sidecar::runtime::{
 use core_memory_sidecar::{openapi, server};
 use core_memory_source_claude_code::{self as claude_code, Transcript};
 use core_memory_source_jsonl::{JsonlSource, SourceItem};
-use core_memory_store_postgres::{Enrollment, EraseOutcome, QueuedReads, Reread};
+use core_memory_store_postgres::{
+    CallEvidence, Enrollment, EraseOutcome, Evidence, Finding, QueuedReads, Reread,
+};
 use serde_json::json;
 
 /// Tries per event before an unavailable store is reported as busy.
@@ -60,6 +64,8 @@ const EXIT_NOT_FOUND: u8 = 3;
 /// Exit status when the store could not be reached or could not take the
 /// work now, and the same command will work later (`EX_TEMPFAIL`).
 const EXIT_BUSY: u8 = 75;
+/// The most open calls `core-memory call open` prints at once.
+const CALLS_MAX_LIMIT: u32 = 1000;
 
 #[derive(Parser)]
 #[command(
@@ -184,9 +190,10 @@ enum Command {
     },
     /// Find what is stored that holds some words, and what a judge said of
     /// how it relates. Prints one JSON answer: the matches, best first, with
-    /// their text verbatim; for a match that was replaced or withdrawn,
-    /// what now stands in its place; the beads the judge's arrows lead to;
-    /// and the arrows between them.
+    /// their text verbatim; after a match a judge read as replaced or
+    /// withdrawn, what the judge said now stands in its place; the beads
+    /// the judge's arrows lead to; and the arrows between them. What a
+    /// judge said is a reading to weigh against the text.
     Recall {
         /// The words to look for, or a question in plain language. Put
         /// `--` before a query that starts with `-`.
@@ -202,15 +209,16 @@ enum Command {
         /// Only this scope. Repeat it for more. Without it, every scope.
         #[arg(long = "scope", allow_hyphen_values = true)]
         scopes: Vec<String>,
-        /// Most matches, from 1 to 50. One that is no longer current gives
-        /// its place to what replaced it, or to the next match
+        /// Most matches, from 1 to 50. One whose source sent a later
+        /// version gives its place to that version, or to the next match
         #[arg(long, default_value_t = RECALL_DEFAULT_LIMIT)]
         limit: u32,
         /// Steps to take along the judge's arrows from each match, from 0
         /// to 2.
         #[arg(long, default_value_t = RECALL_DEFAULT_FOLLOW)]
         follow: u32,
-        /// Also return matches that are no longer current, marked so.
+        /// Also return matches whose source sent a later version of
+        /// them, marked so. One a judge ended is returned either way.
         #[arg(long)]
         include_ended: bool,
         /// Search one way only: `words`, which sends the query nowhere, or
@@ -218,6 +226,20 @@ enum Command {
         /// configured, and the answer says which were.
         #[arg(long, value_enum)]
         search: Option<SearchArg>,
+        /// Search only what came from this source, named by the
+        /// `source_ns` of its events. Repeat it for more, up to 32. Nothing
+        /// of another source is searched, counted or weighed. Without it,
+        /// every source.
+        #[arg(
+            long = "source",
+            allow_hyphen_values = true,
+            conflicts_with = "except_sources"
+        )]
+        sources: Vec<String>,
+        /// Leave out what came from this source. Repeat it for more, up to
+        /// 32. Not with `--source`.
+        #[arg(long = "except-source", allow_hyphen_values = true)]
+        except_sources: Vec<String>,
     },
     /// Find the beads that match some words, as IDs: the search a recall
     /// makes, read up to 2000 matches deep. Prints one JSON answer with
@@ -248,6 +270,20 @@ enum Command {
         /// weighed. Without it, every chunk of the scopes searched.
         #[arg(long = "chunk")]
         chunks: Vec<ChunkId>,
+        /// Search only what came from this source, named by the
+        /// `source_ns` of its events. Repeat it for more, up to 32. Nothing
+        /// of another source is searched, counted or weighed. Without it,
+        /// every source.
+        #[arg(
+            long = "source",
+            allow_hyphen_values = true,
+            conflicts_with = "except_sources"
+        )]
+        sources: Vec<String>,
+        /// Leave out what came from this source. Repeat it for more, up to
+        /// 32. Not with `--source`.
+        #[arg(long = "except-source", allow_hyphen_values = true)]
+        except_sources: Vec<String>,
     },
     /// Erase whole messages. Their text and metadata are removed for good;
     /// their IDs stay and refuse the same messages if they are offered again.
@@ -260,6 +296,12 @@ enum Command {
         actor: String,
         #[command(subcommand)]
         target: EraseTarget,
+    },
+    /// Say what became of a model call, or record what was found out
+    /// about one that never said. No model is called.
+    Call {
+        #[command(subcommand)]
+        command: CallCommand,
     },
     /// Serve the engine over HTTP.
     Serve,
@@ -463,6 +505,87 @@ enum ReadCommand {
 }
 
 #[derive(Subcommand)]
+enum CallCommand {
+    /// Print one call as one line: its receipt, how it ended as the engine
+    /// recorded it (`result`), what an operator found (`resolution`), and
+    /// the outcome that follows from the two (`effective`). `open` says
+    /// that what became of it is not known.
+    ///
+    /// Exits 0 for a call the workspace has, and 3 otherwise.
+    Show {
+        #[arg(long, allow_hyphen_values = true)]
+        workspace: String,
+        call_id: String,
+    },
+    /// Print the calls of a workspace whose outcome is open, one line
+    /// each, in the order they were permitted: the ones being made, the
+    /// ones nobody has accounted for, and the ones whose result and
+    /// finding disagree.
+    Open {
+        #[arg(long, allow_hyphen_values = true)]
+        workspace: String,
+        /// Only calls permitted after this `seq`.
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+        /// Most calls to print, from 1 to 1000.
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
+    /// Record what the provider's record, or a gateway's, shows of one
+    /// call that has no result or whose result was in doubt. The record
+    /// has to be one found by the ID the call carried: a call made through
+    /// a binding with no `request_id_header` carried none, and nothing is
+    /// recorded for it. A time, an expired lease or a belief is not
+    /// evidence.
+    ///
+    /// The call is said by more than its ID, so that evidence about a
+    /// repair, a check or another binding's call is not taken for it.
+    /// Nothing else changes: what the call reserved stays counted, no
+    /// verdict or edge is written, no held arrow is released, and nothing
+    /// is queued, retried or sent.
+    ///
+    /// Exits 0 once the finding is on record, 75 while the call is being
+    /// made, 3 when the workspace has no such call, and 1 otherwise. The
+    /// line says why.
+    Resolve {
+        #[arg(long, allow_hyphen_values = true)]
+        workspace: String,
+        /// What the call was for: `chunk_read`, `tool_read`, `judge`,
+        /// `second_read`, `pair_read` or `embed`.
+        #[arg(long)]
+        purpose: String,
+        /// The revision of the binding the call was made through: 64
+        /// lower-case hex characters.
+        #[arg(long)]
+        binding_rev: String,
+        /// Where the call was sent: the host, and port if any, of the
+        /// binding's endpoint.
+        #[arg(long, allow_hyphen_values = true)]
+        destination: String,
+        /// 1 for a first call, 2 for the repair of a rejected reply.
+        #[arg(long)]
+        attempt: u8,
+        /// What the record shows: `not_processed`, the destination did not
+        /// take the request in; or `processed`, it did and no reply was
+        /// kept.
+        #[arg(long)]
+        finding: String,
+        /// Whose record it is: `provider_record` or `gateway_record`.
+        #[arg(long)]
+        evidence: String,
+        /// Where the record is kept: its own ID, a ticket's, or a digest
+        /// of a saved copy. One token of up to 128 letters, digits, `.`,
+        /// `_`, `:` and `-`.
+        #[arg(long, allow_hyphen_values = true)]
+        reference: String,
+        /// Who says so. Kept with the finding.
+        #[arg(long, default_value = "operator", allow_hyphen_values = true)]
+        actor: String,
+        call_id: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum EraseTarget {
     /// One event, by its ID.
     Event { event_id: String },
@@ -516,6 +639,8 @@ fn main() -> ExitCode {
             follow,
             include_ended,
             search,
+            sources,
+            except_sources,
         } => recall(
             config,
             RecallRequest {
@@ -532,6 +657,8 @@ fn main() -> ExitCode {
                     SearchArg::Words => RecallSearch::Words,
                     SearchArg::Meaning => RecallSearch::Meaning,
                 }),
+                sources: (!sources.is_empty()).then_some(sources),
+                except_sources: (!except_sources.is_empty()).then_some(except_sources),
             },
         ),
         Command::Search {
@@ -541,6 +668,8 @@ fn main() -> ExitCode {
             depth,
             search,
             chunks,
+            sources,
+            except_sources,
         } => search_ids(
             config,
             SearchRequest {
@@ -556,6 +685,8 @@ fn main() -> ExitCode {
                     SearchArg::Meaning => RecallSearch::Meaning,
                 }),
                 chunks: (!chunks.is_empty()).then_some(chunks),
+                sources: (!sources.is_empty()).then_some(sources),
+                except_sources: (!except_sources.is_empty()).then_some(except_sources),
             },
         ),
         Command::Erase {
@@ -563,6 +694,7 @@ fn main() -> ExitCode {
             actor,
             target,
         } => erase(config, &reason, &actor, target),
+        Command::Call { command } => call(config, command),
         Command::Serve => serve(config),
         Command::Check => check(config),
         Command::Login {
@@ -1545,6 +1677,90 @@ fn erase(
     Ok(code)
 }
 
+fn call(config_path: &Path, command: CallCommand) -> Result<ExitCode, Stop> {
+    let call_id = |text: &str| {
+        text.parse::<CallId>()
+            .map_err(|e| format!("`{text}` is not a call ID: {e}"))
+    };
+    let mut store = governing_store(config_path)?;
+    match command {
+        CallCommand::Show {
+            workspace,
+            call_id: id,
+        } => {
+            let id = call_id(&id)?;
+            match store.call_outcome(&workspace, id)? {
+                Some(outcome) => report::print(call::describe(&outcome))?,
+                None => {
+                    report::print(json!({
+                        "workspace": workspace,
+                        "call_id": id,
+                        "result": "unknown_call",
+                    }))?;
+                    return Ok(ExitCode::from(EXIT_NOT_FOUND));
+                }
+            }
+        }
+        CallCommand::Open {
+            workspace,
+            after,
+            limit,
+        } => {
+            if !(1..=CALLS_MAX_LIMIT).contains(&limit) {
+                return Err(format!("--limit is from 1 to {CALLS_MAX_LIMIT}").into());
+            }
+            for outcome in store.open_calls(&workspace, after, limit)? {
+                report::print(call::describe(&outcome))?;
+            }
+        }
+        CallCommand::Resolve {
+            workspace,
+            purpose,
+            binding_rev,
+            destination,
+            attempt,
+            finding,
+            evidence,
+            reference,
+            actor,
+            call_id: id,
+        } => {
+            let id = call_id(&id)?;
+            let said = CallEvidence {
+                workspace: &workspace,
+                call_id: id,
+                purpose: Purpose::from_name(&purpose).ok_or(
+                    "--purpose is chunk_read, tool_read, judge, second_read, pair_read or embed",
+                )?,
+                binding_rev: binding_rev
+                    .parse::<Sha256Digest>()
+                    .map_err(|e| format!("--binding-rev: {e}"))?,
+                destination: &destination,
+                attempt,
+                finding: Finding::from_name(&finding)
+                    .ok_or("--finding is not_processed or processed")?,
+                evidence: Evidence::from_name(&evidence)
+                    .ok_or("--evidence is provider_record or gateway_record")?,
+                reference: &reference,
+                actor: &actor,
+            };
+            let resolution = store.resolve_call(&said)?;
+            report::print(json!({
+                "workspace": workspace,
+                "call_id": id,
+                "result": resolution.as_str(),
+            }))?;
+            return Ok(match call::standing(resolution) {
+                call::Standing::Recorded => ExitCode::SUCCESS,
+                call::Standing::Later => ExitCode::from(EXIT_BUSY),
+                call::Standing::NotFound => ExitCode::from(EXIT_NOT_FOUND),
+                call::Standing::Not => ExitCode::FAILURE,
+            });
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn serve(config_path: &Path) -> Result<ExitCode, Stop> {
     let loaded = Loaded::read(config_path)?;
     let server::Prepared {
@@ -1649,6 +1865,9 @@ fn check(config_path: &Path) -> Result<ExitCode, Stop> {
             "provider": binding.provider,
             "model": binding.model,
             "destination": binding.destination().map_err(|e| e.to_string())?,
+            // The header each call carries its ID under, or null: its calls
+            // carry none, and one that never says how it ended stays open.
+            "request_id_header": binding.request_id_header,
         }))?;
     }
     if let Some(reader) = engine.reader() {

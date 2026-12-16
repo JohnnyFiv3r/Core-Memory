@@ -13,7 +13,7 @@ use std::fmt;
 use std::time::Duration;
 
 use core_memory_core::model::{
-    BindingConfig, ModelRequest, ModelResponse, ModelTransport, TransportError, Usage,
+    BindingConfig, CallId, ModelRequest, ModelResponse, ModelTransport, TransportError, Usage,
 };
 use core_memory_model_http::{ClientError, HttpClient, parse_body, status_error};
 use serde_json::{Value, json};
@@ -146,6 +146,7 @@ impl ModelTransport for OpenAiTransport {
         &self,
         binding: &BindingConfig,
         request: &ModelRequest,
+        call: Option<CallId>,
     ) -> Result<ModelResponse, TransportError> {
         Self::check_binding(binding).map_err(|message| TransportError::Permanent { message })?;
         let provider = self.dialect.name();
@@ -154,8 +155,14 @@ impl ModelTransport for OpenAiTransport {
             binding.endpoint.trim_end_matches('/')
         );
         let auth = self.api_key.as_ref().map(|k| format!("Bearer {k}"));
-        let headers: Vec<(&str, &str)> =
-            auth.iter().map(|a| ("authorization", a.as_str())).collect();
+        // The call's own ID, under the header the binding names. It goes
+        // beside the request: the body is what the model reads.
+        let request_id = binding.request_id(call);
+        let headers: Vec<(&str, &str)> = auth
+            .iter()
+            .map(|a| ("authorization", a.as_str()))
+            .chain(request_id.iter().map(|(name, id)| (*name, id.as_str())))
+            .collect();
         let reply = self
             .client
             .post_json(&url, &headers, &self.body(binding, request))?;
@@ -240,6 +247,7 @@ mod tests {
             .send(
                 &binding("openai-compatible", &format!("{url}/v1")),
                 &request(),
+                None,
             )
             .unwrap();
         assert_eq!(response.text, "{\"items\": []}");
@@ -272,7 +280,7 @@ mod tests {
         let transport =
             OpenAiTransport::new(Dialect::OpenAi, Some("sk-x".into()), Duration::from_secs(5));
         transport
-            .send(&binding("openai", &url), &request())
+            .send(&binding("openai", &url), &request(), None)
             .unwrap();
         let received = server.join().unwrap();
         assert_eq!(received.header("authorization"), Some("Bearer sk-x"));
@@ -291,12 +299,12 @@ mod tests {
             r#"{"choices": [{"message": {"content": null, "refusal": "no"}, "finish_reason": "stop"}]}"#,
         );
         assert!(matches!(
-            transport.send(&binding("openai", &url), &request()),
+            transport.send(&binding("openai", &url), &request(), None),
             Err(TransportError::Refused { .. })
         ));
         let (url, _s) = serve_once(429, &[("retry-after", "3")], "{}");
         assert!(matches!(
-            transport.send(&binding("openai", &url), &request()),
+            transport.send(&binding("openai", &url), &request(), None),
             Err(TransportError::Transient {
                 retry_after_ms: Some(3000),
                 ..
@@ -308,7 +316,7 @@ mod tests {
             r#"{"choices": [{"message": {"content": "{", "refusal": null}, "finish_reason": "length"}]}"#,
         );
         assert!(matches!(
-            transport.send(&binding("openai", &url), &request()),
+            transport.send(&binding("openai", &url), &request(), None),
             Err(TransportError::DidNotFit { .. })
         ));
     }
@@ -334,7 +342,7 @@ mod tests {
             OpenAiTransport::new(Dialect::OpenAi, Some("k".into()), Duration::from_secs(5));
         let send = |status: u16, body: &str, provider: &str| {
             let (url, _s) = serve_once(status, &[], body);
-            transport.send(&binding(provider, &url), &request())
+            transport.send(&binding(provider, &url), &request(), None)
         };
 
         let too_long = r#"{"error": {"message": "This model's maximum context length is 128000 tokens. However, your messages resulted in 131072 tokens. Please reduce the length of the messages.",
@@ -366,5 +374,36 @@ mod tests {
             send(403, filtered, "openai-compatible"),
             Err(TransportError::Permanent { .. })
         ));
+    }
+
+    #[test]
+    fn a_call_carries_its_id_under_the_header_its_binding_names_and_nowhere_else() {
+        let call: CallId = "0f5b7a52-9a55-4d0c-8a0c-2f6f6f1f3c11".parse().unwrap();
+        let transport =
+            OpenAiTransport::new(Dialect::OpenAi, Some("sk-x".into()), Duration::from_secs(5));
+        let sent = |named: bool, call: Option<CallId>| {
+            let (url, server) = serve_once(200, &[], OK);
+            let mut binding = binding("openai", &url);
+            if named {
+                binding.request_id_header = Some("x-client-request-id".into());
+            }
+            transport.send(&binding, &request(), call).unwrap();
+            server.join().unwrap()
+        };
+        // The ID goes beside the request, with the key and not in its
+        // place, and never in what the model reads.
+        let received = sent(true, Some(call));
+        assert_eq!(
+            received.header("x-client-request-id"),
+            Some(call.to_string().as_str())
+        );
+        assert_eq!(received.header("authorization"), Some("Bearer sk-x"));
+        assert!(!received.body.contains(&call.to_string()));
+        // A binding that names no header sends no ID, and neither does a
+        // request that has no receipt.
+        for received in [sent(false, Some(call)), sent(true, None)] {
+            assert_eq!(received.header("x-client-request-id"), None);
+            assert!(!received.body.contains(&call.to_string()));
+        }
     }
 }

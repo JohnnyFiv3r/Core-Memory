@@ -108,8 +108,9 @@ Line counts are of the Python in `core_memory/` at 1.1.2. A file is counted in o
 - **A fenced schema.** An engine writes only to the schema version it was
   built for, and waits, holding nothing, while a migration runs.
 - **Recall that knows what is current.** A search over the stored text that
-  leaves out a statement a judge marked replaced and gives what replaced
-  it, and marks a disputed one, from the same tables in one read.
+  gives a version in force for one its source replaced, marks a statement
+  a judge read as replaced and gives what replaced it beside it, and marks
+  a disputed one, from the same tables in one read.
 - **Typed outcomes everywhere.** Examples: `replay`, `identity_conflict`,
   `scope_not_active`, `call_in_doubt`, `endpoint_untrusted`.
 - **Measured quality.** The hard cases in [`eval/adversarial`](../eval/adversarial/)

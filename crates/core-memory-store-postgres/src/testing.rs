@@ -1,5 +1,6 @@
 //! Test support: one fresh database per test, cloned from a migrated
-//! template. Enabled by the `testing` feature.
+//! template, and roles that last as long as their test. Enabled by the
+//! `testing` feature.
 
 // A test helper that cannot set up its database should stop the test.
 #![allow(clippy::unwrap_used)]
@@ -243,6 +244,68 @@ impl Drop for TestDb {
                 self.name
             ));
         }
+    }
+}
+
+/// A role that can sign in, for one test. A role belongs to the server and
+/// not to a database, so dropping the test's database leaves it behind.
+/// This removes it, with whatever it owns and was granted, when the test
+/// ends, however it ends.
+///
+/// Make it after the database and before anything that signs in as it:
+/// values go in the reverse of the order they were made in, so its sessions
+/// close first, then it goes, then the database.
+pub struct TestRole {
+    /// The role's name: `cm_t_`, the kind asked for and this run's suffix.
+    pub name: String,
+    /// The test database's URL with this role as the user.
+    pub url: String,
+    admin: Client,
+}
+
+impl TestRole {
+    /// A role with a password and nothing granted. `kind` is a lower-case
+    /// SQL identifier that says what the role stands for, such as
+    /// `engine` or `reader`.
+    pub fn new(db: &TestDb, kind: &str) -> Self {
+        let name = unique_name(&format!("cm_t_{kind}"));
+        let mut admin = db.connect();
+        admin
+            .batch_execute(&format!("CREATE ROLE {name} LOGIN PASSWORD 'synthetic'"))
+            .unwrap();
+        let (scheme, rest) = db.url.split_once("://").unwrap();
+        let (_, host) = rest.split_once('@').unwrap();
+        let url = format!("{scheme}://{name}:synthetic@{host}");
+        Self { name, url, admin }
+    }
+
+    /// Runs `sql` as the database's owner, with `{role}` standing for this
+    /// role and `{db}` for the database.
+    pub fn grant(&mut self, sql: &str) {
+        let db: String = self
+            .admin
+            .query_one("SELECT quote_ident(current_database())", &[])
+            .unwrap()
+            .get(0);
+        self.admin
+            .batch_execute(&sql.replace("{role}", &self.name).replace("{db}", &db))
+            .unwrap();
+    }
+}
+
+impl std::fmt::Debug for TestRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestRole")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TestRole {
+    fn drop(&mut self) {
+        let _ = self
+            .admin
+            .batch_execute(&format!("DROP OWNED BY {0}; DROP ROLE {0}", self.name));
     }
 }
 

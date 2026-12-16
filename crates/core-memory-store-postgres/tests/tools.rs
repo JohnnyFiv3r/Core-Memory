@@ -732,6 +732,8 @@ fn the_end_of_a_call_is_recorded_once() {
             },
             budget: None,
             at: now,
+            lease: now.plus_millis(60_000),
+            request_id_header: None,
         })
         .unwrap()
     else {
@@ -1104,6 +1106,8 @@ fn reading_a_tool_call_waits_for_a_migration_holding_nothing_else() {
         },
         budget: None,
         at: now,
+        lease: now.plus_millis(60_000),
+        request_id_header: None,
     };
     let permit = behind_a_migration(db, "permit", || store.permit(&request));
     let Permit::Granted { call_id, .. } = permit.unwrap() else {
@@ -1179,6 +1183,8 @@ fn an_outcome_is_stored_only_for_the_call_its_receipt_names() {
                 },
                 budget: None,
                 at: now,
+                lease: now.plus_millis(60_000),
+                request_id_header: None,
             })
             .unwrap()
         else {
@@ -1339,4 +1345,37 @@ fn the_engine_role_reads_tool_calls_and_cannot_rewrite_what_was_read() {
     admin
         .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
         .unwrap();
+}
+
+#[test]
+fn a_tool_read_whose_worker_died_is_found_by_the_id_it_carried_and_the_call_stays_owed() {
+    let config = tool_config(&format!("request_id_header = \"{}\"\n", common::ID_HEADER));
+    let mut w = World::with_config(&config);
+    w.db.connect()
+        .batch_execute(&format!(
+            "SELECT core_memory.grant_destination('acme', '{DESTINATION}')"
+        ))
+        .unwrap();
+    // A tool call's text is kept in several chunks, and its read is owed
+    // once, for the call.
+    let (_, chunk_ids) = w.accept(&test_run("toolu_01"));
+    assert!(chunk_ids.len() >= 2);
+    let model = common::TakenIn::default();
+    common::dies(|| {
+        round(&mut w, &model);
+    });
+    let call = common::a_dead_call_is_found_and_its_work_stays_owed(
+        &mut w,
+        &config,
+        &model,
+        Purpose::ToolRead,
+        1,
+    );
+    w.clock.advance_millis(3_600_000);
+    let report = handled(round(&mut w, &FnTransport(tests_failed)));
+    assert_eq!((report.calls, report.problem), (1, None));
+    assert_eq!(w.count("SELECT count(*) FROM core_memory.tool_outcomes"), 1);
+    let found = w.store.call_outcome("w1", call).unwrap().expect("the call");
+    assert_eq!(found.effective.as_str(), "processed");
+    assert_eq!(found.work, core_memory_store_postgres::WorkOwed::default());
 }

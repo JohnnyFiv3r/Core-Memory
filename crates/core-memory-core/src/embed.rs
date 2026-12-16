@@ -289,7 +289,8 @@ impl CompiledEmbedder {
             dimensions: self.settings.dimensions,
         };
         for _ in 0..self.settings.question_attempts {
-            match ask.embed(&self.binding, &request) {
+            // A query has no receipt, so no call's ID goes with it.
+            match ask.embed(&self.binding, &request, None) {
                 Ok(mut response) if self.sound(&response.vectors, 1) => {
                     return response.vectors.pop();
                 }
@@ -390,6 +391,8 @@ impl Engine {
             },
             budget: embedder.binding.budget,
             at: now,
+            lease: lease_until,
+            request_id_header: embedder.binding.request_id_header.as_deref(),
         };
         // A permit the store could not give for a moment wrote nothing:
         // its transaction rolled back. Asking again writes one receipt.
@@ -429,6 +432,7 @@ impl Engine {
                 inputs,
                 dimensions: settings.dimensions,
             },
+            Some(call_id),
         );
         match called {
             Ok(response) if embedder.sound(&response.vectors, chunks.len()) => {

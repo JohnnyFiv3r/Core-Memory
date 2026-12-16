@@ -29,7 +29,7 @@ silicon), so no Rust toolchain is needed:
 
 ```bash
 uv tool install core-memory     # or: pipx install core-memory
-core-memory --version           # core-memory 2.8.0
+core-memory --version           # core-memory 2.9.0
 ```
 
 The engine needs PostgreSQL 15 or newer. The package holds only the command:
@@ -413,7 +413,7 @@ destination, which is the host of the binding's endpoint (for a binding paid
 by your own ChatGPT plan, `signed-in@` and the host):
 
 ```bash
-core-memory check                                 # prints each binding and its destination
+core-memory check                                 # prints each binding, its destination and its request ID header
 core-memory scope allow acme --binding small      # consent, for this scope and this destination
 core-memory read run                              # read what is due now, then stop
 core-memory read status                           # queued, being read, failed
@@ -449,6 +449,11 @@ and a chunk the model declines when it is sent alone is set aside at once.
 When the provider turns a binding down, as it does a wrong key or model, the
 command makes no other call of that kind for ten minutes.
 Logs and receipts never hold chunk text or what a model said.
+
+A worker that is killed while a call is under way leaves a receipt and
+nothing else, and the engine cannot tell whether the model ran. To be able
+to find out afterwards, have each call carry its ID:
+[What became of a call](#what-became-of-a-call).
 
 Model calls go through the proxy that `HTTPS_PROXY` names, except to the
 hosts `NO_PROXY` lists. If that proxy re-signs what it passes on, or a model
@@ -706,7 +711,8 @@ What it says is stored as IDs and fixed words, never as text:
 Code decides nothing here but what the judge is shown, and it goes by time
 and by what a source names: an event's `revision_of`, `reply_to` or
 `parent` brings the beads of the event it names into the judge's view,
-however long ago it was. It never proposes a pair or an edge. What a source
+however long ago it was: up to four for each new memory, and one of each
+event named before a second of any. It never proposes a pair or an edge. What a source
 says it replaced is ended without the judge, as
 [Versions of one thing](#versions-of-one-thing) says; the judge is still
 shown it, and still says how the two relate.
@@ -829,6 +835,195 @@ The engine keeps no verdict of yours. If you record one of your own
 beside the judge's, it is yours to put first: a named pair only adds the
 judge's rows to what is stored.
 
+## What became of a call
+
+Every model call has a receipt, written before anything is sent, and a
+result, written when it ends. Between the two a worker can be killed, a
+machine can lose power, or a connection can break after the request went
+out. The call then has a receipt and no result, or the result `in_doubt`,
+and its text may have been sent. The engine does not send it again because
+of that alone and keeps what it reserved counted against the day. What
+happened at the other end, only the other end knows.
+
+If you can find out, you can say so, and anyone can read it back by the
+call's ID. Nothing here calls a model.
+
+### Have each call carry its ID
+
+A record kept outside the engine can be matched to one call only by
+something the call carried. Name a request header in the binding, and each
+call made through it carries its own ID as that header's value, beside the
+request and never in the prompt:
+
+```toml
+[[binding]]
+id = "small"
+# ...
+request_id_header = "x-client-request-id"   # not set by default: no header is sent
+```
+
+The name is up to 64 lower-case letters, digits and hyphens, and may not
+be a header the request already sets, such as `authorization`.
+`core-memory check` prints it with each binding, or null. Use the one your
+provider or gateway keeps a record of:
+
+| Provider | What can find a call afterwards |
+|---|---|
+| `openai`, `openai-compatible` | OpenAI documents that it logs `x-client-request-id` and that its support can find a request by it. A gateway, proxy or local server of your own that logs a request header works the same way, and you hold its record yourself. |
+| `anthropic` | Only a gateway or proxy in front of it that logs a request header. Called directly, Anthropic's API takes no ID from the caller, so nothing can find the call. |
+| `openai-chatgpt` | Nothing. The setting is refused for this provider. |
+
+The header's value is the call's ID, a random UUID, and says nothing of
+your data. It is still something more sent to the provider, so it is sent
+only where a binding names it. The setting changes nothing a model is
+asked and no read's identity.
+
+For a call that carried no ID, nobody can say afterwards what became of
+it: a time or a lease that ran out does not say which request a record is
+of. Only its own result can, and if that never comes the call stays open.
+That includes every call made before this setting was on.
+
+### See the open calls
+
+```bash
+core-memory call open --workspace demo            # calls whose outcome is not known
+core-memory call show --workspace demo <call_id>  # one call
+```
+
+Each prints one line for a call:
+
+```json
+{"workspace":"demo","seq":6,"call_id":"d7188140-…","purpose":"pair_read",
+ "attempt":1,"repairs":null,"destination":"gateway.example:8443",
+ "binding":"small","binding_rev":"f6a908a3…","model":"…",
+ "reserved_tokens":5795,"permitted_at":"2026-12-15T14:38:55.671937Z",
+ "held_until":"2026-12-15T14:39:09.655409Z",
+ "request_id_header":"x-client-request-id","resolvable":true,
+ "result":null,"input_tokens":null,"output_tokens":null,"finished_at":null,
+ "resolution":null,"effective":"unresolved","open":true,
+ "work":{"ready":0,"held":0,"lapsed":1,"failed":0}}
+```
+
+(Wrapped and shortened here.) `result` and the token counts are what the
+engine recorded, and a count the provider never gave is null, never zero.
+`resolution` is what an operator found. `effective` is the outcome that
+follows from the two:
+
+| `effective` | What it means |
+|---|---|
+| `accepted`, `rejected`, `refused`, `not_sent`, `failed` | The call's own result. |
+| `in_flight` | No result yet, and the lease its work is held under has not run out: it is being made. |
+| `unresolved` | No result, or `in_doubt`, and nobody has accounted for it. |
+| `not_processed`, `processed` | What an operator found, for a call that had no result or was in doubt. |
+| `contradicted` | A result arrived after the finding and says otherwise. Both are kept. |
+
+`open` is true for `in_flight`, `unresolved` and `contradicted`.
+`resolvable` says whether the call carried its ID. `work` counts what the
+engine still has queued for what the call was reading: `held` under a
+lease that is running, `lapsed` under one that ran out, `ready` waiting
+and `failed` set aside. `call open` prints up to `--limit` calls (100
+unless set, at most 1,000) in the order they were permitted; give
+`--after` the last `seq` printed to go on.
+
+A call with a result that says what happened is closed, and `call open`
+does not print it. That includes a check the provider declined: its
+`result` is `refused`, its token counts are null, what it reserved is
+still counted, and the check itself is set aside under `work.failed` for
+`core-memory read retry` to put back. There is nothing to find out about
+such a call, and `call resolve` answers `outcome_known`. To read one,
+give `call show` its ID: `read pair` prints the IDs of the calls a run
+made under `sent`, and the view `core_memory.call_outcomes` holds every
+call.
+
+### Say what you found
+
+Look the call up by its ID in the provider's or the gateway's record, then
+record what the record shows:
+
+```bash
+core-memory call resolve --workspace demo \
+    --purpose pair_read --binding-rev f6a908a3… \
+    --destination gateway.example:8443 --attempt 1 \
+    --finding processed --evidence gateway_record \
+    --reference gateway-log:0001 --actor you@example.com \
+    d7188140-…
+```
+
+- `--purpose`, `--binding-rev`, `--destination` and `--attempt` are those
+  of the call the evidence is about, as `call show` prints them. All four
+  must be the receipt's, so that a record of a repair, a check or another
+  binding's call is not taken for this one.
+- `--finding` is `not_processed` (the model did not process the request:
+  it never arrived, or it was turned away before the model ran) or
+  `processed` (the model processed it, and the engine kept no reply).
+- `--evidence` is `provider_record` or `gateway_record`: whose record says
+  so. There is no word for a timeout, a lease that ran out or a belief,
+  because none of them shows what the other end did.
+- `--reference` says where the record is kept: its own ID, a support
+  ticket's, or a digest of a saved copy. One token of up to 128 letters,
+  digits, `.`, `_`, `:` and `-`.
+- `--actor` is who says so, `operator` unless given.
+
+It prints one line, `{"workspace":…,"call_id":…,"result":…}`:
+
+| `result` | What it means | Exit |
+|---|---|---|
+| `resolved` | The finding is recorded. | 0 |
+| `unchanged` | The same finding, evidence and reference were recorded already. Nothing was written. Asked again after an answer was lost, this is what you get. | 0 |
+| `conflicts` | Something else is recorded for the call. It stands. | 1 |
+| `unknown_call` | The workspace has no call with that ID. | 3 |
+| `not_this_call` | The purpose, binding revision, destination or attempt is not the receipt's. | 1 |
+| `outcome_known` | The call has a result that says what happened. Nothing is owed for it, whether or not it carried an ID. | 1 |
+| `no_request_id` | The call has not said how it ended, and it carried no ID. No finding can be recorded for it, now or later. Its own worker may still finish. | 1 |
+| `in_flight` | The call carried its ID and is being made. Ask again once its lease has run out. | 75 |
+
+The last three are asked in that order, so `no_request_id` is only ever
+said of a call that is open. It says what can be recorded from outside,
+and nothing of whether the call is over. A call with no result may still
+record its own, while it is `in_flight` or after: asked again then, the
+answer is `outcome_known`. `call show` says where the call stands now.
+
+The engine checks that what you say is about this permit and that the
+call's outcome is open. It cannot read the provider's record: the finding
+is your statement, kept with your name, the time, the kind of record and
+where it is. A record that does not hold the request shows that it did not
+arrive only as far as the record is complete.
+
+Afterwards `call show` prints the finding beside the result that is still
+missing:
+
+```json
+{"…":"…","reserved_tokens":5795,
+ "result":null,"input_tokens":null,"output_tokens":null,"finished_at":null,
+ "resolution":{"finding":"processed","evidence":"gateway_record",
+               "reference":"gateway-log:0001","actor":"you@example.com",
+               "resolved_at":"2026-12-15T14:39:10.243334Z"},
+ "effective":"processed","open":false,
+ "work":{"ready":0,"held":0,"lapsed":0,"failed":0}}
+```
+
+### What a finding does not do
+
+A finding is a statement about one call. It changes nothing else:
+
+- What the call reserved stays counted against the day's budget, whatever
+  was found.
+- Nothing is judged, stored, ended or released because of it, and no call
+  is made or permitted. A pair you named has had its one read: to have it
+  read again, give the request a new name, as before.
+- Queued work is as it was. `read status` and `read retry` work as they
+  did, and `read retry` still says nothing about any one call.
+- A reply that does arrive late is stored as it always was. If it fits the
+  finding, the call shows its result. If it does not (a reply from a
+  request found not processed, or a request found processed that was never
+  sent), the call shows `contradicted` and counts as open again. Nothing
+  settles that: both are kept for you to look into.
+- A finding is never changed or deleted.
+
+A system that shares the database calls `core_memory.resolve_call` with
+the same ten values and reads the view `core_memory.call_outcomes`; see
+[Running inside another system's database](#running-inside-another-systems-database).
+
 ## Recalling
 
 ```bash
@@ -878,17 +1073,26 @@ bead's event key, and what a judge said of it:
   declared (`id`, `kind` and, where given, `role`), so a user's words can
   be told from an assistant's. An event whose source named no one has no
   `actor`.
-- **What is current.** A match that a later statement replaced or withdrew
-  is answered by that later statement, marked as its successor. So is a
-  match whose source has sent a later version of it: see
+- **What a judge ended.** A match that a judge read as replaced or
+  withdrawn by a later statement is returned where it ranks, marked
+  `current: false`, with `ended_by`, the later statement, and
+  `ended_with`, the arrow (`repl` or `withdraws`). The statement at the
+  end of its chain follows it, marked as its successor, and the arrow
+  that ended it is in `arrows` whenever the statement it runs from is in
+  the answer. Nothing has to be asked for, and no arrow takes a match out
+  of an answer: see
+  [What a judge's arrow is worth](#what-a-judges-arrow-is-worth).
+- **What a source replaced.** A match whose source has sent a later
+  version of it is answered by that version, marked as its successor: see
   [Versions of one thing](#versions-of-one-thing). Ask with
-  `include_ended` to see the old one too, marked `current: false`, and
-  `revised: true` where its source replaced it.
-- **Places.** `limit` is how many places the answer has. A match that is
-  no longer current gives its place to what stands in for it, or to the
-  next match where that is already in the answer, so replaced versions do
-  not crowd out other things. With `include_ended` they take places as any
-  match does.
+  `include_ended` to see the old one too, marked `current: false` and
+  `revised: true`.
+- **Places.** `limit` is how many places the answer has. A match its
+  source replaced gives its place to the version in force, or to the next
+  match where that is already in the answer, so replaced versions do not
+  crowd out other things. With `include_ended` they take places as any
+  match does. What follows a match a judge ended takes no place, so
+  every match an answer would hold with no judge, it holds with one.
 - **Disputes.** A bead is `disputed` while the judge says another current
   statement contradicts it.
 - **Arrows.** Beads the judge related to the matches, up to `follow` steps
@@ -901,6 +1105,37 @@ its text, marked `text_omitted`.
 
 Recall reads paused and revoked scopes too: they stop capture, not reading.
 Erasing a message removes it from recall in the same transaction.
+
+### What a judge's arrow is worth
+
+An arrow is a reading, not a fact. A judge reads two statements when the
+later one is stored, and writes what it takes them to be to each other. It
+does not know what will be asked later, and that can decide the matter:
+two priorities pull apart only when the options in front of someone force
+a choice between them.
+
+So recall gives what a judge said beside the text and never instead of it.
+An arrow adds to an answer: the statement it leads to, and the arrow
+itself. It takes no match out and moves none.
+
+A host that answers from recall should read the text of both statements
+and decide with the question in front of it:
+
+- **An arrow is a pointer first.** It says two statements bear on one
+  matter, and brings the second to be read with the first. That is what
+  it is for.
+- **What follows from it is the host's to say.** `current: false` with
+  `ended_with` means a judge read the earlier statement as over. Where the
+  later one says so, or gives a new value for the same fact, it is. Where
+  it says something else about the same matter (another preference, a
+  limit, a correction of one part), both may still hold.
+- **A source's own revision is a fact.** `revised: true` means the source
+  sent a later version of the same thing, in the event's own fields. No
+  model read it, and the later version is the one to go by.
+
+The read views say the same things in the same words: `bead_state` gives
+`ended_by` and `ended_with` for a judge's arrow, and `revised_beads` what
+a source replaced.
 
 ### Searching for IDs
 
@@ -924,9 +1159,10 @@ curl -s localhost:7600/v1/search -H "Authorization: Bearer $TOKEN" \
  "hits": [{"bead_id": "0f2ad611-…", "rank": 7.4, "by": "words"}, …]}
 ```
 
-It is the search a recall makes, with the same `match`, `search` and
-`scopes`, the same use of an embedder and the same time limit, and a token
-needs `recall` for it as for a recall. What differs:
+It is the search a recall makes, with the same `match`, `search`, `scopes`
+and [sources](#searching-some-sources-only), the same use of an embedder
+and the same time limit, and a token needs `recall` for it as for a
+recall. What differs:
 
 - **Depth.** `hits` holds at most `depth` matches, best first: 200 unless
   asked, at most 2000. They come in the order a recall gives its matches,
@@ -980,6 +1216,61 @@ of a real store, of about 1,300 bytes each, it took about 0.3 seconds.
 
 [Selecting over memory](#selecting-over-memory) shows the IDs joined to the
 store in one query.
+
+### Searching some sources only
+
+Every event carries the name of its source, `source_ns`. A recall or a
+search can be kept to what some sources sent, or to everything but what
+some sent. A store that holds an assistant's own memory notes beside the
+sessions they were written in can be asked for the notes alone, or for the
+sessions without them:
+
+```bash
+core-memory recall what did we decide about billing --source claude-code/memory
+core-memory search billing --except-source claude-code/memory --except-source codex/memory
+```
+
+```bash
+curl -s localhost:7600/v1/recall -H "Authorization: Bearer $TOKEN" \
+    -d '{"query": "what did we decide about billing", "sources": ["claude-code/memory"]}'
+```
+
+- **It is the search of those sources alone.** Which chunks match, how
+  much each word counts, how many matched and where `limit` or `depth`
+  cuts are all worked out from what those sources sent, by words and by
+  meaning. A better match from another source changes nothing in the
+  search, and `matched` and `compared` count nothing of another source. A
+  store that held only those sources would find the same matches.
+- **It confines the search and nothing after it.** What a judge said
+  replaced a match follows it, and the version in force stands in for a
+  match its source replaced, whichever source sent either: a note a later
+  message corrected comes with the message after it. Arrows are followed
+  from a match to what any source sent. To read one source's statements
+  only, keep the beads whose `event.key.source_ns` is that source.
+- **A name is matched whole.** `claude-code` does not name
+  `claude-code/memory`, and letters are compared as written. A name that
+  no event carries matches nothing, and the answer does not say which
+  names exist.
+- **One list or the other.** `sources` and `except_sources` each take 1 to
+  32 names and are not given together. An empty list, a longer one, a
+  name no event could carry and both lists at once are refused as
+  `bad_sources`.
+- **It only narrows.** A token's scopes still apply. With `chunks`, a
+  chunk is searched when it is named and its source is searched.
+- **The query is sent to the embedder only if something that would be
+  searched has a vector** to compare it with.
+
+It costs one lookup for each chunk that holds a word of the query, to find
+which source sent it, and the words are still looked up in the index of
+the whole store. So a search kept to a small source costs about what the
+same search of everything does, and one that keeps most of a store costs
+up to about twice that. Where measured, in a store of 100,000 chunks of 60
+words each, one in a hundred of them from the source named: a query whose
+words 7 in 100 chunks hold took 70 milliseconds of everything, 50 kept to
+that source and 115 with it left out; a query that nearly every chunk
+holds a word of took 0.7 seconds, 0.8 and 1.4. By meaning, every vector of
+the scopes is read as before and each is looked up the same way; that was
+not measured.
 
 ### Recalling by meaning
 
@@ -1157,7 +1448,7 @@ and prints how many it erased: an erased event keeps no key, so the command
 cannot tell an object that was erased before from one that was never stored.
 
 Every command's exit status is 0 when done, 1 on failure, 2 for wrong usage,
-3 when no event is stored under the ID given, and 75 when the database was
+3 when nothing is stored under the ID given, and 75 when the database was
 busy or unreachable and the same command will work later. A database that
 refuses the login, has no such database or fails the TLS check is a failure
 (1): running the command again would end the same way. So is a result that
@@ -1171,7 +1462,7 @@ system that uses it. That system:
 - **governs** by calling SQL functions inside its own transactions:
   `core_memory.create_workspace`, `enroll_scope`, `set_scope_state`,
   `grant_destination`, `revoke_destination`, `erase_event`, `erase_events`,
-  `erase_key` and `erase_scope`. The `core-memory` command calls the same
+  `erase_key`, `erase_scope` and `resolve_call`. The `core-memory` command calls the same
   functions. They need the default `READ COMMITTED` isolation, and are best
   called before the transaction reads the engine's tables itself.
 - **reads** the engine's tables directly. Row security is on for every table
@@ -1196,6 +1487,35 @@ Every row in `events`, `beads`, `erasures`, `chunk_reads`, `tool_outcomes`,
 `verdicts`, `edges` and `name_links` has a `seq`. Within a workspace, rows
 commit in `seq` order, so a reader that pages by
 `workspace_id = $1 AND seq > $2` never misses a row.
+
+What became of each model call is in one more view,
+`core_memory.call_outcomes`, with a row for each call: the receipt
+(`workspace_id`, `seq`, `call_id`, `purpose`, `attempt`, `repairs`,
+`destination`, `binding_id`, `binding_rev`, `model`, `reserved_tokens`,
+`permitted_at`, `held_until`, `request_id_header`), how it ended as the
+engine recorded it (`result`, `input_tokens`, `output_tokens`,
+`finished_at`), what an operator found (`finding`, `evidence`,
+`reference`, `resolved_by`, `resolved_at`), the outcome that follows from
+the two (`effective`), and the work still queued for what the call was
+reading (`work_ready`, `work_held`, `work_lapsed`, `work_failed`).
+[What became of a call](#what-became-of-a-call) says what each means. The
+view runs with the reader's rights, so a role of yours needs `SELECT` on
+it and on `outbound_calls`, `outbound_results`, `call_resolutions`, `work`
+and `chunks`, with a policy on each; without a policy on one of them the
+view answers as if that table were empty. To record a finding, call
+
+```sql
+SELECT core_memory.resolve_call(
+    'demo',                                   -- workspace
+    'd7188140-2336-4ae4-b35d-0740b4094ed2',   -- the call
+    'pair_read', '\xf6a9…'::bytea, 'gateway.example:8443', 1,
+                                              -- its purpose, binding revision, destination and attempt
+    'processed', 'gateway_record', 'gateway-log:0001', 'you@example.com');
+```
+
+as a role that holds `core_memory_governor`. It returns one word, the
+`result` of `core-memory call resolve`, and raises for a finding, a kind
+of evidence, a reference or an actor that is not well formed.
 
 ### Reading in place
 
@@ -1436,10 +1756,18 @@ the `links` view and changes no table, so it takes a moment on a store of
 any size. 2.4.0 and 2.5.0 added none, so each runs on a 2.3.0 database as
 it is. 2.6.0 released migrations 6 and 7: run `core-memory migrate` from
 the new build before its engines start. 2.6.1, 2.6.2 and 2.7.0 added none,
-so each runs on a 2.6.0 database as it is. 2.8.0 released migration 8: run
-`core-memory migrate` from the new build before its engines start. A
-database created by a build from before 2.0.0 must be recreated, not
-migrated.
+so each runs on a 2.6.0 database as it is. 2.8.0 released migration 8 and
+2.9.0 migration 9: for each, run `core-memory migrate` from the new build
+before its engines start. A database created by a build from before 2.0.0
+must be recreated, not migrated.
+
+Migration 9 adds what is needed to say
+[what became of a call](#what-became-of-a-call): the `call_resolutions`
+table, the `call_outcomes` view, the `resolve_call` function and two
+columns on `outbound_calls`, `held_until` and `request_id_header`. Both
+are null on every receipt written before, so a call made before the
+migration can be read back and never resolved. It reads `outbound_calls`
+once, rewrites nothing, and changes no other table, view or function.
 
 Migration 6 adds the `revisions` table, the `revised_beads` view and two
 indexes on `events`, and records what the events already stored say of

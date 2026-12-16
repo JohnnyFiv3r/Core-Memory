@@ -22,7 +22,7 @@ use core_memory_contract::{
 use crate::engine::ScopeGrants;
 use crate::error::StoreError;
 use crate::model::{BudgetConfig, Usage};
-use crate::recall::{RecallQuery, SearchQuery};
+use crate::recall::{RecallQuery, SearchQuery, Sources};
 
 /// Whether a scope takes new events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -294,6 +294,19 @@ impl Purpose {
             Purpose::Embed => "embed",
         }
     }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Purpose::ChunkRead,
+            Purpose::ToolRead,
+            Purpose::Judge,
+            Purpose::SecondRead,
+            Purpose::PairRead,
+            Purpose::Embed,
+        ]
+        .into_iter()
+        .find(|purpose| purpose.as_str() == name)
+    }
 }
 
 /// Asks to send chunks of one scope to a model.
@@ -317,6 +330,15 @@ pub struct PermitRequest<'a> {
     pub sending: &'a (dyn Fn(&[PermittedChunk]) -> Option<Sending> + Sync),
     pub budget: Option<BudgetConfig>,
     pub at: Timestamp,
+    /// When the lease runs out that the call's work is held under. It is
+    /// written on the receipt: a call with no result is in flight until
+    /// then, and not after.
+    pub lease: Timestamp,
+    /// The header the call will carry its ID under, if its binding names
+    /// one ([`BindingConfig::request_id`]). Written on the receipt, so it
+    /// says for good whether the call can be matched to a record kept
+    /// outside the engine.
+    pub request_id_header: Option<&'a str>,
 }
 
 impl std::fmt::Debug for PermitRequest<'_> {
@@ -832,6 +854,12 @@ pub struct JudgePermitRequest<'a> {
     pub sending: &'a (dyn Fn(&Shown) -> Option<Sending> + Sync),
     pub budget: Option<BudgetConfig>,
     pub at: Timestamp,
+    /// When the lease runs out that the read's work is held under, as on
+    /// a [`PermitRequest`].
+    pub lease: Timestamp,
+    /// The header the call will carry its ID under, as on a
+    /// [`PermitRequest`].
+    pub request_id_header: Option<&'a str>,
 }
 
 impl std::fmt::Debug for JudgePermitRequest<'_> {
@@ -1417,15 +1445,16 @@ pub trait Store {
     /// [`Store::finish_call`] records it.
     fn finish_embedding(&mut self, finish: &EmbedFinish<'_>) -> Result<CallFinished, StoreError>;
 
-    /// Whether a question asked of `scopes`, and of `chunks` alone if any
-    /// are named, could be compared with vectors of the embedder
-    /// `embedder_rev` at all, before anything is sent to have the question
-    /// embedded. Only vectors of scopes that allow `destination` now are
-    /// compared.
+    /// Whether a question asked of `scopes`, of `chunks` alone if any are
+    /// named and of `sources` alone, could be compared with vectors of the
+    /// embedder `embedder_rev` at all, before anything is sent to have the
+    /// question embedded. Only vectors of scopes that allow `destination`
+    /// now are compared.
     fn meaning_ready(
         &mut self,
         scopes: &ScopeGrants,
         chunks: Option<&[ChunkId]>,
+        sources: &Sources,
         destination: &str,
         embedder_rev: &Sha256Digest,
     ) -> Result<MeaningReady, StoreError>;
