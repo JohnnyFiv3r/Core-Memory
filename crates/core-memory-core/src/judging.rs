@@ -27,7 +27,7 @@ use crate::judge::{
     Checked, Fault, JudgeConfig, Judged, Names, RUBRIC_REV, Recording, Rejected, content_bytes,
     judge_binding_rev, judgment, render, render_check, second_judgment, validate, validate_check,
 };
-use crate::model::{BindingConfig, ModelRequest, ModelTransport, Usage};
+use crate::model::{BindingConfig, ModelRequest, ModelTransport, Reported, Usage};
 use crate::read::repair;
 use crate::reader::{DEFER_MS, Failure, LEASE_MARGIN_MS, asked_again, counted, failure};
 use crate::store::{
@@ -192,9 +192,11 @@ pub struct JudgeReport {
     pub input_tokens: u64,
     pub output_tokens: u64,
     /// Of `input_tokens`, those read from and written to the provider's
-    /// prompt cache, which it prices differently.
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
+    /// prompt cache, which it prices differently. Each is known only if
+    /// every reply counted in `input_tokens` gave it: a reply that left it
+    /// out did not say zero.
+    pub cache_read_tokens: Reported,
+    pub cache_write_tokens: Reported,
     /// Why the beads were not judged, if they were not.
     pub problem: Option<&'static str>,
     /// What was wrong with the replies this read rejected, a first reply
@@ -207,12 +209,8 @@ impl JudgeReport {
         self.calls += 1;
         self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
-        self.cache_read_tokens = self
-            .cache_read_tokens
-            .saturating_add(usage.cache_read_tokens);
-        self.cache_write_tokens = self
-            .cache_write_tokens
-            .saturating_add(usage.cache_write_tokens);
+        self.cache_read_tokens.count(usage.cache_read_tokens);
+        self.cache_write_tokens.count(usage.cache_write_tokens);
     }
 
     fn reject(&mut self, rejected: &Rejected) {
@@ -1122,7 +1120,40 @@ impl Engine {
 mod tests {
     use std::sync::Arc;
 
+    use crate::model::Usage;
     use crate::{Engine, EngineConfig, ManualClock};
+
+    #[test]
+    fn a_read_knows_a_cache_count_only_if_every_reply_gave_it() {
+        let reply = |read, written| Usage {
+            input_tokens: 500,
+            output_tokens: 40,
+            cache_read_tokens: read,
+            cache_write_tokens: written,
+        };
+        let mut report = super::JudgeReport::default();
+        assert_eq!(report.cache_read_tokens.known(), None);
+        // A first read of the instructions: none read from the cache, all
+        // of them written to it. Both are counts.
+        report.count(&reply(Some(0), Some(450)));
+        assert_eq!(
+            (
+                report.cache_read_tokens.known(),
+                report.cache_write_tokens.known()
+            ),
+            (Some(0), Some(450))
+        );
+        // The repair's reply says what it read and not what it wrote.
+        report.count(&reply(Some(450), None));
+        assert_eq!(
+            (
+                report.cache_read_tokens.known(),
+                report.cache_write_tokens.known()
+            ),
+            (Some(450), None)
+        );
+        assert_eq!((report.calls, report.input_tokens), (2, 1_000));
+    }
 
     fn engine(judge: &str, binding: &str) -> Result<Engine, String> {
         let config: EngineConfig = toml::from_str(&format!(

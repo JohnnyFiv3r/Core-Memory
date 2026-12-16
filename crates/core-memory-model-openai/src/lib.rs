@@ -189,20 +189,26 @@ impl ModelTransport for OpenAiTransport {
             .as_str()
             .unwrap_or_default()
             .to_string();
-        let usage = &body["usage"];
         Ok(ModelResponse {
             text,
-            usage: Usage {
-                input_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0),
-                output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
-                // The provider caches a long prompt's start by itself, and
-                // says how much of it a call read from the cache.
-                cache_read_tokens: usage["prompt_tokens_details"]["cached_tokens"]
-                    .as_u64()
-                    .unwrap_or(0),
-                cache_write_tokens: 0,
-            },
+            usage: usage(&body["usage"]),
         })
+    }
+}
+
+/// What a reply's `usage` says the call used.
+///
+/// The provider caches a long prompt's start by itself, and says how much
+/// of it a call read from the cache. A server that leaves that out, as one
+/// that only speaks this API may, has not said none: the count is not
+/// known. A zero it gives is a count. The API has no count of what a call
+/// wrote to the cache, so that is never known.
+fn usage(usage: &Value) -> Usage {
+    Usage {
+        input_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0),
+        output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
+        cache_read_tokens: usage["prompt_tokens_details"]["cached_tokens"].as_u64(),
+        cache_write_tokens: None,
     }
 }
 
@@ -256,12 +262,13 @@ mod tests {
             (50, 9)
         );
         // What the server read from its own cache of the prompt's start.
+        // It never says what it wrote there.
         assert_eq!(
             (
                 response.usage.cache_read_tokens,
                 response.usage.cache_write_tokens
             ),
-            (32, 0)
+            (Some(32), None)
         );
         let received = server.join().unwrap();
         assert_eq!(received.request_line, "POST /v1/chat/completions HTTP/1.1");
@@ -272,6 +279,83 @@ mod tests {
         assert_eq!(sent["seed"], 7);
         assert_eq!(sent["messages"][0]["role"], "system");
         assert_eq!(sent["response_format"]["type"], "json_schema");
+    }
+
+    /// The usage of a reply whose `usage` is `said`, as a call returns it.
+    fn usage_of(said: &Value) -> Usage {
+        let body = json!({
+            "choices": [{"message": {"role": "assistant", "content": "{\"items\": []}",
+                                     "refusal": null}, "finish_reason": "stop"}],
+            "usage": said,
+        });
+        let (url, _server) = serve_once(200, &[], &body.to_string());
+        OpenAiTransport::new(Dialect::Compatible, None, Duration::from_secs(5))
+            .send(
+                &binding("openai-compatible", &format!("{url}/v1")),
+                &request(),
+                None,
+            )
+            .unwrap()
+            .usage
+    }
+
+    #[test]
+    fn a_reply_that_counts_what_it_read_from_the_cache_gives_that_count() {
+        let usage = usage_of(&json!({
+            "prompt_tokens": 50, "completion_tokens": 9,
+            "prompt_tokens_details": {"cached_tokens": 32},
+        }));
+        assert_eq!(
+            usage,
+            Usage {
+                input_tokens: 50,
+                output_tokens: 9,
+                cache_read_tokens: Some(32),
+                cache_write_tokens: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_reply_that_read_nothing_from_the_cache_gives_a_count_of_zero() {
+        let usage = usage_of(&json!({
+            "prompt_tokens": 50, "completion_tokens": 9,
+            "prompt_tokens_details": {"cached_tokens": 0},
+        }));
+        // The provider said none, which is a count.
+        assert_eq!(usage.cache_read_tokens, Some(0));
+        assert_eq!((usage.input_tokens, usage.output_tokens), (50, 9));
+    }
+
+    #[test]
+    fn a_reply_that_does_not_say_what_it_read_from_the_cache_gives_no_count() {
+        for said in [
+            // No details at all, as a local server sends.
+            json!({"prompt_tokens": 50, "completion_tokens": 9}),
+            // Details that leave the count out.
+            json!({"prompt_tokens": 50, "completion_tokens": 9,
+                   "prompt_tokens_details": {"audio_tokens": 0}}),
+            // And what is there and is not a count.
+            json!({"prompt_tokens": 50, "completion_tokens": 9,
+                   "prompt_tokens_details": {"cached_tokens": null}}),
+            json!({"prompt_tokens": 50, "completion_tokens": 9,
+                   "prompt_tokens_details": null}),
+            json!({"prompt_tokens": 50, "completion_tokens": 9,
+                   "prompt_tokens_details": {"cached_tokens": -1}}),
+            json!({"prompt_tokens": 50, "completion_tokens": 9,
+                   "prompt_tokens_details": {"cached_tokens": "32"}}),
+        ] {
+            let usage = usage_of(&said);
+            // Not known, which is not zero.
+            assert_eq!(usage.cache_read_tokens, None, "{said}");
+            assert_eq!(usage.cache_write_tokens, None, "{said}");
+            // The counts it did give are as they were.
+            assert_eq!((usage.input_tokens, usage.output_tokens), (50, 9), "{said}");
+        }
+        // A reply with no usage at all.
+        let usage = usage_of(&Value::Null);
+        assert_eq!(usage, Usage::default());
+        assert_eq!(usage.cache_read_tokens, None);
     }
 
     #[test]

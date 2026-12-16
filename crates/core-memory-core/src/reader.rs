@@ -23,7 +23,7 @@ use crate::error::StoreError;
 use crate::error::{ConfigError, EngineError};
 use crate::ident::is_identifier;
 use crate::model::{
-    BindingConfig, ModelRequest, ModelResponse, ModelTransport, TransportError, Usage,
+    BindingConfig, ModelRequest, ModelResponse, ModelTransport, Reported, TransportError, Usage,
 };
 use crate::read::{
     ChunkInput, ChunkReading, Fault, MAX_WORKERS, PROMPT_REV, Quotes, ReadChoice, ReaderConfig,
@@ -283,9 +283,11 @@ pub struct ReadReport {
     pub input_tokens: u64,
     pub output_tokens: u64,
     /// Of `input_tokens`, those read from and written to the provider's
-    /// prompt cache, which it prices differently.
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
+    /// prompt cache, which it prices differently. Each is known only if
+    /// every reply counted in `input_tokens` gave it: a reply that left it
+    /// out did not say zero.
+    pub cache_read_tokens: Reported,
+    pub cache_write_tokens: Reported,
     /// Why the batch was not read, if it was not.
     pub problem: Option<&'static str>,
     /// What was wrong with the replies this round rejected, a first reply
@@ -312,12 +314,8 @@ impl ReadReport {
     pub(crate) fn count(&mut self, usage: &Usage) {
         self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
-        self.cache_read_tokens = self
-            .cache_read_tokens
-            .saturating_add(usage.cache_read_tokens);
-        self.cache_write_tokens = self
-            .cache_write_tokens
-            .saturating_add(usage.cache_write_tokens);
+        self.cache_read_tokens.count(usage.cache_read_tokens);
+        self.cache_write_tokens.count(usage.cache_write_tokens);
     }
 }
 
@@ -829,8 +827,39 @@ fn inputs(chunks: &[PermittedChunk]) -> Vec<ChunkInput<'_>> {
 mod tests {
     use std::sync::Arc;
 
-    use crate::model::TransportError;
+    use crate::model::{Reported, TransportError, Usage};
     use crate::store::CallResult;
+
+    #[test]
+    fn a_round_knows_a_cache_count_only_if_every_reply_gave_it() {
+        let reply = |read, written| Usage {
+            input_tokens: 100,
+            output_tokens: 10,
+            cache_read_tokens: read,
+            cache_write_tokens: written,
+        };
+        // No reply yet: a call that failed leaves the round like this.
+        let mut report = super::ReadReport::default();
+        assert_eq!(
+            (report.cache_read_tokens, report.cache_write_tokens),
+            (Reported::NoReply, Reported::NoReply)
+        );
+        // A provider that says how much it read and never how much it
+        // wrote, as one that caches by itself does. Zero read is a count.
+        report.count(&reply(Some(0), None));
+        assert_eq!(report.cache_read_tokens.known(), Some(0));
+        assert_eq!(report.cache_write_tokens.known(), None);
+        report.count(&reply(Some(64), None));
+        assert_eq!(report.cache_read_tokens.known(), Some(64));
+        assert_eq!(report.cache_write_tokens.known(), None);
+        // The repair's reply leaves the count out. The tokens of both
+        // replies are counted, so what one of them read is no count of
+        // the round's.
+        report.count(&reply(None, None));
+        assert_eq!(report.cache_read_tokens, Reported::NotByAll);
+        assert_eq!(report.cache_read_tokens.known(), None);
+        assert_eq!((report.input_tokens, report.output_tokens), (300, 30));
+    }
 
     #[test]
     fn a_reply_cut_off_is_told_from_one_declined() {

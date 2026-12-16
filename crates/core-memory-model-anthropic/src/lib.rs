@@ -294,23 +294,35 @@ impl ModelTransport for AnthropicTransport {
                     .collect()
             })
             .unwrap_or_default();
-        let usage = &body["usage"];
-        let count = |field: &str| usage[field].as_u64().unwrap_or(0);
-        let (read, written) = (
-            count("cache_read_input_tokens"),
-            count("cache_creation_input_tokens"),
-        );
         Ok(ModelResponse {
             text,
-            usage: Usage {
-                input_tokens: count("input_tokens")
-                    .saturating_add(read)
-                    .saturating_add(written),
-                output_tokens: count("output_tokens"),
-                cache_read_tokens: read,
-                cache_write_tokens: written,
-            },
+            usage: usage(&body["usage"]),
         })
+    }
+}
+
+/// What a reply's `usage` says the call used.
+///
+/// The API counts what a call read from and wrote to the prompt cache apart
+/// from `input_tokens`, so the three together are every token of the
+/// request. A reply that leaves a cache count out, as one that came through
+/// a gateway may, has not said none: the count is not known, and adds
+/// nothing to the input tokens the reply did give. A zero it gives is a
+/// count.
+fn usage(usage: &Value) -> Usage {
+    let count = |field: &str| usage[field].as_u64();
+    let (read, written) = (
+        count("cache_read_input_tokens"),
+        count("cache_creation_input_tokens"),
+    );
+    Usage {
+        input_tokens: count("input_tokens")
+            .unwrap_or(0)
+            .saturating_add(read.unwrap_or(0))
+            .saturating_add(written.unwrap_or(0)),
+        output_tokens: count("output_tokens").unwrap_or(0),
+        cache_read_tokens: read,
+        cache_write_tokens: written,
     }
 }
 
@@ -362,8 +374,8 @@ mod tests {
             Usage {
                 input_tokens: 125,
                 output_tokens: 7,
-                cache_read_tokens: 20,
-                cache_write_tokens: 5,
+                cache_read_tokens: Some(20),
+                cache_write_tokens: Some(5),
             }
         );
 
@@ -383,6 +395,111 @@ mod tests {
         );
         assert!(sent.get("temperature").is_none());
         assert!(sent.get("fallbacks").is_none());
+    }
+
+    /// The usage of a reply whose `usage` is `said`, as a call returns it.
+    fn usage_of(said: &Value) -> Usage {
+        let body = json!({
+            "content": [{"type": "text", "text": "{\"items\": []}"}],
+            "stop_reason": "end_turn",
+            "usage": said,
+        });
+        let (url, _server) = serve_once(
+            200,
+            &[("content-type", "application/json")],
+            &body.to_string(),
+        );
+        AnthropicTransport::new("sk-test", Duration::from_secs(5))
+            .send(&binding(&url), &request(), None)
+            .unwrap()
+            .usage
+    }
+
+    #[test]
+    fn a_reply_that_counts_its_cache_tokens_gives_those_counts() {
+        let usage = usage_of(&json!({
+            "input_tokens": 100, "output_tokens": 7,
+            "cache_read_input_tokens": 20, "cache_creation_input_tokens": 5,
+        }));
+        assert_eq!(
+            usage,
+            Usage {
+                input_tokens: 125,
+                output_tokens: 7,
+                cache_read_tokens: Some(20),
+                cache_write_tokens: Some(5),
+            }
+        );
+    }
+
+    #[test]
+    fn a_reply_whose_cache_counts_are_zero_gives_counts_of_zero() {
+        let usage = usage_of(&json!({
+            "input_tokens": 100, "output_tokens": 7,
+            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+        }));
+        // The provider said none, which is a count.
+        assert_eq!(
+            usage,
+            Usage {
+                input_tokens: 100,
+                output_tokens: 7,
+                cache_read_tokens: Some(0),
+                cache_write_tokens: Some(0),
+            }
+        );
+    }
+
+    #[test]
+    fn a_reply_without_cache_counts_gives_none() {
+        // Neither count, as a gateway that speaks this API may leave them.
+        let usage = usage_of(&json!({"input_tokens": 100, "output_tokens": 7}));
+        assert_eq!(
+            usage,
+            Usage {
+                input_tokens: 100,
+                output_tokens: 7,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+            }
+        );
+        // Each is known by itself: one a reply gives is counted, in the
+        // input tokens too, and the other stays unknown.
+        let usage = usage_of(&json!({
+            "input_tokens": 100, "output_tokens": 7, "cache_read_input_tokens": 20,
+        }));
+        assert_eq!(
+            usage,
+            Usage {
+                input_tokens: 120,
+                output_tokens: 7,
+                cache_read_tokens: Some(20),
+                cache_write_tokens: None,
+            }
+        );
+        let usage = usage_of(&json!({
+            "input_tokens": 100, "output_tokens": 7, "cache_creation_input_tokens": 0,
+        }));
+        assert_eq!(
+            (usage.cache_read_tokens, usage.cache_write_tokens),
+            (None, Some(0))
+        );
+        // What is there and is not a count is not one.
+        for not_a_count in [json!(null), json!(-1), json!("20"), json!(1.5)] {
+            let usage = usage_of(&json!({
+                "input_tokens": 100, "output_tokens": 7,
+                "cache_read_input_tokens": not_a_count,
+                "cache_creation_input_tokens": not_a_count,
+            }));
+            assert_eq!(
+                (usage.cache_read_tokens, usage.cache_write_tokens),
+                (None, None),
+                "{not_a_count}"
+            );
+            assert_eq!(usage.input_tokens, 100, "{not_a_count}");
+        }
+        // A reply with no usage at all.
+        assert_eq!(usage_of(&Value::Null), Usage::default());
     }
 
     #[test]

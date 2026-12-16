@@ -79,15 +79,20 @@ class Run:
 
 
 def judge_cost(rounds_path, model):
-    """What the judge's calls cost, by the provider's token counts."""
+    """What the judge's calls cost, by the provider's token counts. Input
+    the provider did not say it read from or wrote to its cache is priced
+    in full: a round's cache count is null where its replies did not all
+    give one, which is not a count of zero."""
     if not rounds_path.exists():
         return None
     counted = collections.Counter()
     for r in score.lines(rounds_path):
         said = r.get("judged")
         if said:
-            for field in ("calls", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
+            for field in ("calls", "input_tokens", "output_tokens"):
                 counted[field] += said.get(field, 0)
+            for field in smoke.CACHE_COUNTS:
+                counted[field] += smoke.cache_count(said, field) or 0
     price_in, price_out = smoke.PRICES.get(model, (0.0, 0.0))
     read, written = counted["cache_read_tokens"], counted["cache_write_tokens"]
     plain = counted["input_tokens"] - read - written

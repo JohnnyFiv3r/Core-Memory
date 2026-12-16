@@ -188,6 +188,22 @@ fn output(response: &Value) -> (String, Option<String>) {
     (text, refusal)
 }
 
+/// What a completed response's `usage` says the call used.
+///
+/// The provider caches a long prompt's start by itself, and may say how
+/// much of it a call read from the cache. A response that leaves that out
+/// has not said none: the count is not known. A zero it gives is a count.
+/// The API has no count of what a call wrote to the cache, so that is never
+/// known.
+fn usage(usage: &Value) -> Usage {
+    Usage {
+        input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
+        output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
+        cache_read_tokens: usage["input_tokens_details"]["cached_tokens"].as_u64(),
+        cache_write_tokens: None,
+    }
+}
+
 /// The reply a successful status streamed: its text, if the stream reached
 /// `response.completed`, or why not.
 pub(crate) fn read_stream(reply: &HttpReply) -> Result<ModelResponse, TransportError> {
@@ -211,17 +227,9 @@ pub(crate) fn read_stream(reply: &HttpReply) -> Result<ModelResponse, TransportE
                 if text.is_empty() {
                     text = streamed;
                 }
-                let usage = &response["usage"];
                 return Ok(ModelResponse {
                     text,
-                    usage: Usage {
-                        input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
-                        output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
-                        cache_read_tokens: usage["input_tokens_details"]["cached_tokens"]
-                            .as_u64()
-                            .unwrap_or(0),
-                        cache_write_tokens: 0,
-                    },
+                    usage: usage(&response["usage"]),
                 });
             }
             "response.incomplete" => {
@@ -304,8 +312,10 @@ mod tests {
                 response.usage.output_tokens,
                 response.usage.cache_read_tokens
             ),
-            (120, 30, 64)
+            (120, 30, Some(64))
         );
+        // The stream never says what the call wrote to the cache.
+        assert_eq!(response.usage.cache_write_tokens, None);
         // CRLF line ends and a data line split in two read the same.
         let split = "data: {\"type\": \"response.completed\",\r\ndata: \"response\": {\"output\": []}}\r\n\r\n";
         assert_eq!(read_stream(&reply(200, split)).unwrap().text, "");
@@ -315,6 +325,83 @@ mod tests {
             json!({"type": "response.completed", "response": {"output": []}}),
         ]);
         assert_eq!(read_stream(&reply(200, &only_deltas)).unwrap().text, "ok");
+    }
+
+    /// The usage of a stream that completed with `said` as its `usage`.
+    fn usage_of(said: &Value) -> Usage {
+        let body = stream(&[
+            json!({"type": "response.output_text.delta", "delta": "{}"}),
+            json!({"type": "response.completed", "response": {
+                "status": "completed",
+                "output": [{"type": "message", "role": "assistant",
+                            "content": [{"type": "output_text", "text": "{}"}]}],
+                "usage": said,
+            }}),
+        ]);
+        read_stream(&reply(200, &body)).unwrap().usage
+    }
+
+    #[test]
+    fn a_stream_that_counts_what_it_read_from_the_cache_gives_that_count() {
+        let usage = usage_of(&json!({
+            "input_tokens": 120, "output_tokens": 30,
+            "input_tokens_details": {"cached_tokens": 64},
+        }));
+        assert_eq!(
+            usage,
+            Usage {
+                input_tokens: 120,
+                output_tokens: 30,
+                cache_read_tokens: Some(64),
+                cache_write_tokens: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_stream_that_read_nothing_from_the_cache_gives_a_count_of_zero() {
+        let usage = usage_of(&json!({
+            "input_tokens": 120, "output_tokens": 30,
+            "input_tokens_details": {"cached_tokens": 0},
+        }));
+        // The provider said none, which is a count.
+        assert_eq!(usage.cache_read_tokens, Some(0));
+        assert_eq!((usage.input_tokens, usage.output_tokens), (120, 30));
+    }
+
+    #[test]
+    fn a_stream_that_does_not_say_what_it_read_from_the_cache_gives_no_count() {
+        for said in [
+            // No details at all.
+            json!({"input_tokens": 120, "output_tokens": 30}),
+            // Details that leave the count out.
+            json!({"input_tokens": 120, "output_tokens": 30,
+                   "input_tokens_details": {}}),
+            // And what is there and is not a count.
+            json!({"input_tokens": 120, "output_tokens": 30,
+                   "input_tokens_details": {"cached_tokens": null}}),
+            json!({"input_tokens": 120, "output_tokens": 30,
+                   "input_tokens_details": null}),
+            json!({"input_tokens": 120, "output_tokens": 30,
+                   "input_tokens_details": {"cached_tokens": -1}}),
+            json!({"input_tokens": 120, "output_tokens": 30,
+                   "input_tokens_details": {"cached_tokens": "64"}}),
+        ] {
+            let usage = usage_of(&said);
+            // Not known, which is not zero.
+            assert_eq!(usage.cache_read_tokens, None, "{said}");
+            assert_eq!(usage.cache_write_tokens, None, "{said}");
+            // The counts it did give are as they were.
+            assert_eq!(
+                (usage.input_tokens, usage.output_tokens),
+                (120, 30),
+                "{said}"
+            );
+        }
+        // A completed response with no usage at all.
+        let usage = usage_of(&Value::Null);
+        assert_eq!(usage, Usage::default());
+        assert_eq!(usage.cache_read_tokens, None);
     }
 
     #[test]

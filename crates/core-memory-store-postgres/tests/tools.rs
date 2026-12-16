@@ -10,7 +10,7 @@ mod common;
 use common::{CONFIG, World, behind_a_migration, chat, engine_with, tool_call};
 use core_memory_contract::{BeadId, EventId, ToolCallDetails, ToolStatus};
 use core_memory_core::model::{
-    FnTransport, ModelRequest, ModelResponse, ScriptedTransport, TransportError, Usage,
+    FnTransport, ModelRequest, ModelResponse, Reported, ScriptedTransport, TransportError, Usage,
 };
 use core_memory_core::store::{
     CallFinish, CallResult, Change, Permit, PermitRequest, Purpose, ScopeState, Sending, Store,
@@ -174,6 +174,9 @@ fn a_tool_call_is_one_bead_read_whole_and_recorded_in_a_few_words() {
             calls: 1,
             input_tokens: 100,
             output_tokens: 20,
+            // The reply said nothing of a cache: not known, and not zero.
+            cache_read_tokens: Reported::NotByAll,
+            cache_write_tokens: Reported::NotByAll,
             problem: None,
             ..ReadReport::default()
         }

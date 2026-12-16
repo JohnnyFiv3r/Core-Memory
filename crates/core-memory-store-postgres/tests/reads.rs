@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use common::{CONFIG, World, behind_a_migration, chat, chat_in, crm, engine_with};
 use core_memory_contract::{Abstention, EntityKind, ReadDecision, SpanKind};
 use core_memory_core::model::{
-    FnTransport, ModelRequest, ModelResponse, ScriptedTransport, TransportError, Usage,
+    FnTransport, ModelRequest, ModelResponse, Reported, ScriptedTransport, TransportError, Usage,
 };
 use core_memory_core::read::Fault;
 use core_memory_core::store::{
@@ -130,6 +130,10 @@ fn a_chunk_is_read_and_what_was_found_is_stored_as_ranges() {
             calls: 1,
             input_tokens: 100,
             output_tokens: 20,
+            // The reply said nothing of a cache. That is not known, and it
+            // is not a count of zero.
+            cache_read_tokens: Reported::NotByAll,
+            cache_write_tokens: Reported::NotByAll,
             problem: None,
             ..ReadReport::default()
         }
@@ -664,6 +668,95 @@ fn erasing_a_message_removes_what_was_read_in_it() {
     // longer sees the event or its read.
     let kinds: Vec<&str> = w.changes().iter().map(common::kind_of).collect();
     assert_eq!(kinds, ["erasure"]);
+}
+
+#[test]
+fn a_round_gives_a_cache_count_only_if_every_reply_it_counted_gave_one() {
+    // A reply with a quote that is not in the chunk, which is asked for
+    // again, and one that is right. Each says what it read from and wrote
+    // to the provider's cache, or leaves it out.
+    let said = |name: &str, read: Option<u64>, written: Option<u64>| {
+        Ok(ModelResponse {
+            text: json!({"items": [{
+                "chunk": "C1", "type": "outcome",
+                "entities": [{"text": name, "kind": "person"}]
+            }]})
+            .to_string(),
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_read_tokens: read,
+                cache_write_tokens: written,
+            },
+        })
+    };
+    let failed = || {
+        Err(TransportError::Transient {
+            message: "busy".into(),
+            retry_after_ms: None,
+        })
+    };
+    let round_of = |script: Vec<Result<ModelResponse, TransportError>>| {
+        let mut w = reading("");
+        w.accept(&chat("1", "Priya shipped the export."));
+        handled(round(&mut w, &ScriptedTransport::new(script)))
+    };
+
+    // Both replies say: the first read nothing and wrote the prompt's
+    // start, and the repair read it back. A rejected reply's tokens are
+    // counted, and so is what it said of the cache.
+    let report = round_of(vec![
+        said("Priya Raman", Some(0), Some(80)),
+        said("Priya", Some(80), Some(0)),
+    ]);
+    assert_eq!((report.calls, report.stored), (2, 1));
+    assert_eq!((report.input_tokens, report.output_tokens), (200, 40));
+    assert_eq!(
+        (report.cache_read_tokens, report.cache_write_tokens),
+        (Reported::ByAll(80), Reported::ByAll(80))
+    );
+
+    // A reply that says it read nothing is a count of zero.
+    let report = round_of(vec![said("Priya", Some(0), Some(0))]);
+    assert_eq!(
+        (
+            report.cache_read_tokens.known(),
+            report.cache_write_tokens.known()
+        ),
+        (Some(0), Some(0))
+    );
+
+    // The repair leaves out what it read. Its tokens are counted with the
+    // first reply's, so what the first read is not the round's count. What
+    // both said they wrote still is.
+    let report = round_of(vec![
+        said("Priya Raman", Some(0), Some(80)),
+        said("Priya", None, Some(0)),
+    ]);
+    assert_eq!((report.calls, report.input_tokens), (2, 200));
+    assert_eq!(
+        (report.cache_read_tokens, report.cache_write_tokens),
+        (Reported::NotByAll, Reported::ByAll(80))
+    );
+    assert_eq!(report.cache_read_tokens.known(), None);
+
+    // A call that fails gives no reply and adds no tokens, so the counts
+    // are still of every token the round counted.
+    let report = round_of(vec![said("Priya Raman", Some(0), Some(80)), failed()]);
+    assert_eq!((report.calls, report.input_tokens), (2, 100));
+    assert_eq!(
+        (report.cache_read_tokens, report.cache_write_tokens),
+        (Reported::ByAll(0), Reported::ByAll(80))
+    );
+
+    // A round whose only call failed was told nothing at all.
+    let report = round_of(vec![failed()]);
+    assert_eq!((report.calls, report.input_tokens), (1, 0));
+    assert_eq!(
+        (report.cache_read_tokens, report.cache_write_tokens),
+        (Reported::NoReply, Reported::NoReply)
+    );
+    assert_eq!(report.cache_read_tokens.known(), None);
 }
 
 #[test]
