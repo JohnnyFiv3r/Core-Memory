@@ -15,7 +15,7 @@ use core_memory_contract::{
 };
 use core_memory_core::store::{Change, Store};
 use core_memory_core::{RecallQuery, ScopeGrants};
-use core_memory_store_postgres::testing::{TestDb, migrate_to, unique_name};
+use core_memory_store_postgres::testing::{TestDb, TestRole, migrate_to};
 use core_memory_store_postgres::{ConnectConfig, PostgresStore};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -495,21 +495,19 @@ fn a_host_reads_what_was_revised_beside_bead_state_once_it_grants_it() {
     let (new_event, new) = one(&mut w, &revising("qa-2", 5, "Final.", "qa-1"));
 
     // A role with what a host granted before this version, for bead_state.
-    let role = unique_name("cm_t_rev_reader");
+    let mut reader = TestRole::new(&w.db, "rev_reader");
+    reader.grant(
+        "GRANT USAGE ON SCHEMA core_memory TO {role};
+         GRANT SELECT ON core_memory.bead_state, core_memory.beads, core_memory.edges,
+                         core_memory.chunk_reads
+            TO {role};
+         CREATE POLICY t_reader ON core_memory.beads FOR SELECT TO {role} USING (true);
+         CREATE POLICY t_reader ON core_memory.edges FOR SELECT TO {role} USING (true);
+         CREATE POLICY t_reader ON core_memory.chunk_reads FOR SELECT TO {role}
+             USING (true);",
+    );
+    let role = reader.name.clone();
     let mut admin = w.db.connect();
-    admin
-        .batch_execute(&format!(
-            "CREATE ROLE {role} NOLOGIN;
-             GRANT USAGE ON SCHEMA core_memory TO {role};
-             GRANT SELECT ON core_memory.bead_state, core_memory.beads, core_memory.edges,
-                             core_memory.chunk_reads
-                TO {role};
-             CREATE POLICY t_reader ON core_memory.beads FOR SELECT TO {role} USING (true);
-             CREATE POLICY t_reader ON core_memory.edges FOR SELECT TO {role} USING (true);
-             CREATE POLICY t_reader ON core_memory.chunk_reads FOR SELECT TO {role}
-                 USING (true);"
-        ))
-        .unwrap();
     let read = |admin: &mut postgres::Client, sql: &str| {
         let mut tx = admin.transaction().unwrap();
         tx.batch_execute(&format!("SET LOCAL ROLE {role}")).unwrap();
@@ -538,14 +536,12 @@ fn a_host_reads_what_was_revised_beside_bead_state_once_it_grants_it() {
 
     // Granted the view and its tables, with no policy on the new table, it
     // is shown no revision: row security is on.
-    admin
-        .batch_execute(&format!(
-            "GRANT SELECT ON core_memory.revised_beads, core_memory.revisions,
-                             core_memory.chunks
-                TO {role};
-             CREATE POLICY t_reader ON core_memory.chunks FOR SELECT TO {role} USING (true);"
-        ))
-        .unwrap();
+    reader.grant(
+        "GRANT SELECT ON core_memory.revised_beads, core_memory.revisions,
+                         core_memory.chunks
+            TO {role};
+         CREATE POLICY t_reader ON core_memory.chunks FOR SELECT TO {role} USING (true);",
+    );
     let told = |rows: Vec<postgres::Row>| -> Vec<Told> {
         rows.iter()
             .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
@@ -559,12 +555,10 @@ fn a_host_reads_what_was_revised_beside_bead_state_once_it_grants_it() {
         ]
     );
     // With a policy, the join gives recall's whole rule.
-    admin
-        .batch_execute(&format!(
-            "CREATE POLICY t_reader ON core_memory.revisions FOR SELECT TO {role}
-                 USING (scope = 'acme');"
-        ))
-        .unwrap();
+    reader.grant(
+        "CREATE POLICY t_reader ON core_memory.revisions FOR SELECT TO {role}
+             USING (scope = 'acme');",
+    );
     assert_eq!(
         told(read(&mut admin, whole).unwrap()),
         [
@@ -572,9 +566,6 @@ fn a_host_reads_what_was_revised_beside_bead_state_once_it_grants_it() {
             (new.0, true, None, None, true),
         ]
     );
-    admin
-        .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role};"))
-        .unwrap();
 }
 
 #[test]
@@ -1321,21 +1312,10 @@ fn a_database_owner_that_is_no_superuser_migrates_a_store_that_holds_revisions()
     // Any migrated database in the cluster means the engine's roles exist.
     let _existing = TestDb::create();
     let db = TestDb::create_empty();
-    let role = unique_name("cm_t_owner");
+    let mut role = TestRole::new(&db, "owner");
+    role.grant("ALTER DATABASE {db} OWNER TO {role}");
+    let url = role.url.clone();
     let mut admin = db.connect();
-    let name: String = admin
-        .query_one("SELECT quote_ident(current_database())", &[])
-        .unwrap()
-        .get(0);
-    admin
-        .batch_execute(&format!(
-            "CREATE ROLE {role} LOGIN PASSWORD 'synthetic';
-             ALTER DATABASE {name} OWNER TO {role};"
-        ))
-        .unwrap();
-    let (scheme, rest) = db.url.split_once("://").unwrap();
-    let (_, host) = rest.split_once('@').unwrap();
-    let url = format!("{scheme}://{role}:synthetic@{host}");
     {
         // The owner builds the store as version 5 left it, and fills it.
         let mut owner = postgres::Client::connect(&url, postgres::NoTls).unwrap();
@@ -1385,9 +1365,5 @@ fn a_database_owner_that_is_no_superuser_migrates_a_store_that_holds_revisions()
         assert_eq!(rows, [(11, r2, r1), (12, v2, v1)]);
     }
     // Hand the database back so the role can be dropped.
-    admin
-        .batch_execute(&format!(
-            "REASSIGN OWNED BY {role} TO CURRENT_USER; DROP OWNED BY {role}; DROP ROLE {role};"
-        ))
-        .unwrap();
+    role.grant("REASSIGN OWNED BY {role} TO CURRENT_USER");
 }

@@ -24,7 +24,7 @@ use core_memory_core::{
     Clock, EmbedTransport, MeaningLeg, QuestionVector, RecallQuery, ScopeGrants, Search,
     SearchQuery, Sources,
 };
-use core_memory_store_postgres::testing::unique_name;
+use core_memory_store_postgres::testing::TestRole;
 use core_memory_store_postgres::{ConnectConfig, PostgresStore, QueuedReads, Reread};
 use postgres::Client;
 use serde_json::json;
@@ -1700,17 +1700,9 @@ fn the_engine_role_embeds_and_recalls_by_meaning_and_can_change_no_vector() {
         return;
     }
     w.accept(&chat("1", "The subscription fee goes up in March."));
-    let role = unique_name("cm_t_embed_engine");
-    let mut admin = w.db.connect();
-    admin
-        .batch_execute(&format!(
-            "CREATE ROLE {role} LOGIN PASSWORD 'synthetic';
-             GRANT core_memory_engine TO {role};"
-        ))
-        .unwrap();
-    let (scheme, rest) = w.db.url.split_once("://").unwrap();
-    let (_, host) = rest.split_once('@').unwrap();
-    let url = format!("{scheme}://{role}:synthetic@{host}");
+    let mut role = TestRole::new(&w.db, "embed_engine");
+    role.grant("GRANT core_memory_engine TO {role}");
+    let url = role.url.clone();
     let mut store = PostgresStore::new(&ConnectConfig::new(url.clone())).unwrap();
     let report = w
         .engine
@@ -1747,10 +1739,6 @@ fn the_engine_role_embeds_and_recalls_by_meaning_and_can_change_no_vector() {
         let message = refused(&mut engine, sql);
         assert!(message.contains("permission denied"), "{sql}: {message}");
     }
-    drop(engine);
-    admin
-        .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role};"))
-        .unwrap();
 }
 
 #[test]
