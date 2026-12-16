@@ -555,8 +555,8 @@ impl PostgresStore {
         }
 
         // By the words, as deep as a search by meaning is read, whatever
-        // the answer holds: a match that is no longer current gives up its
-        // place, and the next match takes it.
+        // the answer holds: a match its source replaced gives up its place,
+        // and the next match takes it.
         let asked = worded(
             &mut tx,
             &query.query,
