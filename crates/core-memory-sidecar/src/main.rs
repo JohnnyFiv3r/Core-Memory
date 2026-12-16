@@ -1,7 +1,8 @@
 //! `core-memory`: run the Core Memory engine over JSON Lines or HTTP.
 
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -10,25 +11,32 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use core_memory_contract::schema::Contract;
 use core_memory_contract::{
-    AdmissionOutcome, BusyCause, ChunkId, EventId, EventKey, FieldError, RECALL_DEFAULT_FOLLOW,
-    RECALL_DEFAULT_LIMIT, RecallMatch, RecallRequest, RecallSearch, Record, RecordKind,
-    RefusalReason, SEARCH_DEFAULT_DEPTH, SearchRequest, Sha256Digest,
+    AdmissionOutcome, BeadId, BusyCause, CallId, Checkpoint, ChunkId, EventId, EventKey,
+    FieldError, RECALL_DEFAULT_FOLLOW, RECALL_DEFAULT_LIMIT, RecallMatch, RecallRequest,
+    RecallSearch, Record, RecordKind, RefusalReason, SEARCH_DEFAULT_DEPTH, SearchRequest,
+    Sha256Digest, SourceEvent,
 };
-use core_memory_core::store::{Change, Purpose, ScopeState, Store};
+use core_memory_core::store::{Change, Nomination, Purpose, ScopeState, Store};
 use core_memory_core::{
-    Clock, EngineError, RecallQuery, ScopeGrants, Search, SearchQuery, StoreError, SystemClock,
+    Clock, Engine, EngineConfig, EngineError, RecallQuery, ScopeGrants, Search, SearchQuery,
+    StoreError, SystemClock,
 };
+use core_memory_sidecar::call;
 use core_memory_sidecar::config::Loaded;
 use core_memory_sidecar::login;
+use core_memory_sidecar::pair::{self, Standing};
 use core_memory_sidecar::reading::{self, Reader};
 use core_memory_sidecar::report::{self, Stop};
 use core_memory_sidecar::runtime::{
     Runtime, build_engine, check_binding, check_embed_binding, model_roots,
-    open_question_transport, open_store,
+    open_question_transport, open_store, open_transport,
 };
 use core_memory_sidecar::{openapi, server};
+use core_memory_source_claude_code::{self as claude_code, Transcript};
 use core_memory_source_jsonl::{JsonlSource, SourceItem};
-use core_memory_store_postgres::{Enrollment, EraseOutcome, QueuedReads, Reread};
+use core_memory_store_postgres::{
+    CallEvidence, Enrollment, EraseOutcome, Evidence, Finding, QueuedReads, Reread,
+};
 use serde_json::json;
 
 /// Tries per event before an unavailable store is reported as busy.
@@ -41,11 +49,12 @@ const EXPORT_PAGE: u32 = 500;
 const ERASE_BATCH: u32 = 1_000;
 
 /// The kinds of work a model does, in the order they are reported.
-const PURPOSES: [Purpose; 5] = [
+const PURPOSES: [Purpose; 6] = [
     Purpose::ChunkRead,
     Purpose::ToolRead,
     Purpose::Judge,
     Purpose::SecondRead,
+    Purpose::PairRead,
     Purpose::Embed,
 ];
 
@@ -55,6 +64,8 @@ const EXIT_NOT_FOUND: u8 = 3;
 /// Exit status when the store could not be reached or could not take the
 /// work now, and the same command will work later (`EX_TEMPFAIL`).
 const EXIT_BUSY: u8 = 75;
+/// The most open calls `core-memory call open` prints at once.
+const CALLS_MAX_LIMIT: u32 = 1000;
 
 #[derive(Parser)]
 #[command(
@@ -65,11 +76,61 @@ const EXIT_BUSY: u8 = 75;
                   that ID; 75 the store was busy or unreachable, run the command again."
 )]
 struct Cli {
-    /// The config file.
-    #[arg(long, global = true, default_value = "core-memory.toml")]
+    /// The config file. A command run from a directory that is not the
+    /// config's own, such as a hook of an agent harness, finds it by the
+    /// environment variable.
+    #[arg(
+        long,
+        global = true,
+        env = "CORE_MEMORY_CONFIG",
+        default_value = "core-memory.toml"
+    )]
     config: PathBuf,
     #[command(subcommand)]
     command: Command,
+}
+
+/// A scope's name, by the contract's rule for an identifier.
+fn scope_name(value: &str) -> Result<String, String> {
+    let most = core_memory_contract::event::MAX_IDENTIFIER_BYTES;
+    if value.is_empty() || value.len() > most || value.chars().any(char::is_control) {
+        return Err(format!(
+            "a scope is 1 to {most} bytes with no control characters"
+        ));
+    }
+    Ok(value.to_owned())
+}
+
+#[derive(Subcommand)]
+enum CaptureCommand {
+    /// Admit what the person and the assistant said in Claude Code
+    /// transcripts: one event for each thing said, under the record's own
+    /// ID, so a file read again stores nothing twice. Tool calls and what
+    /// they returned, thinking, a subagent's records and the summary of a
+    /// compaction are left out. Each file is read on from where its last
+    /// reading ended; that position is kept in the database, and moves
+    /// only with what was admitted. Prints one JSON line per file.
+    ClaudeCode {
+        /// The scope the statements are admitted to.
+        #[arg(long, allow_hyphen_values = true, value_parser = scope_name)]
+        scope: String,
+        /// Transcript files: `~/.claude/projects/<project>/<session>.jsonl`.
+        #[arg(required_unless_present = "hook")]
+        transcripts: Vec<PathBuf>,
+        /// Read the transcript a Claude Code hook names. The hook's JSON
+        /// input is read from standard input and its `transcript_path`
+        /// taken. Prints nothing on standard output. A session that has
+        /// said nothing has no transcript yet, which is nothing to do,
+        /// except for a `Stop` hook: a turn that ended has one.
+        #[arg(long, conflicts_with_all = ["transcripts", "dry_run"])]
+        hook: bool,
+        /// Store nothing and open no database. Print, for each file read
+        /// from its start, how many statements would be offered, how many
+        /// of them the engine would refuse in any database, and how many
+        /// lines are left out, each by reason.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -104,6 +165,12 @@ enum Command {
         #[arg(long, default_value = "-")]
         input: String,
     },
+    /// Read what was said in an agent harness's own record of a session,
+    /// and admit it.
+    Capture {
+        #[command(subcommand)]
+        command: CaptureCommand,
+    },
     /// Write what is stored as JSON Lines records, workspace by workspace,
     /// each in the order it was committed: events with their chunks, what
     /// a model read in them, what a judge said of how they relate, what a
@@ -123,9 +190,10 @@ enum Command {
     },
     /// Find what is stored that holds some words, and what a judge said of
     /// how it relates. Prints one JSON answer: the matches, best first, with
-    /// their text verbatim; for a match that was replaced or withdrawn,
-    /// what now stands in its place; the beads the judge's arrows lead to;
-    /// and the arrows between them.
+    /// their text verbatim; after a match a judge read as replaced or
+    /// withdrawn, what the judge said now stands in its place; the beads
+    /// the judge's arrows lead to; and the arrows between them. What a
+    /// judge said is a reading to weigh against the text.
     Recall {
         /// The words to look for, or a question in plain language. Put
         /// `--` before a query that starts with `-`.
@@ -141,15 +209,16 @@ enum Command {
         /// Only this scope. Repeat it for more. Without it, every scope.
         #[arg(long = "scope", allow_hyphen_values = true)]
         scopes: Vec<String>,
-        /// Most matches, from 1 to 50. One that is no longer current gives
-        /// its place to what replaced it, or to the next match
+        /// Most matches, from 1 to 50. One whose source sent a later
+        /// version gives its place to that version, or to the next match
         #[arg(long, default_value_t = RECALL_DEFAULT_LIMIT)]
         limit: u32,
         /// Steps to take along the judge's arrows from each match, from 0
         /// to 2.
         #[arg(long, default_value_t = RECALL_DEFAULT_FOLLOW)]
         follow: u32,
-        /// Also return matches that are no longer current, marked so.
+        /// Also return matches whose source sent a later version of
+        /// them, marked so. One a judge ended is returned either way.
         #[arg(long)]
         include_ended: bool,
         /// Search one way only: `words`, which sends the query nowhere, or
@@ -157,6 +226,20 @@ enum Command {
         /// configured, and the answer says which were.
         #[arg(long, value_enum)]
         search: Option<SearchArg>,
+        /// Search only what came from this source, named by the
+        /// `source_ns` of its events. Repeat it for more, up to 32. Nothing
+        /// of another source is searched, counted or weighed. Without it,
+        /// every source.
+        #[arg(
+            long = "source",
+            allow_hyphen_values = true,
+            conflicts_with = "except_sources"
+        )]
+        sources: Vec<String>,
+        /// Leave out what came from this source. Repeat it for more, up to
+        /// 32. Not with `--source`.
+        #[arg(long = "except-source", allow_hyphen_values = true)]
+        except_sources: Vec<String>,
     },
     /// Find the beads that match some words, as IDs: the search a recall
     /// makes, read up to 2000 matches deep. Prints one JSON answer with
@@ -187,6 +270,20 @@ enum Command {
         /// weighed. Without it, every chunk of the scopes searched.
         #[arg(long = "chunk")]
         chunks: Vec<ChunkId>,
+        /// Search only what came from this source, named by the
+        /// `source_ns` of its events. Repeat it for more, up to 32. Nothing
+        /// of another source is searched, counted or weighed. Without it,
+        /// every source.
+        #[arg(
+            long = "source",
+            allow_hyphen_values = true,
+            conflicts_with = "except_sources"
+        )]
+        sources: Vec<String>,
+        /// Leave out what came from this source. Repeat it for more, up to
+        /// 32. Not with `--source`.
+        #[arg(long = "except-source", allow_hyphen_values = true)]
+        except_sources: Vec<String>,
     },
     /// Erase whole messages. Their text and metadata are removed for good;
     /// their IDs stay and refuse the same messages if they are offered again.
@@ -199,6 +296,12 @@ enum Command {
         actor: String,
         #[command(subcommand)]
         target: EraseTarget,
+    },
+    /// Say what became of a model call, or record what was found out
+    /// about one that never said. No model is called.
+    Call {
+        #[command(subcommand)]
+        command: CallCommand,
     },
     /// Serve the engine over HTTP.
     Serve,
@@ -372,6 +475,126 @@ enum ReadCommand {
         #[arg(long, allow_hyphen_values = true)]
         scope: Option<String>,
     },
+    /// Make the checks of held arrows due now. An arrow that would end a
+    /// memory, or put two in dispute, is held when a read gives it, and
+    /// its check waits for `judge.check_after_ms`, so that what is said
+    /// meanwhile can be shown to it. A maintenance pass that has decided
+    /// it is time runs this, and then `read run` makes the checks. A check
+    /// that was put off or has failed is left to its own time. Prints how
+    /// many were brought forward.
+    Checks {
+        /// Only this workspace's.
+        #[arg(long, allow_hyphen_values = true)]
+        workspace: Option<String>,
+    },
+    /// Have the judge read one stored bead beside one other that you
+    /// name, however far apart they are, and print where the request
+    /// stands as one line: its calls and what each used, what was said of
+    /// the pair, and what that wrote. The engine picks no pair; this is
+    /// for one an operator knows of. The judge, its instructions and what
+    /// is stored are those of every read, each bead is shown only while
+    /// its scope allows the judge's destination, and an arrow that would
+    /// end a bead waits for its check. A request is read once: asked
+    /// again under the same name it makes no call for the pair and prints
+    /// what is stored. No other queued work is done.
+    ///
+    /// Exits 0 once what the judge said is stored, 75 when nothing was
+    /// sent and the same command may do it later, 3 when the workspace or
+    /// a bead is unknown, and 1 otherwise. The line says why.
+    Pair {
+        #[arg(long, allow_hyphen_values = true)]
+        workspace: String,
+        /// Your own name for this request: up to 128 letters, digits,
+        /// `.`, `_`, `:` and `-`, beginning with a letter or a digit. It
+        /// names these two beads for good.
+        #[arg(long, allow_hyphen_values = true)]
+        request: String,
+        /// The bead the judge reads as the new memory.
+        bead: String,
+        /// The bead it is shown beside.
+        other: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CallCommand {
+    /// Print one call as one line: its receipt, how it ended as the engine
+    /// recorded it (`result`), what an operator found (`resolution`), and
+    /// the outcome that follows from the two (`effective`). `open` says
+    /// that what became of it is not known.
+    ///
+    /// Exits 0 for a call the workspace has, and 3 otherwise.
+    Show {
+        #[arg(long, allow_hyphen_values = true)]
+        workspace: String,
+        call_id: String,
+    },
+    /// Print the calls of a workspace whose outcome is open, one line
+    /// each, in the order they were permitted: the ones being made, the
+    /// ones nobody has accounted for, and the ones whose result and
+    /// finding disagree.
+    Open {
+        #[arg(long, allow_hyphen_values = true)]
+        workspace: String,
+        /// Only calls permitted after this `seq`.
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+        /// Most calls to print, from 1 to 1000.
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
+    /// Record what the provider's record, or a gateway's, shows of one
+    /// call that has no result or whose result was in doubt. The record
+    /// has to be one found by the ID the call carried: a call made through
+    /// a binding with no `request_id_header` carried none, and nothing is
+    /// recorded for it. A time, an expired lease or a belief is not
+    /// evidence.
+    ///
+    /// The call is said by more than its ID, so that evidence about a
+    /// repair, a check or another binding's call is not taken for it.
+    /// Nothing else changes: what the call reserved stays counted, no
+    /// verdict or edge is written, no held arrow is released, and nothing
+    /// is queued, retried or sent.
+    ///
+    /// Exits 0 once the finding is on record, 75 while the call is being
+    /// made, 3 when the workspace has no such call, and 1 otherwise. The
+    /// line says why.
+    Resolve {
+        #[arg(long, allow_hyphen_values = true)]
+        workspace: String,
+        /// What the call was for: `chunk_read`, `tool_read`, `judge`,
+        /// `second_read`, `pair_read` or `embed`.
+        #[arg(long)]
+        purpose: String,
+        /// The revision of the binding the call was made through: 64
+        /// lower-case hex characters.
+        #[arg(long)]
+        binding_rev: String,
+        /// Where the call was sent: the host, and port if any, of the
+        /// binding's endpoint.
+        #[arg(long, allow_hyphen_values = true)]
+        destination: String,
+        /// 1 for a first call, 2 for the repair of a rejected reply.
+        #[arg(long)]
+        attempt: u8,
+        /// What the record shows: `not_processed`, the destination did not
+        /// take the request in; or `processed`, it did and no reply was
+        /// kept.
+        #[arg(long)]
+        finding: String,
+        /// Whose record it is: `provider_record` or `gateway_record`.
+        #[arg(long)]
+        evidence: String,
+        /// Where the record is kept: its own ID, a ticket's, or a digest
+        /// of a saved copy. One token of up to 128 letters, digits, `.`,
+        /// `_`, `:` and `-`.
+        #[arg(long, allow_hyphen_values = true)]
+        reference: String,
+        /// Who says so. Kept with the finding.
+        #[arg(long, default_value = "operator", allow_hyphen_values = true)]
+        actor: String,
+        call_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -406,6 +629,15 @@ fn main() -> ExitCode {
         Command::Scope { command } => scope(config, command),
         Command::Read { command } => read(config, command),
         Command::Ingest { input } => ingest(config, &input),
+        Command::Capture {
+            command:
+                CaptureCommand::ClaudeCode {
+                    scope,
+                    transcripts,
+                    hook,
+                    dry_run,
+                },
+        } => capture_claude_code(config, &scope, transcripts, hook, dry_run),
         Command::Export {
             workspace,
             scope,
@@ -419,6 +651,8 @@ fn main() -> ExitCode {
             follow,
             include_ended,
             search,
+            sources,
+            except_sources,
         } => recall(
             config,
             RecallRequest {
@@ -435,6 +669,8 @@ fn main() -> ExitCode {
                     SearchArg::Words => RecallSearch::Words,
                     SearchArg::Meaning => RecallSearch::Meaning,
                 }),
+                sources: (!sources.is_empty()).then_some(sources),
+                except_sources: (!except_sources.is_empty()).then_some(except_sources),
             },
         ),
         Command::Search {
@@ -444,6 +680,8 @@ fn main() -> ExitCode {
             depth,
             search,
             chunks,
+            sources,
+            except_sources,
         } => search_ids(
             config,
             SearchRequest {
@@ -459,6 +697,8 @@ fn main() -> ExitCode {
                     SearchArg::Meaning => RecallSearch::Meaning,
                 }),
                 chunks: (!chunks.is_empty()).then_some(chunks),
+                sources: (!sources.is_empty()).then_some(sources),
+                except_sources: (!except_sources.is_empty()).then_some(except_sources),
             },
         ),
         Command::Erase {
@@ -466,6 +706,7 @@ fn main() -> ExitCode {
             actor,
             target,
         } => erase(config, &reason, &actor, target),
+        Command::Call { command } => call(config, command),
         Command::Serve => serve(config),
         Command::Check => check(config),
         Command::Login {
@@ -654,6 +895,42 @@ fn read(config_path: &Path, command: ReadCommand) -> Result<ExitCode, Stop> {
                 }))?;
             }
         }
+        ReadCommand::Pair {
+            workspace,
+            request,
+            bead,
+            other,
+        } => {
+            let judge = engine
+                .judge()
+                .ok_or("add a [judge] section to the config to have a judge read a pair")?;
+            let bead_id = |text: &str| {
+                text.parse::<BeadId>()
+                    .map_err(|e| format!("`{text}` is not a bead ID: {e}"))
+            };
+            let nomination = Nomination {
+                workspace: &workspace,
+                request: &request,
+                bead: bead_id(&bead)?,
+                other: bead_id(&other)?,
+            };
+            let roots = model_roots(&loaded)?;
+            let transport = open_transport(&loaded, &judge.binding, roots.as_ref())?;
+            let mut store = open_store(&loaded)?;
+            store.check()?;
+            report::log(json!({"judge": reading::describe_judge(judge)}));
+            let round = engine.judge_pair(&mut store, transport.as_ref(), &nomination)?;
+            for made in &round.made {
+                report::log(reading::describe_judged(made));
+            }
+            report::print(pair::describe(&nomination, &round))?;
+            return Ok(match pair::standing(&round) {
+                Standing::Judged => ExitCode::SUCCESS,
+                Standing::Later => ExitCode::from(EXIT_BUSY),
+                Standing::NotFound => ExitCode::from(EXIT_NOT_FOUND),
+                Standing::Not => ExitCode::FAILURE,
+            });
+        }
         ReadCommand::Queue { scope, reread } => {
             // What was read by the configured readers stays read. A kind
             // with no reader configured has nothing to compare against,
@@ -730,6 +1007,12 @@ fn read(config_path: &Path, command: ReadCommand) -> Result<ExitCode, Stop> {
             let retried = store.retry_failed_reads(scope.as_deref(), now)?;
             report::print(json!({"scope": scope, "retried": retried}))?;
         }
+        ReadCommand::Checks { workspace } => {
+            let mut store = open_store(&loaded)?;
+            store.check()?;
+            let due = store.checks_due_now(workspace.as_deref(), now)?;
+            report::print(json!({"workspace": workspace, "checks_due": due}))?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -759,25 +1042,7 @@ fn ingest(config_path: &Path, input: &str) -> Result<ExitCode, Stop> {
                 },
             ),
             SourceItem::Event { line, event } => {
-                let mut attempt = 0;
-                let outcome = loop {
-                    // The operator who holds the database may write any scope.
-                    match rt.engine.admit(&mut rt.store, &ScopeGrants::All, &event) {
-                        Ok(outcome) => break outcome,
-                        Err(EngineError::Store(StoreError::Unavailable(cause))) => {
-                            attempt += 1;
-                            report::log(json!({"store_unavailable": cause, "line": line}));
-                            if attempt >= BUSY_ATTEMPTS {
-                                break AdmissionOutcome::Busy {
-                                    retry_after_ms: BUSY_WAIT.as_millis() as u64,
-                                    cause: BusyCause::Capacity,
-                                };
-                            }
-                            std::thread::sleep(BUSY_WAIT);
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                };
+                let outcome = admit_waiting(&mut rt, &event, "line", line)?;
                 (line, Some(event.external_id.clone()), outcome)
             }
         };
@@ -800,6 +1065,371 @@ fn ingest(config_path: &Path, input: &str) -> Result<ExitCode, Stop> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// Admits `event`, trying again for a while when the store cannot take it
+/// now. `place` and `at` say in the log which piece of the input it was.
+fn admit_waiting(
+    rt: &mut Runtime,
+    event: &SourceEvent,
+    place: &'static str,
+    at: u64,
+) -> Result<AdmissionOutcome, Stop> {
+    let mut attempt = 0;
+    loop {
+        // The operator who holds the database may write any scope.
+        match rt.engine.admit(&mut rt.store, &ScopeGrants::All, event) {
+            Ok(outcome) => return Ok(outcome),
+            Err(EngineError::Store(StoreError::Unavailable(cause))) => {
+                attempt += 1;
+                report::log(json!({"store_unavailable": cause, place: at}));
+                if attempt >= BUSY_ATTEMPTS {
+                    return Ok(AdmissionOutcome::Busy {
+                        retry_after_ms: BUSY_WAIT.as_millis() as u64,
+                        cause: BusyCause::Capacity,
+                    });
+                }
+                std::thread::sleep(BUSY_WAIT);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// The transcript a Claude Code hook names in the JSON it is given, or
+/// `None` when there is none to read yet.
+fn hook_transcript() -> Result<Option<PathBuf>, Stop> {
+    let mut input = String::new();
+    io::stdin()
+        .lock()
+        .take(1 << 20)
+        .read_to_string(&mut input)
+        .map_err(|e| format!("the hook's input: {e}"))?;
+    let hook = serde_json::from_str::<serde_json::Value>(&input).unwrap_or_default();
+    let Some(named) = hook
+        .get("transcript_path")
+        .and_then(|path| path.as_str())
+        .filter(|path| !path.is_empty())
+    else {
+        return Err(Stop::Failed(
+            "--hook reads the JSON a Claude Code hook is given on standard input, \
+             and takes its `transcript_path`: there was none"
+                .into(),
+        ));
+    };
+    // A path given from the home directory is read as a shell reads it.
+    let transcript = match (named.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => PathBuf::from(named),
+    };
+    if transcript.exists() {
+        return Ok(Some(transcript));
+    }
+    // A session that has said nothing yet has no file. A turn that ended
+    // has one: without it nothing was captured, and saying nothing would
+    // pass for having stored it.
+    if hook.get("hook_event_name").and_then(|event| event.as_str()) == Some("Stop") {
+        return Err(Stop::Failed(format!(
+            "the transcript the hook names is not there, so nothing was captured: {}",
+            transcript.display()
+        )));
+    }
+    Ok(None)
+}
+
+/// The name a transcript's position is stored under in its scope: the
+/// file's own name, which is its session's ID, so the position is found
+/// again wherever the file is moved to.
+fn position_key(transcript: &Path) -> Result<String, String> {
+    let key = transcript
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(|stem| format!("claude-code/{stem}"))
+        .filter(|key| {
+            key.len() <= core_memory_contract::event::MAX_CHECKPOINT_KEY_BYTES
+                && !key.chars().any(char::is_control)
+        });
+    key.ok_or_else(|| {
+        "the file's name cannot name a stored position: it is not text, or is too long".into()
+    })
+}
+
+/// What reading one transcript came to.
+#[derive(Default)]
+struct Captured {
+    /// The byte the reading started from, and the byte the stored
+    /// position stands at after it.
+    from: u64,
+    to: u64,
+    /// Statements by how their admission ended.
+    statements: BTreeMap<&'static str, u64>,
+    left_out: BTreeMap<&'static str, u64>,
+    /// Why the reading ended before the file did, when it did.
+    stopped: Option<&'static str>,
+}
+
+fn capture_claude_code(
+    config_path: &Path,
+    scope: &str,
+    transcripts: Vec<PathBuf>,
+    hook: bool,
+    dry_run: bool,
+) -> Result<ExitCode, Stop> {
+    let transcripts = if hook {
+        match hook_transcript()? {
+            Some(transcript) => vec![transcript],
+            None => return Ok(ExitCode::SUCCESS),
+        }
+    } else {
+        transcripts
+    };
+    // A dry run reads no config. It asks the engine as it is built in:
+    // the profile a statement is admitted under is not a config's to
+    // change, and the limits are the defaults.
+    let mut how = if dry_run {
+        let engine = Engine::new(EngineConfig::default(), Arc::new(SystemClock))
+            .map_err(|e| Stop::Failed(format!("the engine's built-in configuration: {e}")))?;
+        Err(engine)
+    } else {
+        Ok(Runtime::open(config_path)?)
+    };
+    let mut all_read = true;
+    for transcript in &transcripts {
+        let shown = transcript.display().to_string();
+        let result = match &mut how {
+            Err(engine) => try_transcript(engine, scope, transcript),
+            Ok(rt) => capture_transcript(rt, scope, transcript),
+        };
+        let line = match result {
+            Ok(TranscriptRead::Tried(line)) => line,
+            Ok(TranscriptRead::Captured(captured)) => {
+                let busy = captured.stopped == Some("busy");
+                let line = json!({
+                    "transcript": shown,
+                    "from": captured.from,
+                    "to": captured.to,
+                    "statements": captured.statements,
+                    "left_out": captured.left_out,
+                    "stopped": captured.stopped,
+                });
+                if busy {
+                    if !hook {
+                        report::print(line)?;
+                    }
+                    // The same command reads on from here when it is run
+                    // again: the position moved with what was stored.
+                    return Err(Stop::StoreBusy(
+                        "the store could not take a statement now. Nothing after it was read"
+                            .into(),
+                    ));
+                }
+                line
+            }
+            Ok(TranscriptRead::NotRead(problem)) => {
+                all_read = false;
+                if hook {
+                    return Err(Stop::Failed(format!("{shown}: {problem}")));
+                }
+                json!({"transcript": shown, "problem": problem})
+            }
+            Err(stop) => return Err(stop),
+        };
+        if !hook {
+            report::print(line)?;
+        }
+    }
+    Ok(if all_read {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// How one transcript's reading ended, when the run goes on to the next.
+enum TranscriptRead {
+    Captured(Captured),
+    /// What a dry run prints.
+    Tried(serde_json::Value),
+    /// The file was not read, and why. The message holds nothing of it.
+    NotRead(String),
+}
+
+/// The name a statement's refusal is counted under.
+fn refusal_name(reason: RefusalReason) -> &'static str {
+    match reason {
+        RefusalReason::Tombstoned => "tombstoned",
+        RefusalReason::ScopeDenied => "scope_denied",
+        RefusalReason::ScopeNotActive => "scope_not_active",
+        RefusalReason::Oversize => "oversize",
+        RefusalReason::InvalidProfile => "invalid_profile",
+        RefusalReason::Malformed => "malformed",
+    }
+}
+
+/// Reads a transcript from its start and counts, storing nothing. A
+/// statement is counted as one the engine would refuse by the checks
+/// admission makes before it reads a store, so the count is what a
+/// capture into an empty scope would pass over.
+fn try_transcript(engine: &Engine, scope: &str, transcript: &Path) -> Result<TranscriptRead, Stop> {
+    let file = match File::open(transcript) {
+        Ok(file) => file,
+        Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be opened: {e}"))),
+    };
+    let file_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut reader = Transcript::new(BufReader::new(file), scope);
+    let mut statements: BTreeMap<String, u64> = BTreeMap::new();
+    let mut left_out: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut would_be_refused: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for item in reader.by_ref() {
+        match item {
+            Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be read: {e}"))),
+            Ok(claude_code::Item::LeftOut { why, .. }) => {
+                *left_out.entry(why.name()).or_default() += 1;
+            }
+            Ok(claude_code::Item::Statement { event, .. }) => {
+                if let Some(AdmissionOutcome::Refused { reason, .. }) =
+                    engine.refusal_before_store(&event)?
+                {
+                    *would_be_refused.entry(refusal_name(reason)).or_default() += 1;
+                    continue;
+                }
+                let role = event.actor.and_then(|actor| actor.role).unwrap_or_default();
+                *statements.entry(role).or_default() += 1;
+            }
+        }
+    }
+    Ok(TranscriptRead::Tried(json!({
+        "transcript": transcript.display().to_string(),
+        "dry_run": true,
+        "statements": statements,
+        "would_be_refused": would_be_refused,
+        "left_out": left_out,
+        "read_to": reader.end(),
+        "file_bytes": file_bytes,
+    })))
+}
+
+/// Admits what was said in a transcript since its stored position.
+fn capture_transcript(
+    rt: &mut Runtime,
+    scope: &str,
+    transcript: &Path,
+) -> Result<TranscriptRead, Stop> {
+    let key = match position_key(transcript) {
+        Ok(key) => key,
+        Err(problem) => return Ok(TranscriptRead::NotRead(problem)),
+    };
+    let mut file = match File::open(transcript) {
+        Ok(file) => file,
+        Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be opened: {e}"))),
+    };
+    let stored = rt.store.checkpoint(scope, &key)?;
+    let from = match stored {
+        Some(state) if state.sequence > 0 => {
+            let holds = match state.hash {
+                Some(hash) => claude_code::position_holds(
+                    &mut file,
+                    state.sequence,
+                    &hash,
+                    claude_code::DEFAULT_MAX_LINE_BYTES,
+                ),
+                None => Ok(false),
+            };
+            match holds {
+                Ok(true) => state.sequence,
+                // Reading on from a position this file does not have
+                // would store part of a session and call it the whole.
+                Ok(false) => {
+                    return Ok(TranscriptRead::NotRead(format!(
+                        "is not the file the position stored as `{key}` was taken from, \
+                         or was written over since. Nothing was read"
+                    )));
+                }
+                Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be read: {e}"))),
+            }
+        }
+        _ => 0,
+    };
+    if let Err(e) = file.seek(SeekFrom::Start(from)) {
+        return Ok(TranscriptRead::NotRead(format!("cannot be read: {e}")));
+    }
+    let mut captured = Captured {
+        from,
+        to: from,
+        ..Captured::default()
+    };
+    for item in Transcript::from_position(BufReader::new(file), scope, from) {
+        let (end, position, mut event) = match item {
+            Err(e) => return Ok(TranscriptRead::NotRead(format!("cannot be read: {e}"))),
+            Ok(claude_code::Item::LeftOut { why, .. }) => {
+                *captured.left_out.entry(why.name()).or_default() += 1;
+                continue;
+            }
+            Ok(claude_code::Item::Statement {
+                end,
+                position,
+                event,
+            }) => (end, position, event),
+        };
+        // The position moves in the transaction that stores the
+        // statement, and past the lines before it that were left out.
+        event.checkpoint = Some(Checkpoint {
+            key: key.clone(),
+            expected_sequence: captured.to,
+            next_sequence: end,
+            hash: position,
+        });
+        let outcome = admit_waiting(rt, &event, "transcript_byte", end)?;
+        let name = match &outcome {
+            AdmissionOutcome::Refused { reason, .. } => match reason {
+                RefusalReason::Tombstoned | RefusalReason::Oversize | RefusalReason::Malformed => {
+                    refusal_name(*reason)
+                }
+                // Nothing is captured for a scope that is not enrolled,
+                // or is paused or revoked, and no later statement would
+                // fare better.
+                RefusalReason::ScopeDenied => {
+                    return Err(Stop::Failed(format!(
+                        "scope `{scope}` is not enrolled. Enroll it with \
+                         `core-memory scope add {scope} --workspace <workspace>`"
+                    )));
+                }
+                RefusalReason::ScopeNotActive => {
+                    return Err(Stop::Failed(format!(
+                        "scope `{scope}` is paused or revoked: nothing is captured for it"
+                    )));
+                }
+                RefusalReason::InvalidProfile => {
+                    return Err(Stop::Failed(format!(
+                        "the profile `{}` cannot admit a transcript's statements",
+                        claude_code::PROFILE_ID
+                    )));
+                }
+            },
+            other => outcome_name(other),
+        };
+        *captured.statements.entry(name).or_default() += 1;
+        match outcome {
+            AdmissionOutcome::Accepted { .. } | AdmissionOutcome::Replay { .. } => {
+                captured.to = end;
+            }
+            // Another reading of this file is ahead of this one, and
+            // stores what this one would.
+            AdmissionOutcome::CheckpointConflict { .. } => {
+                captured.stopped = Some("checkpoint_conflict");
+                break;
+            }
+            AdmissionOutcome::Busy { .. } => {
+                captured.stopped = Some("busy");
+                break;
+            }
+            // Passed over: a statement that was erased, is too large, or
+            // is stored already with other content. The position moves
+            // past it with the next statement that is stored.
+            AdmissionOutcome::IdentityConflict { .. } | AdmissionOutcome::Refused { .. } => {}
+        }
+    }
+    Ok(TranscriptRead::Captured(captured))
 }
 
 fn outcome_name(o: &AdmissionOutcome) -> &'static str {
@@ -1065,6 +1695,90 @@ fn erase(
     Ok(code)
 }
 
+fn call(config_path: &Path, command: CallCommand) -> Result<ExitCode, Stop> {
+    let call_id = |text: &str| {
+        text.parse::<CallId>()
+            .map_err(|e| format!("`{text}` is not a call ID: {e}"))
+    };
+    let mut store = governing_store(config_path)?;
+    match command {
+        CallCommand::Show {
+            workspace,
+            call_id: id,
+        } => {
+            let id = call_id(&id)?;
+            match store.call_outcome(&workspace, id)? {
+                Some(outcome) => report::print(call::describe(&outcome))?,
+                None => {
+                    report::print(json!({
+                        "workspace": workspace,
+                        "call_id": id,
+                        "result": "unknown_call",
+                    }))?;
+                    return Ok(ExitCode::from(EXIT_NOT_FOUND));
+                }
+            }
+        }
+        CallCommand::Open {
+            workspace,
+            after,
+            limit,
+        } => {
+            if !(1..=CALLS_MAX_LIMIT).contains(&limit) {
+                return Err(format!("--limit is from 1 to {CALLS_MAX_LIMIT}").into());
+            }
+            for outcome in store.open_calls(&workspace, after, limit)? {
+                report::print(call::describe(&outcome))?;
+            }
+        }
+        CallCommand::Resolve {
+            workspace,
+            purpose,
+            binding_rev,
+            destination,
+            attempt,
+            finding,
+            evidence,
+            reference,
+            actor,
+            call_id: id,
+        } => {
+            let id = call_id(&id)?;
+            let said = CallEvidence {
+                workspace: &workspace,
+                call_id: id,
+                purpose: Purpose::from_name(&purpose).ok_or(
+                    "--purpose is chunk_read, tool_read, judge, second_read, pair_read or embed",
+                )?,
+                binding_rev: binding_rev
+                    .parse::<Sha256Digest>()
+                    .map_err(|e| format!("--binding-rev: {e}"))?,
+                destination: &destination,
+                attempt,
+                finding: Finding::from_name(&finding)
+                    .ok_or("--finding is not_processed or processed")?,
+                evidence: Evidence::from_name(&evidence)
+                    .ok_or("--evidence is provider_record or gateway_record")?,
+                reference: &reference,
+                actor: &actor,
+            };
+            let resolution = store.resolve_call(&said)?;
+            report::print(json!({
+                "workspace": workspace,
+                "call_id": id,
+                "result": resolution.as_str(),
+            }))?;
+            return Ok(match call::standing(resolution) {
+                call::Standing::Recorded => ExitCode::SUCCESS,
+                call::Standing::Later => ExitCode::from(EXIT_BUSY),
+                call::Standing::NotFound => ExitCode::from(EXIT_NOT_FOUND),
+                call::Standing::Not => ExitCode::FAILURE,
+            });
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn serve(config_path: &Path) -> Result<ExitCode, Stop> {
     let loaded = Loaded::read(config_path)?;
     let server::Prepared {
@@ -1169,6 +1883,9 @@ fn check(config_path: &Path) -> Result<ExitCode, Stop> {
             "provider": binding.provider,
             "model": binding.model,
             "destination": binding.destination().map_err(|e| e.to_string())?,
+            // The header each call carries its ID under, or null: its calls
+            // carry none, and one that never says how it ended stays open.
+            "request_id_header": binding.request_id_header,
         }))?;
     }
     if let Some(reader) = engine.reader() {

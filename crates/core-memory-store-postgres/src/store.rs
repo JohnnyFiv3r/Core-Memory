@@ -13,10 +13,11 @@ use core_memory_core::store::{
     AdmissionCommit, AdmissionWrite, BeadsOf, CallFinish, CallFinished, Change, CheckpointAdvance,
     CheckpointState, EmbedBatch, EmbedFinish, ExportedEvent, JudgeBatch, JudgeClaim, JudgePermit,
     JudgePermitRequest, JudgeSettle, JudgmentFinish, JudgmentFinished, LeasedChunk, LeasedToolCall,
-    MeaningReady, Permit, PermitRequest, PermittedChunk, PinKind, PinResult, Purpose, ReadBatch,
-    ScopeInfo, ScopeState, Sending, Store, StoredEvent, WorkCounts, WorkItem, WorkNext, WorkUpdate,
+    MeaningReady, NominationClaim, NominationClaimed, NominationRecord, Permit, PermitRequest,
+    PermittedChunk, PinKind, PinResult, Purpose, ReadBatch, ScopeInfo, ScopeState, Sending, Store,
+    StoredEvent, WorkCounts, WorkItem, WorkNext, WorkUpdate,
 };
-use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, StoreError};
+use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, Sources, StoreError};
 use postgres::types::{Json, ToSql};
 use postgres::{Client, GenericClient, IsolationLevel, Row, SimpleQueryMessage, Transaction};
 use time::OffsetDateTime;
@@ -24,6 +25,7 @@ use uuid::Uuid;
 
 use crate::connect::{ConnectConfig, Connector};
 use crate::error::{READ_ONLY, backend, corrupt, governed};
+use crate::judge::owe_missing_checks;
 use crate::migrate::{self, MigrationReport, SCHEMA_VERSION};
 
 /// How an erase request ended.
@@ -233,7 +235,11 @@ impl PostgresStore {
     // ---- governance: the functions a host or an operator calls ----
 
     /// Runs one governance function and returns its one row.
-    fn govern(&mut self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Row, StoreError> {
+    pub(crate) fn govern(
+        &mut self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Row, StoreError> {
         let row = self
             .client()
             .and_then(|client| client.query_one(sql, params).map_err(governed));
@@ -484,6 +490,47 @@ impl PostgresStore {
             .map_err(backend)?;
         tx.commit().map_err(backend)?;
         Ok(retried)
+    }
+
+    /// Makes the check of every held arrow due now, in one workspace or in
+    /// all of them: a maintenance pass has decided it is time, and does
+    /// not wait for `judge.check_after_ms`. Returns how many checks were
+    /// brought forward. One that is being made, was set aside as failed,
+    /// or waits after it was put off or a call of it failed is left as it
+    /// is.
+    pub fn checks_due_now(
+        &mut self,
+        workspace: Option<&str>,
+        at: Timestamp,
+    ) -> Result<u64, StoreError> {
+        let brought = self.write_checks_due(workspace, at);
+        self.settled(brought)
+    }
+
+    fn write_checks_due(
+        &mut self,
+        workspace: Option<&str>,
+        at: Timestamp,
+    ) -> Result<u64, StoreError> {
+        let mut tx = write_transaction(self.client()?)?;
+        hold_schema(&mut tx)?;
+        // A check with a problem waits for that to pass, not for this. One
+        // that was put off has its attempt back, so attempts do not tell.
+        let brought = tx
+            .execute(
+                "UPDATE core_memory.work
+                    SET not_before = $2
+                  WHERE kind = 'second_read' AND state = 'ready' AND problem IS NULL
+                    AND not_before > $2
+                    AND ($1::text IS NULL OR workspace_id = $1)",
+                &[&workspace, &at.0],
+            )
+            .map_err(backend)?;
+        // A check an erasure took with it has no work until the judge's
+        // next round, which would then make it wait.
+        let owed = owe_missing_checks(&mut tx, workspace, at, 0)?;
+        tx.commit().map_err(backend)?;
+        Ok(brought + owed)
     }
 
     /// Erases every live revision of one source object: every event of the
@@ -1189,10 +1236,11 @@ impl Store for PostgresStore {
         &mut self,
         scopes: &ScopeGrants,
         chunks: Option<&[ChunkId]>,
+        sources: &Sources,
         destination: &str,
         embedder_rev: &Sha256Digest,
     ) -> Result<MeaningReady, StoreError> {
-        let ready = self.read_meaning_ready(scopes, chunks, destination, embedder_rev);
+        let ready = self.read_meaning_ready(scopes, chunks, sources, destination, embedder_rev);
         self.settled(ready)
     }
 
@@ -1225,6 +1273,32 @@ impl Store for PostgresStore {
     fn work_counts(&mut self, purpose: Purpose) -> Result<WorkCounts, StoreError> {
         let counts = self.read_work_counts(purpose);
         self.settled(counts)
+    }
+
+    fn claim_nomination(
+        &mut self,
+        claim: &NominationClaim<'_>,
+    ) -> Result<NominationClaimed, StoreError> {
+        let claimed = self.write_claim_nomination(claim);
+        self.settled(claimed)
+    }
+
+    fn claim_nominated_check(
+        &mut self,
+        claim: &NominationClaim<'_>,
+    ) -> Result<Option<JudgeBatch>, StoreError> {
+        let claimed = self.write_claim_nominated_check(claim);
+        self.settled(claimed)
+    }
+
+    fn nomination(
+        &mut self,
+        workspace: &str,
+        request: &str,
+        now: Timestamp,
+    ) -> Result<Option<NominationRecord>, StoreError> {
+        let read = self.read_nomination(workspace, request, now);
+        self.settled(read)
     }
 }
 
@@ -1416,7 +1490,7 @@ impl PostgresStore {
                 )
                 .map_err(backend)?;
             }
-            Some(Purpose::Judge | Purpose::SecondRead | Purpose::Embed) => {
+            Some(Purpose::Judge | Purpose::SecondRead | Purpose::PairRead | Purpose::Embed) => {
                 return Err(corrupt(
                     "an admission queues reads, and names the judge and the embedder apart",
                 ));
@@ -2211,10 +2285,11 @@ impl PostgresStore {
                 "INSERT INTO core_memory.outbound_calls (
                      call_id, workspace_id, seq, purpose, scope, destination,
                      binding_id, binding_rev, model, attempt, repairs,
-                     chunk_ids, bytes_sent, reserved_tokens, permitted_at
+                     chunk_ids, bytes_sent, reserved_tokens, permitted_at,
+                     held_until, request_id_header
                  ) VALUES (
                      gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                     $11, $12, $13, $14
+                     $11, $12, $13, $14, $15, $16
                  ) RETURNING call_id",
                 &[
                     &workspace,
@@ -2231,6 +2306,8 @@ impl PostgresStore {
                     &to_i64(bytes, "bytes sent")?,
                     &to_i64(reserved, "reserved tokens")?,
                     &request.at.0,
+                    &request.lease.0,
+                    &request.request_id_header,
                 ],
             )
             .map_err(backend)?;
@@ -2367,7 +2444,10 @@ impl PostgresStore {
                           WHERE e.event_id = $1
                             AND NOT EXISTS (
                                 SELECT 1 FROM core_memory.judge_reads AS r
-                                 WHERE r.new_beads @> ARRAY[e.event_id])
+                                  JOIN core_memory.outbound_calls AS o
+                                    ON o.call_id = r.call_id
+                                 WHERE r.new_beads @> ARRAY[e.event_id]
+                                   AND o.purpose <> 'pair_read')
                          ON CONFLICT (kind, item_id) DO NOTHING",
                         &[&outcome.event_id.0, &not_before.0, &f.at.0],
                     )
@@ -2593,6 +2673,7 @@ pub(crate) fn update_work<C: GenericClient>(
         WorkItem::Chunk(chunk_id) | WorkItem::Embedding(chunk_id) => chunk_id.0,
         WorkItem::ToolCall(event_id) => event_id.0,
         WorkItem::NewBead(bead_id) | WorkItem::HeldChain(bead_id) => bead_id.0,
+        WorkItem::Nominated(call_id) => call_id.0,
     };
     let held = lease.map(|lease| lease.0);
     let (done, open): (Vec<&WorkUpdate>, Vec<&WorkUpdate>) = work

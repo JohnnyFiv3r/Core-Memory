@@ -11,13 +11,18 @@
 //! first, gives the same arrow: a read of the bead it runs from, the beads
 //! it would end, and what the first read showed between them.
 //!
+//! A judge is handed its work from the queue, where code put it by time
+//! and by what a source names. [`Engine::judge_pair`] is the one other way
+//! in: an operator names two beads, and the same judge reads the one
+//! beside the other, on the same terms. Code still picks no pair.
+//!
 //! Nothing here logs or returns a bead's text or a model's.
 
-use core_memory_contract::{BeadId, CallId, ReaderRef, Sha256Digest, Timestamp};
+use core_memory_contract::{BeadId, CallId, IdKey, ReaderRef, Sha256Digest, Timestamp};
 
 use crate::engine::Engine;
 use crate::error::{ConfigError, EngineError};
-use crate::ident::is_identifier;
+use crate::ident::{is_identifier, is_request_id};
 use crate::judge::{
     Checked, Fault, JudgeConfig, Judged, Names, RUBRIC_REV, Recording, Rejected, content_bytes,
     judge_binding_rev, judgment, render, render_check, second_judgment, validate, validate_check,
@@ -26,8 +31,9 @@ use crate::model::{BindingConfig, ModelRequest, ModelTransport, Usage};
 use crate::read::repair;
 use crate::reader::{DEFER_MS, Failure, LEASE_MARGIN_MS, asked_again, counted, failure};
 use crate::store::{
-    CallResult, HeldArrows, JudgeBatch, JudgeClaim, JudgePermit, JudgePermitRequest, JudgeSettle,
-    JudgeWork, JudgmentFinish, JudgmentFinished, JudgmentWrite, LeasedBead, Purpose, Sending,
+    CallResult, HeldArrows, JudgeClaim, JudgePermit, JudgePermitRequest, JudgeSettle, JudgeWork,
+    JudgmentFinish, JudgmentFinished, JudgmentWrite, LeasedBead, NominatedRead, Nomination,
+    NominationClaim, NominationClaimed, NominationRecord, NominationRefusal, Purpose, Sending,
     Shown, Store, WindowOf, Withheld, WorkItem, WorkNext, WorkUpdate, tokens_in,
 };
 
@@ -35,6 +41,13 @@ use crate::store::{
 /// has no limit in time: half of seven days, as it was while seven days was
 /// the window. Beads further apart are read in turn.
 const READ_TOGETHER_WITHIN_MS: u64 = 302_400_000;
+
+/// What part of `max_window_beads` a window may grow by while it keeps its
+/// start: a third. A window that slid by every new bead would open
+/// differently at every read, and a provider that keeps what it was sent
+/// would be paid for all of it each time. Kept in place, it is paid for
+/// once, and starts again only when it has grown by this much.
+const SPARE_PART: u32 = 3;
 
 /// A judge ready to run: its settings and its binding, validated.
 #[derive(Debug, Clone)]
@@ -92,6 +105,18 @@ impl CompiledJudge {
         if let Some(window_ms) = settings.window_ms {
             within("window_ms", window_ms, 1, 366 * 86_400_000)?;
         }
+        within(
+            "check_after_ms",
+            settings.check_after_ms,
+            0,
+            366 * 86_400_000,
+        )?;
+        within(
+            "max_check_later_beads",
+            u64::from(settings.max_check_later_beads),
+            0,
+            100,
+        )?;
         if settings.max_attempts == 0 {
             return Err(ConfigError::new("judge.max_attempts must be 1 or more"));
         }
@@ -213,10 +238,59 @@ impl JudgeReport {
     }
 }
 
+/// Why nothing was sent for a nomination's read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairRefusal {
+    /// A short code: `no_judge`, `bad_request_id`, `same_bead`,
+    /// `judge_busy`, a [`NominationRefusal`]'s, or what a permit said
+    /// (`no_consent`, `scope_not_active`, `nothing_to_show`,
+    /// `over_budget`, `lease_lost`).
+    pub problem: &'static str,
+    /// The bead it is about, if it is about one.
+    pub bead: Option<BeadId>,
+}
+
+/// What one call of [`Engine::judge_pair`] did, and what is stored for the
+/// request now.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PairRound {
+    /// The read, then the check, if this call made them. A request asked
+    /// again makes neither.
+    pub made: Vec<JudgeReport>,
+    /// The receipts of the calls this call made, in order.
+    pub calls: Vec<CallId>,
+    /// Why nothing was sent for the read this time, if nothing was.
+    pub refused: Option<PairRefusal>,
+    /// What is stored for the request. `None` if it was refused before
+    /// anything was stored.
+    pub record: Option<NominationRecord>,
+}
+
+/// The read of a pair an operator named.
+#[derive(Debug, Clone, Copy)]
+struct Nominated {
+    /// The ID its receipt takes, which is also the key of its work.
+    call_id: CallId,
+    /// The one bead shown beside the new one.
+    other: [BeadId; 1],
+}
+
+/// What a read did that its report does not hold: IDs, for a caller that
+/// answers for one request.
+#[derive(Debug, Default)]
+struct Trace {
+    /// The receipts of the calls made.
+    calls: Vec<CallId>,
+    /// What a permit would not show, and why, when nothing was sent.
+    withheld: Vec<(BeadId, Withheld)>,
+}
+
 /// One read in progress: the beads to judge and where they came from.
 struct Reading<'a> {
     judge: &'a CompiledJudge,
-    batch: &'a JudgeBatch,
+    workspace: &'a str,
+    /// The workspace's ID key, for the IDs of the beads a judge makes.
+    id_key: &'a IdKey,
     purpose: Purpose,
     /// The beads handed out for this read.
     leased: Vec<LeasedBead>,
@@ -226,6 +300,8 @@ struct Reading<'a> {
     /// For a check: the arrows that are held, and the beads they are
     /// about.
     held: Option<&'a HeldArrows>,
+    /// For the read of a pair an operator named.
+    nominated: Option<Nominated>,
 }
 
 /// What a valid reply says: a read's, or a check's.
@@ -236,9 +312,29 @@ enum Said {
 
 impl Reading<'_> {
     fn item(&self, bead: BeadId) -> WorkItem {
-        match self.purpose {
-            Purpose::SecondRead => WorkItem::HeldChain(bead),
-            _ => WorkItem::NewBead(bead),
+        match (self.nominated, self.purpose) {
+            // A nomination's work is one item, whichever of its beads a
+            // call was not made for.
+            (Some(nominated), _) => WorkItem::Nominated(nominated.call_id),
+            (None, Purpose::SecondRead) => WorkItem::HeldChain(bead),
+            (None, _) => WorkItem::NewBead(bead),
+        }
+    }
+
+    /// What becomes of work a call was not made for, or that a call did
+    /// not judge. A judge's own work goes back to the queue, to be handed
+    /// out again. A nomination's is not in a queue anyone drains: it ends
+    /// with its request, and the receipts say how. One that nothing was
+    /// sent for may be asked again, and is then decided afresh.
+    fn settled(&self, bead: BeadId, next: WorkNext, problem: &'static str) -> WorkUpdate {
+        WorkUpdate {
+            item: self.item(bead),
+            next: if self.nominated.is_some() {
+                WorkNext::Done
+            } else {
+                next
+            },
+            problem,
         }
     }
 
@@ -324,6 +420,7 @@ impl Engine {
                 .reader
                 .as_ref()
                 .map(|_| judge.settings.max_wait_for_reads_ms),
+            check_after_ms: judge.settings.check_after_ms,
         };
         let Some(batch) = store.claim_judgment(&claim)? else {
             return Ok(JudgeRound::Idle);
@@ -331,19 +428,23 @@ impl Engine {
         let reading = match &batch.work {
             JudgeWork::Window(leased) => Reading {
                 judge,
-                batch: &batch,
+                workspace: &batch.workspace,
+                id_key: &batch.id_key,
                 purpose: Purpose::Judge,
                 leased: leased.clone(),
                 lease: claim.lease_until,
                 held: None,
+                nominated: None,
             },
             JudgeWork::SecondRead { source, held } => Reading {
                 judge,
-                batch: &batch,
+                workspace: &batch.workspace,
+                id_key: &batch.id_key,
                 purpose: Purpose::SecondRead,
                 leased: vec![*source],
                 lease: claim.lease_until,
                 held: Some(held),
+                nominated: None,
             },
         };
         let mut report = JudgeReport {
@@ -352,8 +453,159 @@ impl Engine {
             new_beads: reading.leased.len() as u32,
             ..JudgeReport::default()
         };
-        self.read(store, transport, &reading, &mut report)?;
+        self.read(
+            store,
+            transport,
+            &reading,
+            &mut report,
+            &mut Trace::default(),
+        )?;
         Ok(JudgeRound::Handled(report))
+    }
+
+    /// Has the judge read one pair an operator named: `nomination.bead`
+    /// as the new memory, beside `nomination.other`, and no other bead.
+    ///
+    /// The judge, its instructions, what a reply must hold and how it is
+    /// stored are those of every read. Each of the two beads is shown only
+    /// while its scope is active and allows the judge's destination, the
+    /// day's budget is checked, and the receipt is committed before
+    /// anything is sent. An arrow that ends a bead, and a contradiction,
+    /// are held for their check whatever `second_read` is set to: a pair
+    /// from far apart is read without what lay between, so nothing it
+    /// would change is changed on one read.
+    ///
+    /// A request is read once. Asked again, it makes no call for the
+    /// pair, whatever became of the first, and answers from what is
+    /// stored. A request that nothing was sent for, because a bead might
+    /// not be shown or the budget was spent, is decided afresh when it is
+    /// asked again. The same name with other beads is refused.
+    ///
+    /// If the read holds an arrow, its check is made here when its turn
+    /// has come. The check is a judge's own work: a worker draining the
+    /// queue makes it otherwise, and a request asked again gives it its
+    /// turn while it is still owed. No other work is taken.
+    ///
+    /// Returns `Err` only when the store fails.
+    pub fn judge_pair(
+        &self,
+        store: &mut dyn Store,
+        transport: &dyn ModelTransport,
+        nomination: &Nomination<'_>,
+    ) -> Result<PairRound, EngineError> {
+        let refused = |problem: &'static str, bead: Option<BeadId>| PairRound {
+            refused: Some(PairRefusal { problem, bead }),
+            ..PairRound::default()
+        };
+        let Some(judge) = &self.judge else {
+            return Ok(refused("no_judge", None));
+        };
+        if !is_request_id(nomination.request) {
+            return Ok(refused("bad_request_id", None));
+        }
+        if nomination.bead == nomination.other {
+            return Ok(refused("same_bead", Some(nomination.bead)));
+        }
+        let claim = |now: Timestamp| NominationClaim {
+            nomination: *nomination,
+            now,
+            lease_until: now.plus_millis(judge.settings.lease_ms),
+            max_attempts: judge.settings.max_attempts,
+        };
+        let mut round = PairRound::default();
+        let mut trace = Trace::default();
+
+        // ---- the read ----
+        let asked = claim(self.clock.now().truncated_to_micros());
+        match store.claim_nomination(&asked)? {
+            NominationClaimed::Leased { call_id, id_key } => {
+                let reading = Reading {
+                    judge,
+                    workspace: nomination.workspace,
+                    id_key: &id_key,
+                    purpose: Purpose::PairRead,
+                    leased: vec![LeasedBead {
+                        bead_id: nomination.bead,
+                        attempts: 1,
+                    }],
+                    lease: asked.lease_until,
+                    held: None,
+                    nominated: Some(Nominated {
+                        call_id,
+                        other: [nomination.other],
+                    }),
+                };
+                let mut report = JudgeReport {
+                    workspace: nomination.workspace.to_string(),
+                    new_beads: 1,
+                    ..JudgeReport::default()
+                };
+                self.read(store, transport, &reading, &mut report, &mut trace)?;
+                if report.calls == 0 {
+                    // Nothing was sent: a permit was refused.
+                    round.refused = Some(PairRefusal {
+                        problem: report.problem.unwrap_or("not_permitted"),
+                        bead: trace.withheld.first().map(|(bead, _)| *bead),
+                    });
+                }
+                round.made.push(report);
+            }
+            NominationClaimed::Read | NominationClaimed::InProgress => {}
+            NominationClaimed::Busy => {
+                round.refused = Some(PairRefusal {
+                    problem: "judge_busy",
+                    bead: None,
+                });
+            }
+            NominationClaimed::Refused(why) => {
+                let mut round = refused(why.as_str(), why.bead());
+                // A request that was written down before a bead of it was
+                // erased still has what was stored under it. What a name
+                // given to two other beads holds is that pair's, and is
+                // not shown for this one.
+                if !matches!(
+                    why,
+                    NominationRefusal::UnknownWorkspace | NominationRefusal::RequestReused
+                ) {
+                    round.record =
+                        store.nomination(nomination.workspace, nomination.request, asked.now)?;
+                }
+                return Ok(round);
+            }
+        }
+
+        // ---- the check of what it held ----
+        let asked = claim(self.clock.now().truncated_to_micros());
+        if let Some(batch) = store.claim_nominated_check(&asked)?
+            && let JudgeWork::SecondRead { source, held } = &batch.work
+        {
+            let reading = Reading {
+                judge,
+                workspace: &batch.workspace,
+                id_key: &batch.id_key,
+                purpose: Purpose::SecondRead,
+                leased: vec![*source],
+                lease: asked.lease_until,
+                held: Some(held),
+                nominated: None,
+            };
+            let mut report = JudgeReport {
+                workspace: batch.workspace.clone(),
+                second_read: true,
+                new_beads: 1,
+                ..JudgeReport::default()
+            };
+            self.read(store, transport, &reading, &mut report, &mut trace)?;
+            round.made.push(report);
+        }
+
+        round.calls = trace.calls;
+        round.record = store.nomination(
+            nomination.workspace,
+            nomination.request,
+            self.clock.now().truncated_to_micros(),
+        )?;
+        Ok(round)
     }
 
     fn read(
@@ -362,6 +614,7 @@ impl Engine {
         transport: &dyn ModelTransport,
         reading: &Reading<'_>,
         report: &mut JudgeReport,
+        trace: &mut Trace,
     ) -> Result<(), EngineError> {
         let judge = reading.judge;
         let settings = &judge.settings;
@@ -387,21 +640,33 @@ impl Engine {
             None => validate(reply, shown, names).map(Said::Read),
         };
         let held_beads = reading.held.map(HeldArrows::beads).unwrap_or_default();
-        let window = match reading.held {
-            Some(_) => WindowOf::Held(&held_beads),
-            None => WindowOf::Near {
+        let window = match (reading.held, &reading.nominated) {
+            (Some(_), _) => WindowOf::Held {
+                about: &held_beads,
+                later: settings.max_check_later_beads,
+            },
+            // The one bead the operator named, and no other: code adds
+            // nothing to a pair it did not pick.
+            (None, Some(nominated)) => WindowOf::These(&nominated.other),
+            (None, None) => WindowOf::Near {
                 within_ms: settings.window_ms,
                 max_beads: settings.max_window_beads,
+                spare_beads: settings.max_window_beads / SPARE_PART,
                 max_bytes: settings.max_window_bytes,
                 conflict_beads: settings.max_conflict_beads,
             },
         };
+        let nominated = reading.nominated.map(|nominated| NominatedRead {
+            call_id: nominated.call_id,
+            lease: reading.lease,
+        });
 
         // ---- first call ----
         let now = self.clock.now().truncated_to_micros();
         let request = JudgePermitRequest {
-            workspace: &reading.batch.workspace,
+            workspace: reading.workspace,
             purpose: reading.purpose,
+            nominated,
             new: &new,
             window,
             destination: &judge.destination,
@@ -411,6 +676,8 @@ impl Engine {
             sending: &|shown| costs(&ask(shown), shown),
             budget: judge.binding.budget,
             at: now,
+            lease: reading.lease,
+            request_id_header: judge.binding.request_id_header.as_deref(),
         };
         // A permit the store could not give for a moment, as when another
         // transaction held the workspace past the lock timeout, wrote
@@ -423,26 +690,25 @@ impl Engine {
                 shown,
                 withheld,
             } => (call_id, shown, withheld),
-            refused => return self.put_off(store, reading, &refused, &new, false, report),
+            refused => {
+                return self.put_off(store, reading, &refused, &new, false, report, trace);
+            }
         };
+        trace.calls.push(call_id);
         report.window_beads = shown.window.len() as u32;
         // New beads that may not be shown are settled with the first call.
         let mut aside: Vec<WorkUpdate> = not_shown
             .iter()
             .map(|(bead, reason)| {
                 let (next, problem) = withheld(*reason, now);
-                WorkUpdate {
-                    item: reading.item(*bead),
-                    next,
-                    problem,
-                }
+                reading.settled(*bead, next, problem)
             })
             .collect();
         let shown_new: Vec<BeadId> = shown.new.iter().map(|bead| bead.bead_id).collect();
         let shown_window: Vec<BeadId> = shown.window.iter().map(|bead| bead.bead_id).collect();
 
         let request = ask(&shown);
-        let response = match transport.send(&judge.binding, &request) {
+        let response = match transport.send(&judge.binding, &request, Some(call_id)) {
             Ok(response) => response,
             Err(e) => {
                 report.calls += 1;
@@ -497,8 +763,9 @@ impl Engine {
         // ---- the one repair ----
         let repair_request = repair(&request, &response.text, &rejected.problems);
         let request = JudgePermitRequest {
-            workspace: &reading.batch.workspace,
+            workspace: reading.workspace,
             purpose: reading.purpose,
+            nominated,
             new: &shown_new,
             // The same beads again, and no others.
             window: WindowOf::These(&shown_window),
@@ -515,6 +782,8 @@ impl Engine {
             },
             budget: judge.binding.budget,
             at: self.clock.now().truncated_to_micros(),
+            lease: reading.lease,
+            request_id_header: judge.binding.request_id_header.as_deref(),
         };
         // A permit the store could not give for a moment, as when another
         // transaction held the workspace past the lock timeout, wrote
@@ -525,9 +794,12 @@ impl Engine {
             JudgePermit::Granted { call_id, .. } => call_id,
             // The beads that were withheld from the first call were
             // settled with it.
-            refused => return self.put_off(store, reading, &refused, &shown_new, true, report),
+            refused => {
+                return self.put_off(store, reading, &refused, &shown_new, true, report, trace);
+            }
         };
-        let response = match transport.send(&judge.binding, &repair_request) {
+        trace.calls.push(repair_call);
+        let response = match transport.send(&judge.binding, &repair_request, Some(repair_call)) {
             Ok(response) => response,
             Err(e) => {
                 report.calls += 1;
@@ -570,10 +842,12 @@ impl Engine {
                     .plus_millis(settings.retry_backoff_ms);
                 let work = shown_new
                     .iter()
-                    .map(|bead| WorkUpdate {
-                        item: reading.item(*bead),
-                        next: reading.retry(*bead, not_before, true),
-                        problem: "reply_invalid",
+                    .map(|bead| {
+                        reading.settled(
+                            *bead,
+                            reading.retry(*bead, not_before, true),
+                            "reply_invalid",
+                        )
                     })
                     .collect();
                 report.problem = Some("reply_invalid");
@@ -604,7 +878,7 @@ impl Engine {
         work: Vec<WorkUpdate>,
         report: &mut JudgeReport,
     ) -> Result<(), EngineError> {
-        let id_key = &reading.batch.id_key;
+        let id_key = reading.id_key;
         // A check is read as one only where arrows are held. With none
         // held it would settle nothing.
         let nothing_held = HeldArrows::default();
@@ -620,7 +894,10 @@ impl Engine {
                     judged,
                     Recording {
                         id_key,
-                        hold: reading.judge.settings.second_read,
+                        // A pair an operator named is read without what
+                        // lay between its two beads. Nothing it would
+                        // change is changed on that one read.
+                        hold: reading.judge.settings.second_read || reading.nominated.is_some(),
                     },
                 ),
                 None,
@@ -661,9 +938,8 @@ impl Engine {
         let declined_alone = failed.result == CallResult::Refused && shown_new.len() == 1;
         shown_new
             .iter()
-            .map(|bead| WorkUpdate {
-                item: reading.item(*bead),
-                next: if !failed.counts {
+            .map(|bead| {
+                let next = if !failed.counts {
                     // Turned away before anything was read, for a reason
                     // that passes by itself: put off, its attempt given
                     // back.
@@ -672,8 +948,8 @@ impl Engine {
                     WorkNext::Failed
                 } else {
                     reading.retry(*bead, not_before, failed.alone)
-                },
-                problem: failed.problem,
+                };
+                reading.settled(*bead, next, failed.problem)
             })
             .collect()
     }
@@ -681,6 +957,7 @@ impl Engine {
     /// Settles the work of `beads`, for which a permit was refused.
     /// `called` says that a call was already made for them in this round,
     /// so that the attempt counts.
+    #[allow(clippy::too_many_arguments)]
     fn put_off(
         &self,
         store: &mut dyn Store,
@@ -689,7 +966,13 @@ impl Engine {
         beads: &[BeadId],
         called: bool,
         report: &mut JudgeReport,
+        trace: &mut Trace,
     ) -> Result<(), EngineError> {
+        if let JudgePermit::NothingToJudge(not_shown) | JudgePermit::NothingToCompare(not_shown) =
+            refused
+        {
+            trace.withheld.clone_from(not_shown);
+        }
         let now = self.clock.now().truncated_to_micros();
         let backoff = now.plus_millis(reading.judge.settings.retry_backoff_ms);
         let all =
@@ -760,11 +1043,15 @@ impl Engine {
             .find(|(_, next, _)| *next == WorkNext::Done)
             .or(settled.first())
             .map(|(_, _, problem)| *problem);
+        // A nomination's permit names no bead when its work is no longer
+        // the caller's: its lease ran out and another took the request.
+        if settled.is_empty() && reading.nominated.is_some() {
+            report.problem = Some("lease_lost");
+        }
         let work: Vec<WorkUpdate> = settled
             .into_iter()
-            .map(|(bead, next, problem)| WorkUpdate {
-                item: reading.item(bead),
-                next: if called {
+            .map(|(bead, next, problem)| {
+                let next = if called {
                     counted(
                         next,
                         reading.attempts(bead),
@@ -772,8 +1059,8 @@ impl Engine {
                     )
                 } else {
                     next
-                },
-                problem,
+                };
+                reading.settled(bead, next, problem)
             })
             .collect();
         store.settle_judgment(&JudgeSettle {
@@ -789,9 +1076,10 @@ impl Engine {
         reading: &Reading<'_>,
         ended: Ended<'_>,
     ) -> Result<JudgmentFinished, EngineError> {
+        let at = self.clock.now().truncated_to_micros();
         let finish = JudgmentFinish {
             call_id: ended.call_id,
-            workspace: &reading.batch.workspace,
+            workspace: reading.workspace,
             lease: reading.lease,
             result: ended.result,
             usage: ended.usage,
@@ -799,7 +1087,15 @@ impl Engine {
             settles: ended.settles,
             reader: &reading.judge.reader_ref,
             work: &ended.work,
-            at: self.clock.now().truncated_to_micros(),
+            at,
+            // Naming a pair asks for its check now, as a maintenance pass
+            // may for any check: its statement was stored before it was
+            // named. A longer wait the statement's check already has is
+            // kept by the store.
+            check_not_before: match reading.nominated {
+                Some(_) => at,
+                None => at.plus_millis(reading.judge.settings.check_after_ms),
+            },
         };
         // The store records the end of a call once, so a store that is
         // busy for a moment can be asked again.
@@ -872,6 +1168,14 @@ max_output_tokens = 2000
             ),
             ("max_window_bytes = 0", "judge.max_window_bytes"),
             ("window_ms = 0", "judge.window_ms"),
+            (
+                "check_after_ms = 31622400001",
+                "judge.check_after_ms must be 0 to 31622400000",
+            ),
+            (
+                "max_check_later_beads = 101",
+                "judge.max_check_later_beads must be 0 to 100",
+            ),
             (
                 "max_conflict_beads = 49",
                 "judge.max_conflict_beads must be 0 to 48",

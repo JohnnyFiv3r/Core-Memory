@@ -88,8 +88,9 @@ All tables are in the `core_memory` schema.
 | `pins` | The hash of each profile and chunker revision ever used. | Not erased. |
 | `erasures` | The journal of erasures: IDs, reason, actor, time, `seq`. | Kept. Replayed after a backup restore. |
 | `scope_destinations` | Where a scope's text may be sent: destination and whether it is granted or revoked. | Not erased. |
-| `outbound_calls` | One receipt for each model call: destination, binding, the chunk IDs sent and, for a judge's call, every bead shown, byte and token counts, `seq`. No text. | Kept. |
+| `outbound_calls` | One receipt for each model call: destination, binding, the chunk IDs sent and, for a judge's call, every bead shown, byte and token counts, when the lease its work was held under ends, the name of the header its ID was sent under if its binding names one, `seq`. No text. | Kept. |
 | `outbound_results` | How each call ended, and the tokens it used. | Kept. |
+| `call_resolutions` | What an operator found out about a call that never said how it ended: one of two findings, whose record says so, where that record is kept, who says so and when, `seq` (see [A call that never said how it ended](#a-call-that-never-said-how-it-ended)). No text. | Kept. It holds a call's ID and the operator's own reference. |
 | `chunk_reads` | What a model read in a chunk: a type of the vocabulary or why none, the reader that read it, `seq`. | Deleted. |
 | `chunk_read_spans` | Where a read found an entity, an action or an outcome: byte ranges of the chunk's text. | Deleted. |
 | `tool_outcomes` | What a model wrote about one tool call: a short action, a short outcome and a status, with the reader and the compressor that produced them, `seq`. | Deleted. |
@@ -100,7 +101,8 @@ All tables are in the `core_memory` schema.
 | `edges` | A relationship from one bead to another: its arrow and the arrow's type, the two IDs, `seq`. | Kept. They hold IDs. |
 | `pending_chains` | An arrow a judge gave that waits for its check: one that replaces or withdraws, or a contradiction. IDs only. | Deleted. |
 | `name_links` | Two names for one entity, each as a byte range of its own chunk, with the scope of each chunk's bead, `seq`. | Deleted, for a link with an erased bead. |
-| `work` | What is still owed: chunks and tool calls to be read, beads to be judged, arrows to be checked, chunks to be given a vector. IDs, attempts, when to try next and a problem code. No text. | Deleted. |
+| `nominations` | One row for each request to have the judge read a pair an operator named: the workspace, the operator's name for the request, the two bead IDs, the ID its read's receipt takes, `seq` (see [A pair an operator names](#a-pair-an-operator-names)). No text. | Kept. It holds two IDs and a name. |
+| `work` | What is still owed: chunks and tool calls to be read, beads to be judged, arrows to be checked, chunks to be given a vector, and the pair of a nomination while it is read. IDs, attempts, when to try next and a problem code. No text. | Deleted. |
 
 Text is kept in one place on purpose. Erasing a message deletes its
 `chunk_text` rows and every row derived from that text, in one transaction.
@@ -130,9 +132,9 @@ planner's statistics.
 
 Rows are immutable. Triggers refuse updates and deletes on `events`,
 `chunks`, `chunk_text`, `beads`, `pins`, `erasures`, `outbound_calls`,
-`outbound_results`, `chunk_reads`, `chunk_read_spans`, `tool_outcomes`,
-`judge_reads`, `verdicts`, `arrows`, `edges` and `name_links`, and refuse
-`TRUNCATE` on every table above. The one exception is an erase, and the
+`outbound_results`, `call_resolutions`, `chunk_reads`, `chunk_read_spans`,
+`tool_outcomes`, `judge_reads`, `verdicts`, `arrows`, `edges`, `name_links`
+and `nominations`, and refuse `TRUNCATE` on every table above. The one exception is an erase, and the
 triggers allow exactly what an erase does: an event or a bead goes from
 live to erased and keeps its engine-side columns; text, reads, spans and
 tool outcomes are deleted only for an event that was just erased; and a
@@ -145,7 +147,9 @@ The same tables refuse a new row about what was erased, whoever writes it:
 a read or a tool outcome only for an event that is live, and a verdict, an
 edge, a held arrow or a name link only for beads that are live and
 of the row's own workspace. An erase would not reach such a row again. A
-name link's ranges lie inside the text of their chunks.
+name link's ranges lie inside the text of their chunks. A nomination is
+taken only for two live beads of source content of its workspace, and a
+receipt says it read a pair only for a nomination and its two beads.
 
 The graph keeps its shape in the table too. An edge joins two beads of its
 own workspace and points at a bead of source content, and its arrow is one
@@ -294,6 +298,46 @@ the store to hold, the next sequence, and a hash of its own position.
 A checkpoint advances only with an `accepted` or `replay` outcome. A reader
 that restarts asks the engine for its checkpoint and resumes from there.
 
+### Reading a harness's transcript
+
+`core-memory-source-claude-code` reads the file Claude Code keeps of a
+session, and `core-memory capture claude-code` admits what it reads. It is a
+source like any other: it builds SourceEvents and offers them to the
+engine, and has no way into the store of its own.
+
+- **One record, one event.** An event is a function of its own record and
+  of nothing else: not the file's name, the line's place in it, or the
+  records around it. Its `external_id` is the record's own ID. The same
+  record read from a copy of the file, or read again after a crash, is a
+  replay.
+- **What was said, not what was done.** The person's prompts and the
+  assistant's words become events. What a tool returned is most of a
+  transcript and holds whatever was on the machine: file contents, command
+  output, at times a credential. None of it is copied into the store. The
+  model's thinking, a subagent's records and a compaction's summary are
+  left out as well: the first two are not what was said to the person, and
+  the third restates what is already stored.
+- **Strict about a format that is not a contract.** A record with a known
+  field of another type is unreadable, and one marked as the person's or
+  the assistant's in an unknown shape is counted as such. Neither is
+  guessed at. One row is given the benefit of the doubt: a prompt that
+  does not say who entered it is taken as typed, because earlier builds
+  say nothing, and leaving out what the person typed is the worse mistake.
+- **A position names a record, not its text.** The checkpoint's sequence
+  is the byte where the last stored statement's line ends, and its hash
+  covers that byte and that record's ID. A reading that starts there finds
+  the line that ends at the byte and checks it is that record. Nothing in
+  the hash is derived from what was said, so erasing a statement leaves
+  nothing of it in `checkpoints`.
+- **The position moves only with a stored statement.** Lines left out
+  after the last statement are read again next time, which costs little
+  and needs no write of its own.
+- **A file that does not hold its stored position is not read.** It is
+  another file under the same name, or was written over. Reading it from
+  its start would be safe, since each statement is known by its record,
+  but reading on from the position would store part of a session as the
+  whole, and the two cannot be told apart from inside.
+
 ## Erasing
 
 `core_memory.erase_event(event_id, reason, actor)` erases one whole message.
@@ -364,7 +408,7 @@ and so does `ORDER BY time_at, seq` with a limit. A host that filters on
 | Role | May |
 |---|---|
 | `core_memory_engine` | Read and write the data tables. It reads model consent and cannot give it. What it stored it cannot change or delete, with two exceptions: its queue (`work`), and an arrow that waits for its check (`pending_chains`), which it deletes once the check is stored. The engine's login role is a member. |
-| `core_memory_governor` | Execute the governance functions, which include giving and withdrawing model consent. Holds no table privileges. |
+| `core_memory_governor` | Execute the governance functions, which include giving and withdrawing model consent and saying what became of a call. Holds no table privileges. |
 
 Both are created by the first migration if they do not exist. Every table
 has row security enabled, with a policy for `core_memory_engine` only. A
@@ -422,6 +466,15 @@ shown from either end, so `links` never tells a reader that a bead it
 cannot read exists. The views name the arrows that end and dispute, as the engine's
 indexes do; a test checks them against the directory's flags, and the
 migration that changes the directory replaces the views.
+
+Migration 9 adds a fifth view of another kind, `call_outcomes`: not
+memory, but what became of each model call (see
+[A call that never said how it ended](#a-call-that-never-said-how-it-ended)).
+It too runs with the reader's rights, over `outbound_calls`,
+`outbound_results`, `call_resolutions`, `work` and `chunks`, and a role
+without a policy on one of those sees the view as if that table were
+empty. The engine's role is granted it, because the engine's own command
+reads it. A host grants it to roles of its own.
 
 The two roles belong to the database cluster, not to one database. A login
 that holds one of them holds it in every Core Memory database of the
@@ -527,8 +580,26 @@ each one it applies and refuses a database whose history differs.
 
 2.0.0 released migrations 1 and 2, 2.1.0 migration 3, 2.2.0 migration 4 and
 2.3.0 migration 5, and they no longer change. 2.4.0 and 2.5.0 added none,
-and 2.6.0 released migrations 6 and 7. 2.6.1 and 2.6.2 added none. A database
-created by a build from before 2.0.0 must be recreated, not migrated.
+and 2.6.0 released migrations 6 and 7. 2.6.1, 2.6.2 and 2.7.0 added none,
+2.8.0 released migration 8 and 2.9.0 migration 9. A database created by a
+build from before 2.0.0 must be recreated, not migrated.
+
+Migration 9 adds `call_resolutions`, the view `call_outcomes` and the
+governance function `resolve_call` (see
+[A call that never said how it ended](#a-call-that-never-said-how-it-ended)).
+It adds two columns to `outbound_calls`, `held_until` and
+`request_id_header`, both null on every receipt written before, with one
+check, which reads that table once, and one function that keeps the new
+table's rules. It rewrites no table. No view, function or other column a
+host already reads is changed.
+
+Migration 8 adds `nominations` and lets the queue and the receipts hold
+the read of a pair an operator names (see
+[A pair an operator names](#a-pair-an-operator-names)). It adds two
+functions that keep the table's rules, one trigger and one index on
+`outbound_calls`, and re-checks one constraint on `outbound_calls` and one
+on `work`, which reads each of those tables once. No table, view, column
+or function a host already reads is changed.
 
 Migration 7 lets a contradiction wait for its check. It changes the
 primary key and two checks of `pending_chains`, which now holds a row for
@@ -698,6 +769,15 @@ permitted, no receipt is written, and the work is set aside.
    may first renew its access token, which sends OpenAI's sign-in service
    no source text (see [Paying with a ChatGPT plan](#paying-with-a-chatgpt-plan)).
 
+   A binding may name a request header (`request_id_header`). Each call
+   made through it then carries its receipt's ID as that header's value:
+   beside the request, never in the prompt, and nothing else is added. It
+   is what lets a record kept outside the engine be matched to one permit
+   afterwards (see
+   [A call that never said how it ended](#a-call-that-never-said-how-it-ended)).
+   No header is sent unless a binding names one. The setting is no part of
+   a binding's revision: it changes nothing a model is asked.
+
    A request's instructions are the same for every call of a reader, a
    tool reader or a judge, and come first. The Anthropic adapter marks
    them for the provider's prompt cache. What a call reads from the cache
@@ -710,6 +790,23 @@ permitted, no receipt is written, and the work is set aside.
    read from and written to the cache (`cache_read_tokens`,
    `cache_write_tokens`), which are part of `input_tokens`. Caching changes
    nothing a model says, and is not part of a binding's revision.
+
+   A judge's read says as well where its list of memories can be cut so
+   that the start of it is kept: after every fourth bead of the window, as
+   far as the first new bead. The Anthropic adapter sends the list in
+   those pieces, the same text as before, and marks the last cut. While
+   [the window keeps its start](#a-judge-read), the next read usually
+   opens with the same pieces and reads them from the cache. Not always:
+   how a bead is written depends on what else is shown and on what has been
+   recorded since. A thread is named once two of its beads are shown, and a
+   bead may have been ended or joined to a group. The cache then serves no
+   further than the change. Everything after the last cut is sent at the
+   full price: the few beads that did not make up another four, the first
+   new bead and all that follows it, which for a statement that arrives
+   late can be most of the window. A read with fewer than four beads before
+   its first new one is not cut at all. A read with no other within five
+   minutes pays the quarter more for what it marked and gets nothing for it.
+   Other adapters send the list whole.
 3. **Validate** the reply against the closed shape above. The engine checks
    every reply itself. It asks the provider to hold the judge's and the
    tool reader's replies to their shape, and not the chunk reader's: held
@@ -809,18 +906,172 @@ out. That work is handed out again, and the call made again, but only
 until its attempts are spent. Then it is set aside as `attempts_spent`. No
 call is made more than `max_attempts` times for one item, whatever fails.
 `core-memory read status` shows the counts, one line for each kind of
-work: chunks, tool calls, beads to judge and arrows to read a second time.
+work: chunks, tool calls, beads to judge, arrows to check, pairs an
+operator named and chunks to be given a vector. A pair's work is never
+queued or set aside: its line counts the pairs being read now.
 
 `core-memory serve` runs the lanes beside the server for as long as it
 serves. `core-memory read run` runs them all at once and stops when no lane
 has anything due. A lane that finds nothing waits while others work, since
 reading a chunk can make its bead due to be judged.
 
+### A call that never said how it ended
+
+A receipt is committed before anything is sent, and how the call ended is
+written after. A worker that dies between the two leaves a receipt and no
+result. A transport can also say that it does not know (`in_doubt`): the
+connection broke after the request went out, or a reply stopped part way.
+Either way the text may have been sent. The engine does not send it again
+because of that alone, and what the call reserved stays counted against
+the day. What it cannot do by itself is find out what happened: only the
+other end knows.
+
+Migration 9 lets an operator who has found out say so, for one call, and
+lets anyone read the answer back by the call's ID. It makes no model call.
+
+**What identifies a call outside the engine.** A time, a bead's ID or the
+size of a request does not: two calls can share all three. The one thing
+that does is the call's own ID, and only if the call carried it. So a
+receipt keeps the name of the header its ID was sent under
+(`outbound_calls.request_id_header`), and it is null for a call that
+carried none, which includes every receipt written before version 9. A
+finding is taken only for a call that carried its ID. For any other, no
+record can be known to be of it, and it stays unresolved for good.
+
+| Transport | Can a record be matched to a call? |
+|---|---|
+| `openai`, `openai-compatible` | Yes, where the server or a gateway in front of it keeps a log of requests by a header the client sets. OpenAI documents that it logs `x-client-request-id` for its chat and embedding endpoints and that its support can find a request by it. It documents no way to look one up by program, so the evidence is its answer to a support request. A gateway or proxy of the operator's own that logs the header is evidence the operator holds directly. |
+| `anthropic` | Only through a gateway or proxy that logs a header of the request. Anthropic's API gives a request an ID of its own in the reply, which a caller that died never saw, and takes none from the client. Called directly, nothing identifies the call. |
+| `openai-chatgpt` | No. The header is refused for this provider: nothing documented keeps it, so nothing could be found by it. |
+
+**What an operator says.** `core_memory.resolve_call` is a governance
+function, and `core-memory call resolve` calls it. It takes the workspace
+and the call's ID, the purpose, binding revision, destination and attempt
+of the permit the evidence is about, and what was found:
+
+- a **finding**, one of two. `not_processed`: the model did not process
+  the request; it never arrived, or it was turned away before the model
+  ran. `processed`: the model processed the request, and the engine kept
+  no reply.
+- the **kind of evidence**, one of two: `provider_record`, the record of
+  whoever ran the model at the destination, or `gateway_record`, the
+  record of a gateway or proxy the request went through. Both are found
+  by the ID the call carried. There is no kind for a timeout, an expired
+  lease or an operator's belief, because none of them shows what the
+  other end did.
+- a **reference** to where that record is kept: the record's own ID, a
+  support ticket's, or a digest of a saved copy. One token of up to 128
+  letters, digits, `.`, `_`, `:` and `-`, so that no sentence fits in it.
+- the **actor** who says so.
+
+It answers with one word:
+
+| Answer | What it means |
+|---|---|
+| `resolved` | The finding is recorded. |
+| `unchanged` | The same finding, kind and reference are recorded already. Nothing was written, and whoever recorded it first stays its actor. An operator whose first answer was lost asks again and gets this. |
+| `conflicts` | Something else is recorded for the call. It stands. |
+| `unknown_call` | The workspace has no call with that ID. |
+| `not_this_call` | The receipt's purpose, binding revision, destination or attempt is not what was said. Evidence about a repair, a check or a call through another binding is not taken for this one. |
+| `outcome_known` | The call has a result that says what happened. Nothing is owed for it, whether or not it carried an ID. |
+| `no_request_id` | The call has not said how it ended, and it carried no ID. No record can be known to be of it, so no finding is taken, now or later. |
+| `in_flight` | The call carried its ID, has no result yet, and the lease its work was held under has not run out: it is being made. |
+
+The last three are asked in that order, so each means one thing. A call
+that said how it ended is never answered as one nobody can account for.
+`no_request_id` comes before `in_flight` because asking again later would
+not get a finding taken. It says what can be recorded from outside, and
+nothing of whether the call is over: a call with no result may still
+record its own, while its lease runs or after it, and is then answered
+`outcome_known`. `effective` says where an open call stands: `in_flight`
+while its worker may yet be heard from within its lease, `unresolved`
+once that has run out. A host that lets an owner set an open call aside
+reads `effective` for that, never this answer.
+
+The engine checks that the evidence is bound to the right permit and that
+the call's outcome is open. It cannot check what a provider's record
+says: that is the operator's statement, kept with who made it, when, of
+which kind and where the record is. A record that does not hold the
+request shows it did not arrive only as far as the record is complete.
+
+**What is read back.** The view `core_memory.call_outcomes` has one row
+for each call: its receipt, its `result` as the engine recorded it, the
+finding, and the outcome that follows from the two (`effective`).
+`core-memory call show` prints one call and `core-memory call open` the
+open ones.
+
+| `effective` | When |
+|---|---|
+| `accepted`, `rejected`, `refused`, `not_sent`, `failed` | The call's own result, where it says what happened. |
+| `not_processed`, `processed` | What was found, for a call with no result or one in doubt. |
+| `in_flight` | No result, and the lease has not run out. |
+| `unresolved` | No result, or one in doubt, and nothing found. |
+| `contradicted` | A result that arrived after the finding says otherwise. |
+
+A call is open while it is `in_flight`, `unresolved` or `contradicted`.
+The original is never overwritten: `result` and the token counts are what
+the engine recorded, a count the provider never gave is null and not
+zero, and a refused call whose usage is unknown is still `refused`, not
+an unanswered call.
+
+A call with a result that says what happened is closed, whatever the
+result. A check that was declined is one: `refused`, its token counts
+null, what it reserved still counted, and the check it was making set
+aside (`work_failed`). `core-memory call open` does not list it, and a
+finding for it is answered `outcome_known`. It is read by its ID with
+`core-memory call show`, or from the view, which holds every call. What
+is set aside is the queue's to put back, as before, and is no part of
+what became of the call.
+
+**A resolution is a statement about a call and changes nothing else.**
+The call's reservation stays counted against the day's budget, whatever
+was found: a request found not processed still spent its permit. No
+verdict, edge or read is written from a finding, no read is marked
+stored, no statement is ended, no held arrow is released, no work is
+settled, queued or retried, no grant is changed, and no call is permitted
+because of it. What the engine still owes for what the call was reading
+it owes as before, and the view counts it beside the call: `work_held`
+under a lease that is running, `work_lapsed` under one that ran out,
+`work_ready` waiting, `work_failed` set aside. A named pair whose read
+has been asked for again has no work left: its request has had its one
+read, and the two beads' own judging is separate.
+
+**A reply that arrives late is stored as ever.** A worker that was only
+slow still records how its call ended, and a judgment it brings is stored
+on the usual terms. `resolve_call` holds the workspace, as the write of a
+result does, so a late result is written either before the function
+reads, and the answer is `outcome_known`, or after it has committed.
+After a finding the result is weighed against it. An `accepted` or
+`rejected` reply from a request found not processed, or a request found
+processed that was `not_sent` or `failed`, is `contradicted`: both rows
+stay, the call counts as open, and nothing settles it, since a second
+finding is `unchanged` or `conflicts`. `refused` goes with either
+finding, because a model that declined processed the request and a
+request that did not fit was not. A late `in_doubt` leaves what was
+found.
+
+A lease is set by the engine's clock and judged by the database's, when
+the statement that reads the view began. If the engine's clock runs
+behind, a call can look lapsed a little early. A lease is at least twice
+the call's timeout and ten seconds, and a finish that comes after a
+finding is still written and weighed as above.
+
+`call_resolutions` holds a call's ID, two words from fixed sets, the
+operator's reference and actor, and a time. It holds nothing of what was
+sent and nothing a model or a provider wrote, so an erase does not reach
+it and it reopens nothing an erase removed. Its rows are never changed or
+deleted, and the table itself refuses a row for a call that carried no
+ID, has a result that says what happened, or belongs to another
+workspace, whoever writes it. The engine's role reads it and cannot write
+it. The reference and the actor are kept out of the planner's statistics.
+
 ### What is never written down
 
 The queue, the receipts, the results and the logs hold IDs, counts and
 problem codes. They hold no source text and nothing a model or a provider
-said: a provider's error message can quote the request. What a model wrote
+said: a provider's error message can quote the request. What an operator
+found out about a call is two words from fixed sets and a reference of
+one token. What a model wrote
 about a tool call is in `tool_outcomes` and nowhere else. Of what a judge
 wrote, nothing is kept as text at all: a verdict is one of a fixed set of
 words, an arrow is a key of a fixed directory, and a name is a range of a
@@ -1102,18 +1353,21 @@ reply comes at last.
 **What it is shown beside them.** The window is chosen inside the permit,
 under the workspace's lock, by time and by what the sources name: the live
 beads of source content whose time lies between the new beads, and those
-before the earliest or after the latest, nearest first, up to
-`max_window_beads` beads (48) and `max_window_bytes` of content. How many
-are shown is the only limit on how long ago they were: a memory written
+before the earliest or after the latest, nearest first. The window holds
+`max_window_beads` beads (48), up to a third more where it keeps its start
+(below), and at most `max_window_bytes` of content: it ends at the first
+bead that would pass either its length or the bytes. Those two are the only
+limits on how long ago a bead chosen by time was written: a memory written
 months before is shown when nothing lies between. `window_ms` sets a limit
-in time as well, for a host that wants one.
+in time as well, before and after, for a host that wants one. It holds the
+beads chosen by time, not those of open disputes or of named events.
 
 The window had such a limit, of seven days, until engine version 2.6. A
 stream busy enough to fill the window within seven days never met it. A
 slower one lost what a judge most needs to be shown: in a conversation
 taken up once a week, no memory of one week stood beside the next, so no
 plan was ever read with what became of it. The store reads no further than
-fifty beads for each bead the window may hold, nearest first, to find the
+fifty beads for each of `max_window_beads`, nearest first, to find the
 ones it may show. Where they may be shown the first few are enough, and
 the read stops there. Where most may not, as with tool calls no model has
 read or the beads of a paused scope, the window comes up short and the
@@ -1122,10 +1376,18 @@ open disputes come before them, most recent first, up to
 `max_conflict_beads`. Between the two come the beads of the events a new
 bead's source names in its own scope, as what it is a revision of
 (`revision_of`), replies to (`reply_to`) or belongs under (`parent`),
-however far apart in time they are: the latest revision of each first, in
-the order of its chunks, up to four for each new bead. The source said the
-two are related, so the judge is shown them; how they relate is still the
-judge's to say. A source that names an event this way is how a document
+however far apart in time they are, up to four for each new bead. Each
+event named is given a bead before any is given a second: an earlier
+version of many chunks does not take the places of the message its source
+says the new one answers or belongs under. Through engine version 2.6.2 it
+did, and a note written in a session, sent with the turn that wrote it as
+its `parent`, was read beside its own earlier versions and never beside
+that turn. What is left over goes first to what the bead replies to and
+belongs under, since a version its source replaced is shown as no longer
+current and a judge ends nothing there. Of one event the latest revision
+comes first, in the order of its chunks. The source said the two are
+related, so the judge is shown them; how they relate is still the judge's
+to say. A source that names an event this way is how a document
 that was replaced, such as a report attached again under the same name,
 meets its earlier version once they are hours apart. That the earlier
 version is replaced no longer waits for the judge: the source said it, and
@@ -1136,6 +1398,29 @@ the two arrived first. So is a bead this judge has already read with every
 new bead: that happens when beads stored before there was a judge are
 queued after later ones were read beside them. A pair the limits kept out
 of every window was never shown, and nothing is recorded for it.
+
+A window keeps its start. One of exactly 48 beads would open with a
+different bead at every read, and no read would send what the read before
+it sent. So where no bead that may be shown stands after the first new one,
+in time and then in order of arrival, the window reaches back to the bead
+that the judge's last read opened with, passing over those of disputes and
+named events, which are shown wherever they lie. To do so it holds more
+than `max_window_beads`: a third more at most, 64. Where that bead has no
+room, or may no longer be shown, the window starts again at
+`max_window_beads`. Whatever a window of `max_window_beads` would hold is
+shown at every read, as it was. What is new is that many reads open with
+the text the read before them opened with, which a provider that keeps what
+it was sent [can charge less for](#the-four-steps-of-a-call), though not
+every such read does. `max_window_bytes` is never passed: where the bytes
+do not reach back to that bead, the window holds the nearest that fit. The
+read a window runs on from is looked for among the workspace's last eight
+judge reads. A statement that arrives late, written before beads already
+judged, has none, however much later those were written and whether or not
+`window_ms` leaves them out: its window is the nearest on both sides of it.
+Finding that no such bead stands after it reads no further than the window's
+own search does, fifty beads for each of `max_window_beads`. Where more
+than that stand after the first new one, as when that many are queued to be
+judged, the window does not grow.
 
 Each bead is decided on its own: it is shown only while its scope is active
 and has granted the judge's destination. The permit locks the workspace,
@@ -1279,8 +1564,8 @@ be said together, or if what it says would break a rule of the store:
   replaces and withdraws, or statements end each other in a circle;
 - its `same-memory` answers would make two recorded groups one, join
   two beads of which it says it cannot tell, name two beads of
-  different events that were written more than a day apart, or join through
-  others two such that are in no recorded group;
+  different events that were written more than a day apart, or join two
+  such through others, unless one recorded group already holds both;
 - a name link joins beads that were not compared, or a tool call, which
   has no text to copy a name from.
 
@@ -1326,22 +1611,24 @@ judge made one memory of three messages about a knee over six days, where
 the last ends the first. On conversations no one here had read, a judge
 made one memory of statements from several conversations, weeks apart,
 and two different matters with them. So the instructions now say "at one
-sitting" (rubric revision 11), and the validator holds a reply to it
+sitting" (rubric revision 14), and the validator holds a reply to it
 (judge validator revision 9): `same-memory` between two beads written
 more than a day apart is refused, and the repair is told to give the
 arrow instead. So is a reply that would make one memory of two such
-without naming them together, by joining them through others, where
-neither is in a recorded group: a reply that also joins a recorded group is
-held to this as any other. Chunks of one event are one memory whatever
-their times.
+without naming them together, by joining them through others. A group
+already recorded is no exception: a bead joins it only within a day of
+every member of it the read was shown. Chunks of one event are one memory
+whatever their times.
 
 A day is a wide margin and meant as one. In every store measured, the
 longest pause between one member of a group and the next was under an
 hour or over a day, with none between. A group already recorded keeps its
-members, and is joined by a `same-memory` answer between two beads
-written within a day of each other. So a group that grows over several
-reads may come to span more than a day, and a bead that joins it is one
-memory with every member shown, however old.
+members, whatever an earlier read made of them: nothing stored is
+rewritten, and two beads one group already holds are not held to the day.
+A reply is held for what it adds. So three statements a day and a half
+from end to end are not one memory, whether one read took all three or a
+later read took the last of them. A member of a group that lies further
+back than the read was shown cannot be measured against.
 
 A name is looked for in its bead's text as a reader's quote is in a
 chunk's, loosely and by the same rules (judge validator revision 4), and
@@ -1390,7 +1677,7 @@ verdict is kept and noted: `not_current`, or `chain_taken`.
 
 An arrow that ends currency changes what a reader takes as current, so it
 is not written by the read that gives it. It is held, its verdict is noted
-`awaits_second_read`, and a check is made. A contradiction is held the same
+`awaits_second_read`, and a check is owed. A contradiction is held the same
 way. It ends nothing, but it is shown first to every later read while both
 statements are current, an answer reports it, and an edge is never deleted:
 one that should not have been written stays for good.
@@ -1405,6 +1692,81 @@ has to answer for each: `stands`, `replaced`, `withdrawn`, `disputed` or
 memories an arrow is held for. Its instructions are its own, and about a
 third as long as a read's.
 
+**When a check is made.** Not at once. The read that holds an arrow has
+seen the statement and what came before it. Whether the statement ended
+anything is often settled by what is said next: the change is confirmed,
+explained, or quietly contradicted by someone who goes on as if nothing
+had changed. So a check waits, a day by default (`check_after_ms`), and is
+shown, beside the beads the arrows are about and those between, up to
+twenty-four beads that follow the statement in time
+(`max_check_later_beads`), nearest first. `window_ms` limits what a first
+read is shown and not these. A check is rare, so it can be shown a good
+deal. Each of those is decided on its own, as a bead between is. The check
+answers for them as for any bead it is shown, and nothing comes of that
+answer: only a held arrow is settled by a check. A statement has one check
+for all its arrows, so where one is added to a statement that waits, the
+check is put off until the new one has waited too.
+
+Until its check, a held arrow ends nothing. The earlier bead is current,
+and the verdict noted `awaits_second_read` is what tells a reader of the
+store that a change has been proposed. An answer to recall says so too:
+the earlier bead lists the arrow and the later bead as `proposed`, and the
+later bead is in the answer as a bead one step away, as it would be along
+a written arrow. So a correction is in front of the caller from the moment
+its first read is made, marked as not yet confirmed, and no arrow is
+given for it, since none is written. A maintenance pass that has decided it is time,
+a host's own or an operator's, does not wait for the clock:
+`core-memory read checks` makes every waiting check due, in one workspace
+or in all, and the judge then makes them. A check that was put off, by a
+day's budget or a plan's limit, or that failed and waits to be tried again
+is left to its own time. The engine needs no
+host for any of this: with nothing else asking, each check is made when
+its wait is over. `check_after_ms = 0` makes each check as soon as its
+arrow is held, which is what the engine did before.
+
+Deciding later is slower and safer. An ending is never undone, and the
+one read that sees a statement arrive is the worst placed to know what
+became of the matter.
+
+**What a judge ends.** A judge is told to end a memory only with a
+statement that memory can no longer be true beside: a different value for
+the same fact, the very decision reversed or given up, the very problem
+reported over. That is the
+question both reads are asked since rubric revision 11: whether what the
+earlier memory states can still be true, as it stands, now that the new
+one has been said. Until then both were asked what a reader should now go
+by, and the newest news on a matter is always that. On a conversation no
+one had read, a judge took a report of progress for the end of the
+conditions it bore on, and its check agreed. Good news, a step
+taken or a milestone reached makes an end likely and does not say it: the
+trouble may be there still, and a plan that is going well is still the
+plan. Such news takes the arrow for what it reports, and the earlier
+memory stays current beside it, where a reader sees for themselves how far
+things have moved. Where careful readers could disagree whether an earlier
+memory is over, it stands. The cost is on the other side: a judge will
+leave some memories current that a bolder one would have ended. An ending
+is never undone, and a memory left standing can still be ended by a later
+statement that says so. None of this holds for a source's own revision,
+which ends the earlier version whatever the two say
+([What a source revised](#what-a-source-revised)).
+
+An ending is not reasoned out either (rubric revision 12). The later
+memory has to speak of the very thing the earlier one states, by name or
+by pointing back at it in few words, and say what has become of it.
+Revision 11 was not enough for this, on the host's judge that had shown
+the fault or on ours. Someone who had twice said they were still looking
+for premises was later asked what they liked about running the business,
+and answered. The host's judge and its check took the earlier statements
+as replaced, and reasonably: the two cannot both be true. Replayed on
+Claude Opus 5.5 from the host's record, under revision 11 the check still
+did so, though the first read no longer proposed it. But nobody had said
+how the looking came out. The answer took a state of affairs for granted,
+and the end of the search was the judge's own conclusion. Where a judge gets
+from a memory to the end of another only by reasoning to something the
+memory does not mention, nothing is ended. The two are related for what
+was said, or put in dispute if they cannot both hold, and both stay
+current.
+
 Until rubric revision 8 the second read was a first read made again on
 those beads: asked what the new memory is related to. A judge then gave
 the relationship that stood out, such as what the message between the two
@@ -1417,9 +1779,11 @@ reply with no answer for a memory is rejected and asked again.
 A change of mind is often said in words that only the message between the
 two explains: "OK, you've convinced me" replaces nothing that can be read
 from the two statements alone. So a check is shown what lay between them.
-What the first read showed from before the earliest of those beads or
-after the latest is not shown again. It is a check of those arrows, not a
-read of the window: shown the whole window, a judge gave an arrow that
+What the first read showed from before the earliest of those beads is not
+shown again. What followed the statement is, whether or not the first
+read saw it, as said under "When a check is made". It is a check of those
+arrows, not a read of the window: shown the whole window, a judge gave an
+arrow that
 needs no context less often than when shown the two statements, and read
 the open disputes of the workspace again with every arrow.
 
@@ -1442,6 +1806,12 @@ ends or disputes, of which no arrow was held, stays as it was. One check
 settles every arrow its statement waits with, the one that would end beads
 and its contradictions, and `pending_chains` holds a row for each of the
 two kinds.
+
+A check settles what it was asked about. An arrow held for a statement
+whose check is already under way makes that check owed again: the judge
+that is reading was not shown the bead the new arrow is about, so its
+reply settles nothing, and the next check is shown every arrow the
+statement waits with.
 
 A check stores a verdict for each bead it was shown beside the source: the
 arrow its answer names, `unsure`, or `none`. **At a second read, `none` is
@@ -1518,6 +1888,134 @@ Finding pairs across the whole store, ranking them and judging them is a
 host's work: memoriesQL does it over the tables it reads, with judges and
 tables of its own. The engine keeps nothing for it but what any host may
 read: every verdict, a no included, with the pair's columns.
+
+### A pair an operator names
+
+Two statements far apart, with other talk between, never stand in one
+window, so the judge is never asked how they relate. The engine does not
+go looking for such pairs: its code picks no pair, and a score is never
+evidence. An operator who knows of one can name it:
+
+```bash
+core-memory read pair --workspace demo --request review-1 <bead> <other>
+```
+
+The judge reads `<bead>` as the new memory beside `<other>` and no other
+bead. In code this is `Engine::judge_pair`. It is an operator's command,
+as queueing and retrying are, and is not served over HTTP. A host that
+finds candidate pairs by a search of its own is the one that proposed
+them; the engine records that an operator asked, and what the judge said.
+
+**What is the judge's, as in every read.** The binding, the instructions,
+what a reply must hold, the one repair of a rejected reply, and how a
+reply is stored. The caller gives two IDs and a name: no text, no verdict,
+no model and no instructions. The pair gets a verdict whatever the judge
+said, and `unsure` is stored as `unsure`.
+
+**What is checked before anything is sent.** The permit of every judge's
+call: each of the two beads is shown only while its scope is active and
+allows the judge's destination, the day's budget is checked, and the
+receipt is committed first. Both beads are shown or nothing is sent. The
+repair and the check are permitted the same way, each on its own.
+
+**One request, one read.** A request has a name its operator chose, and
+`nominations` keeps the name with its two beads and the ID its read's
+receipt will take. A receipt has one ID, so the pair cannot be sent twice
+under one request, whoever asks and whatever became of the first call.
+Asked again, a request makes no call for the pair and is answered from
+what is stored. The same name with other beads is refused. A call whose
+end was never recorded may have been sent: the request stays `in_doubt`
+and is not read again. Sending those two beads once more is a new
+decision, and takes a new name. That is a new read with a check of its
+own: what an earlier request was given, its check included, stays that
+request's answer, and an earlier request makes no call for a later one.
+
+**A lease of its own.** The pair's work is a `work` row of kind
+`pair_read`, written already held by the worker that asked. No queue
+worker is handed it, and its settlement names its lease, as every
+judge's does: a worker whose lease ran out stores nothing. It counts as
+the one judge that reads in a workspace at a time, so a request made while
+a judge reads is told `judge_busy` and stores nothing, and the queue's
+judge waits while a pair is read. No other queued work is taken. The row
+is deleted when the read ends, however it ends. One whose worker never
+made the read is taken up when the request is asked again, or deleted
+then if the request can no longer be read.
+
+**What it would end waits for its check, always.** An arrow that ends a
+bead, and a contradiction, are held for the check described under
+[What a read stores](#what-a-read-stores), whatever `second_read` is set
+to. A pair from far apart is read without what lay between and without
+the open disputes of the workspace, so nothing it would change is changed
+on one read. The check is the judge's ordinary work. The command makes it
+at once when its turn has come; otherwise a queue worker makes it, and
+the request asked again gives it its turn while it is still owed. It does
+not wait for `check_after_ms`: naming a pair asks for its check now, as a
+maintenance pass may for any check, and the statement was stored before
+it was named. A longer wait the statement's check already has, for an
+arrow of the judge's own reads or after a failed call, is kept, since a
+statement has one check. Like any check it is shown the beads that
+followed the statement, each decided on its own. A check
+that says the earlier statement stands, or cannot tell, writes nothing,
+and the earlier statement stays current. An ending that is confirmed is
+one edge, under the check's own call.
+
+**What is decided again when the reply is stored.** That both beads are
+live, that the scope of each is active, and that the worker still holds
+the lease. If not, nothing of the reply is stored and the request says
+`not_stored`; the receipt and what the call used are kept. Consent is
+decided at each send, as for every model call: a reply to text that was
+sent with consent is stored while the scope is active. A scope that takes
+its consent back before the check has its check put off, and the arrow
+stays held.
+
+**What it leaves as it was.** Earlier verdicts, edges and receipts: a
+read only adds rows. Every other bead's queued work. The bead's own read
+against its window, if it is still owed one: a pair read does not count
+as that. The engine holds no verdict of a user's own, so a host that
+keeps one decides which it shows.
+
+**The answer** is one line: the request, where its read stands (`refused`,
+`not_read`, `reading`, `in_doubt`, `judged`, `not_stored`, `failed`),
+whether that is final, why nothing was sent this time if nothing was, the
+calls of its read and of the check that settled it with what each was
+counted as and used, the verdicts given of the pair, where the check
+stands, and the edges and name links those calls wrote. Verdicts and edges
+are the records an export writes for them, under the same keys. A check
+that was tried and settled nothing is not among the calls: it has a
+receipt of its own, as every call has, and the run that made it names it
+under `sent`. The command exits 0 once the pair is
+judged, 75 when nothing was sent and the same command may do it later, 3
+when the workspace or a bead is unknown, and 1 otherwise.
+
+| Nothing was sent because | `problem` |
+|---|---|
+| No `[judge]` is configured (the command says so as an error, and prints no line) | `no_judge` |
+| The request's name is not one | `bad_request_id` |
+| Both IDs are one bead | `same_bead` |
+| The workspace is not there | `unknown_workspace` |
+| A bead is not one of this workspace | `unknown_bead` |
+| A bead is a group, which holds no text | `not_source_content` |
+| A bead was erased | `bead_erased` |
+| The name was given to two other beads | `request_reused` |
+| A judge is reading in the workspace | `judge_busy` |
+| A bead's scope has not granted the destination | `no_consent` |
+| A bead's scope is paused or revoked | `scope_not_active` |
+| A bead is a tool call no model has read yet | `nothing_to_show` |
+| The day's budget is spent | `over_budget` |
+| The lease ran out before the call | `lease_lost` |
+
+The reasons down to `judge_busy` are found before the request is written
+down, and a request refused for one of them writes nothing. The rest are
+found by the permit, after it: the request is kept, with no receipt, and
+is decided afresh when it is asked again.
+
+A nominated read's verdicts are rows of `verdicts` like any other, of a
+first read, and its edges are rows of `edges`: an export gives them as
+`verdict` and `edge` records under the read's call, and nothing a host
+reads changes shape. Erasing either bead deletes the verdicts, as for any
+pair, and leaves the nomination, which holds two IDs and a name. The
+request then no longer says whether a check was owed (`erased`); an edge
+that was written stays in the store.
 
 ## Records and export
 
@@ -1746,16 +2244,61 @@ can be made again from the text.
 ### What is current
 
 A match that a `repl` or `withdraws` arrow points at is no longer current,
-and neither is one whose source has sent a later version of its event.
-Unless the caller asks for such matches, it is not returned, and the
-current end of its chain is returned in its place, marked as the successor
-of the match. A chain never branches, so it has one end. A step of it is a
-judge's arrow or a source's revision, and one chain may hold both. When
-that end was erased, or is in a scope the caller may not read, nothing is
-returned in the match's place: what an erased statement replaced does not
-become current again. Asked for, an ended match is returned marked
-`current: false`, with the bead that ended it when the caller may read
-that bead, and `revised: true` when its source replaced it.
+and neither is one whose source has sent a later version of its event. The
+two are answered differently, because they are said on different
+authority.
+
+A match whose source replaced it is not returned unless the caller asks
+for such matches, and the current end of its chain is returned in its
+place, marked as the successor of the match. The source said the earlier
+version is over, in the event's own fields, and no reading is involved.
+
+A match a judge's arrow ended is returned where it ranks, marked
+`current: false`, with the bead whose arrow ended it and that arrow
+(`ended_by`, `ended_with`) when the caller may read that bead. The current
+end of its chain follows it, marked as its successor.
+[What a judge's arrow is worth](#what-a-judges-arrow-is-worth) says why.
+A match that both hold of goes by its source: it gives its place away, and
+asked for, it comes marked with both.
+
+A chain never branches, so it has one end. A step of it is a judge's arrow
+or a source's revision, and one chain may hold both. When that end was
+erased, or is in a scope the caller may not read, nothing is returned for
+it: what an erased statement replaced does not become current again.
+Asked for with `include_ended`, a match its source replaced is returned
+marked `current: false` and `revised: true`, with the bead that stands in
+its place when the caller may read that bead.
+
+### What a judge's arrow is worth
+
+An arrow is a judge's reading of two statements, made when the later one
+was stored. The judge has the two texts and what lay near them. It does
+not have the question a caller will ask, and that can decide what the two
+are to each other: two priorities pull apart only when the options in
+front of someone force a choice between them, and a correction of one
+part of a statement leaves the rest of it standing for every question
+about the rest. A check by a second read lowers how often a reading is
+wrong. It cannot give the judge the question.
+
+So the engine acts on a source's statement and reports a judge's. In an
+answer:
+
+- an arrow adds: the bead it leads to, and the arrow;
+- an arrow takes no match out, and gives no match's place to another:
+  every match an answer would hold with no judge, it holds with one;
+- what a judge ended says so, by which bead and with which arrow, and its
+  text is there beside the text of what the judge said replaced it.
+
+Whoever answers from recall has the question, and decides with it.
+Through 2.9 a match a judge ended was left out of an answer unless the
+caller asked for it. A caller then had only the later statement and the
+judge's word, and a wrong ending could not be seen from the answer.
+
+The engine's own bookkeeping still goes by the arrows as written, because
+it has to settle on one account to stay consistent: `current` in an
+answer and in `bead_state`, a chain's one end, which disputes are open,
+and what a later judge is shown as no longer current. None of that
+removes text from an answer.
 
 A bead is `disputed` while a `!contradicts` arrow joins it to another bead
 and both are current. A contradiction ends neither.
@@ -1861,17 +2404,22 @@ seconds; the engine answers `busy` while a migration runs.
 ### Places in an answer
 
 A recall reads each search 2,000 matches deep, and fills the first `limit`
-places from them. A match that is no longer current takes no place unless
-the caller asked for such matches. What now stands in its place takes it,
-and where that is already in the answer, or is gone, the place goes to the
-next match. So an object with many replaced versions, or a statement
-replaced many times, takes one place and not the whole answer: three
-hundred versions of one record that all match better than anything else
-leave nine places of ten to other things.
+places from them. A match its source replaced takes no place unless the
+caller asked for such matches. What now stands in its place takes it, and
+where that is already in the answer, or is gone, the place goes to the
+next match. So an object with many replaced versions takes one place and
+not the whole answer: three hundred versions of one record that all match
+better than anything else leave nine places of ten to other things.
 
-Asked for with `include_ended`, a match that is no longer current takes a
-place as any other, the matches are the first `limit`, and what stands in
-the place of each follows it.
+A match a judge ended takes its own place, and the end of its chain
+follows it and takes none. An answer of `limit` places may so hold up to
+`limit` beads more, one for each match. A statement a judge read as
+replaced several times over takes a place for each of its statements that
+matches, as it would with no judge.
+
+Asked for with `include_ended`, a match its source replaced takes a place
+as any other, the matches are the first `limit`, and what stands in the
+place of each follows it.
 
 Each bead of a chain is read once in making an answer, however many
 matches lead through it. A match on the oldest version of a record with
@@ -1881,8 +2429,8 @@ force, which took under a second.
 Whether a bead is current, and whether it is disputed, is said whatever
 scope the bead that ended or disputes it belongs to: an answer that left
 it out would present a statement as current when the judge said it is not.
-That other bead, its ID and the arrow are shown only to a caller that may
-recall from its scope.
+That other bead, its ID and the arrow, `ended_with` included, are shown
+only to a caller that may recall from its scope.
 
 ### Following arrows
 
@@ -1899,16 +2447,20 @@ answer.
   its other side and no further. Nearness is not completed through it.
 - A bead in a scope the caller may not read is neither returned nor passed
   through, and no arrow to it is shown.
-- A match left out because it was ended is not brought back this way, and
-  nothing is reached through it.
+- A match left out because its source replaced it is not brought back
+  this way, and nothing is reached through it. A match a judge ended is in
+  the answer, and arrows are followed from it as from any match.
 
 ### What an answer holds
 
 Each bead comes with its kind, its event's ID and key, who the source said
 produced the event, its time, how it came into the answer (`match`,
 `successor` or `linked`), for a match which search found it and how near
-it is, whether it is current and disputed, the type the latest read of its
-chunk gave, and its text verbatim, chunk by chunk: one chunk for a
+it is, whether it is current and disputed, what ended it and whether a
+judge's arrow or its source did, what waits for its check (`proposed`: an
+ending or a dispute a first read gave and no check has confirmed, with the
+later bead it came from), the type the latest read of its chunk gave, and
+its text verbatim, chunk by chunk: one chunk for a
 message's bead, every chunk of a tool call. Nothing a model wrote stands in
 for the text. An answer carries
 at most 1 MiB of text, given to the beads in the answer's order; a bead
@@ -1965,6 +2517,40 @@ once instead, so the cost follows the chunks named and not the store or the
 number of words asked for. A chunk holds a word in the one reading exactly
 when it does in the other.
 
+A recall or a search may also be kept to what some sources sent, or to
+everything but what some sent. A source is named by the `source_ns` of its
+events, whole and as written; a request names up to 32, in one list or the
+other and never both. A store often holds sources of different standing
+side by side: the notes an assistant chose to keep, beside the sessions
+they were written in. A caller that wants the notes has to have them
+searched alone, for the reason a reader of part of a scope does: a search
+of everything ranks and counts the sessions too, and cuts the answer
+before the notes could be picked out of it. So this confinement also comes
+first. What matches, each word's weight, the count, the cut and the
+comparison of vectors are made from what the sources named sent, and
+nothing of another source is matched, weighed or counted. With chunks
+named too, a chunk is searched when both allow it. A name that no event
+carries finds nothing and is not said to be unknown.
+
+It confines the search and nothing after it. What became of a statement is
+a fact about the store and not about a source: a note that a judge read a
+later message as replacing comes with the message after it, a version its
+source replaced gives way to the version in force, and an arrow is
+followed from a match to what any source sent. An answer kept to one
+source's own statements would return the note without what was said of it
+since, and that would be the engine saying less than it knows.
+
+An event's source is a column of `events`, so this needs no table, index or
+migration: each chunk considered is taken to its event by the two primary
+keys. The words are still looked up in the index of the whole store, so
+the cost follows what holds the words there and not how much the sources
+named sent: a search kept to a small source costs about what the search of
+everything does, and one that keeps most of a store costs up to about
+twice that, where measured on 100,000 chunks. A column of the source on
+the chunk's own row would take the lookup away. That is a migration, and
+it waits for a store on which the lookup is what a search waits for. An
+erased event keeps no source name, and is searched by nothing.
+
 It is the engine process that searches, not a function in the database.
 The search by meaning needs the query's vector, which only the engine can
 ask its embedder for. The search by the words needs the index, and
@@ -2009,7 +2595,7 @@ there is anything to compare it with.
 
 ```
 core-memory-contract -> core-memory-chunker -> core-memory-core
-    -> core-memory-store-postgres / core-memory-source-jsonl / core-memory-model-*
+    -> core-memory-store-postgres / core-memory-source-* / core-memory-model-*
     -> core-memory-sidecar, core-memory (facade)
 ```
 

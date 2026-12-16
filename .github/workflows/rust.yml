@@ -76,6 +76,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features --locked
+      # A role belongs to the server and not to a database, so one a test
+      # forgets outlives the database the test dropped. The migrated
+      # templates (`cm_template_`) are kept on purpose.
+      - name: nothing a test made is left on the server
+        run: |
+          left=$(docker exec "${{ job.services.postgres.id }}" psql -U postgres -At -c \
+            "SELECT 'role ' || rolname FROM pg_roles WHERE rolname LIKE 'cm\_t\_%'
+             UNION ALL
+             SELECT 'database ' || datname FROM pg_database WHERE datname LIKE 'cm\_test\_%'")
+          echo "$left"
+          test -z "$left"
 
   msrv:
     name: msrv (1.89)

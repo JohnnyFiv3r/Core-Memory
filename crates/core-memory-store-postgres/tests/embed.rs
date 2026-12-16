@@ -22,7 +22,7 @@ use core_memory_core::store::{
 };
 use core_memory_core::{
     Clock, EmbedTransport, MeaningLeg, QuestionVector, RecallQuery, ScopeGrants, Search,
-    SearchQuery,
+    SearchQuery, Sources,
 };
 use core_memory_store_postgres::testing::unique_name;
 use core_memory_store_postgres::{ConnectConfig, PostgresStore, QueuedReads, Reread};
@@ -164,6 +164,8 @@ fn request(query: &str) -> RecallRequest {
         include_ended: false,
         matching: None,
         search: None,
+        sources: None,
+        except_sources: None,
     }
 }
 
@@ -547,6 +549,8 @@ fn a_vector_is_stored_once_and_only_for_a_chunk_its_receipt_names() {
             },
             budget: None,
             at: now,
+            lease: now.plus_millis(60_000),
+            request_id_header: None,
         };
         match store.permit(&request).unwrap() {
             Permit::Granted { call_id, .. } => call_id,
@@ -632,6 +636,8 @@ fn a_vector_is_stored_once_and_only_for_a_chunk_its_receipt_names() {
         },
         budget: None,
         at: now,
+        lease: now.plus_millis(60_000),
+        request_id_header: None,
     };
     let Permit::Granted { call_id, .. } = w.store.permit(&request).unwrap() else {
         panic!("not permitted")
@@ -774,6 +780,8 @@ fn every_embedding_call_waits_for_a_migration_holding_nothing_else() {
         },
         budget: None,
         at: now,
+        lease: now.plus_millis(60_000),
+        request_id_header: None,
     };
     let Permit::Granted { call_id, .. } = store.permit(&request).unwrap() else {
         panic!("not permitted")
@@ -799,6 +807,7 @@ fn every_embedding_call_waits_for_a_migration_holding_nothing_else() {
         store.meaning_ready(
             &ScopeGrants::All,
             None,
+            &Sources::All,
             DESTINATION,
             &embedder.embedder_ref.binding_rev,
         )
@@ -823,6 +832,7 @@ fn without_the_vector_type_vectors_are_stored_and_recall_answers_from_the_words(
             .meaning_ready(
                 &ScopeGrants::All,
                 None,
+                &Sources::All,
                 DESTINATION,
                 &w.engine.embedder().unwrap().embedder_ref.binding_rev
             )
@@ -1245,6 +1255,8 @@ fn a_search_by_meaning_gives_ids_with_their_distances() {
             depth: Some(2),
             search,
             chunks: None,
+            sources: None,
+            except_sources: None,
         };
         let query = SearchQuery::from_request(&request, &ScopeGrants::All).unwrap();
         w.engine
@@ -1352,6 +1364,8 @@ fn fewer_matches_are_the_first_of_more_and_a_search_gives_them_in_the_same_order
             depth: Some(depth),
             search: None,
             chunks: None,
+            sources: None,
+            except_sources: None,
         };
         let query = SearchQuery::from_request(&request, &ScopeGrants::All).unwrap();
         let found = w
@@ -1388,6 +1402,8 @@ fn a_search_confined_to_chunks_compares_their_vectors_alone() {
             depth: None,
             search,
             chunks: Some(chunks.to_vec()),
+            sources: None,
+            except_sources: None,
         };
         let query = SearchQuery::from_request(&request, &ScopeGrants::All).unwrap();
         w.engine
@@ -1409,6 +1425,8 @@ fn a_search_confined_to_chunks_compares_their_vectors_alone() {
                     depth: None,
                     search: Some(RecallSearch::Meaning),
                     chunks: None,
+                    sources: None,
+                    except_sources: None,
                 },
                 &ScopeGrants::All,
             )
@@ -1462,6 +1480,175 @@ fn a_search_confined_to_chunks_compares_their_vectors_alone() {
         (nothing.found, nothing.meaning, nothing.compared),
         (RecallFound::NotSearched, RecallMeaning::NoVectors, None)
     );
+}
+
+#[test]
+fn a_search_kept_to_some_sources_compares_their_vectors_alone() {
+    const NOTES: &str = "claude-code/memory";
+    const LATE: &str = "codex/memory";
+    let mut w = embedding("");
+    if !install_vectors(&w, "public") {
+        return;
+    }
+    let from = |source: &str, id: &str, text: &str| {
+        let mut event = chat(id, text);
+        event.source_ns = source.into();
+        event
+    };
+    let (_, fee) = w.accept(&from(NOTES, "1", "The subscription fee goes up in March."));
+    let (_, rollout) = w.accept(&from(
+        NOTES,
+        "2",
+        "The rollout is on Friday, after the freeze.",
+    ));
+    let (_, charge) = w.accept(&chat("3", "What we charge is under review this quarter."));
+    embed_all(&mut w);
+    // A source whose text came after the vectors were made has none.
+    w.accept(&from(
+        LATE,
+        "4",
+        "Pricing questions go to the billing channel.",
+    ));
+
+    let calls = AtomicU32::new(0);
+    let names = |names: &[&str]| -> Option<Vec<String>> {
+        (!names.is_empty()).then(|| names.iter().map(|name| (*name).to_string()).collect())
+    };
+    let search = |w: &mut World, only: &[&str], except: &[&str], search: Option<RecallSearch>| {
+        let request = SearchRequest {
+            query: "what do we charge".into(),
+            matching: None,
+            scopes: None,
+            depth: None,
+            search,
+            chunks: None,
+            sources: names(only),
+            except_sources: names(except),
+        };
+        let query = SearchQuery::from_request(&request, &ScopeGrants::All).unwrap();
+        w.engine
+            .search(&mut w.store, Some(&counting(&calls)), query)
+            .unwrap()
+    };
+
+    // Of every source, the nearest is the message about what is charged.
+    let whole = search(&mut w, &[], &[], Some(RecallSearch::Meaning));
+    assert_eq!(whole.hits[0].bead_id, BeadId(charge[0].0));
+    assert_eq!(
+        whole.compared,
+        Some(RecallCompared {
+            vectors: 3,
+            beads: 4
+        })
+    );
+
+    // Kept to the notes, the message is neither found nor counted: two
+    // vectors were compared, of two beads, and the nearer of the two comes
+    // first.
+    let kept = search(&mut w, &[NOTES], &[], Some(RecallSearch::Meaning));
+    assert_eq!(kept.meaning, RecallMeaning::Used);
+    assert_eq!(
+        kept.compared,
+        Some(RecallCompared {
+            vectors: 2,
+            beads: 2
+        })
+    );
+    let found: Vec<BeadId> = kept.hits.iter().map(|hit| hit.bead_id).collect();
+    assert_eq!(found, [BeadId(fee[0].0), BeadId(rollout[0].0)]);
+
+    // With the messages left out, the source that has no vector yet is
+    // searched too: its bead is counted as one that could not be compared.
+    let left = search(&mut w, &[], &["slack/T01"], Some(RecallSearch::Meaning));
+    assert_eq!(
+        left.compared,
+        Some(RecallCompared {
+            vectors: 2,
+            beads: 3
+        })
+    );
+    assert_eq!(
+        left.hits.iter().map(|hit| hit.bead_id).collect::<Vec<_>>(),
+        found
+    );
+
+    // Both ways, the words are looked for in the notes alone too: the one
+    // statement that holds a word of the query is a message.
+    let both = search(&mut w, &[NOTES], &[], None);
+    assert_eq!(
+        (both.meaning, both.words, both.matched),
+        (RecallMeaning::Used, RecallWords::Used, Some(0))
+    );
+    assert!(both.hits.iter().all(|hit| hit.by == MatchedBy::Meaning));
+
+    // A recall is kept to its sources the same way.
+    let answer = recall(
+        &mut w,
+        &counting(&calls),
+        &RecallRequest {
+            search: Some(RecallSearch::Meaning),
+            sources: names(&[NOTES]),
+            ..request("what do we charge")
+        },
+    );
+    assert_eq!(
+        answer.compared,
+        Some(RecallCompared {
+            vectors: 2,
+            beads: 2
+        })
+    );
+    assert_eq!(
+        told(&answer)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<Vec<_>>(),
+        [
+            "The subscription fee goes up in March.",
+            "The rollout is on Friday, after the freeze."
+        ]
+    );
+
+    // Kept to a source that holds no vector, or to one that never was,
+    // there is nothing to compare the query with, so it is sent nowhere.
+    let binding = w.engine.embedder().unwrap().embedder_ref.binding_rev;
+    let mut ready = |only: &[&str], except: &[&str]| {
+        let sources = match (names(only), names(except)) {
+            (Some(only), None) => Sources::Only(only),
+            (None, Some(except)) => Sources::Except(except),
+            _ => Sources::All,
+        };
+        w.store
+            .meaning_ready(&ScopeGrants::All, None, &sources, DESTINATION, &binding)
+            .unwrap()
+    };
+    assert_eq!(ready(&[], &[]), MeaningReady::Ready);
+    assert_eq!(ready(&[NOTES], &[]), MeaningReady::Ready);
+    assert_eq!(ready(&[NOTES, LATE], &[]), MeaningReady::Ready);
+    assert_eq!(ready(&[LATE], &[]), MeaningReady::NoVectors);
+    assert_eq!(ready(&["no/such"], &[]), MeaningReady::NoVectors);
+    assert_eq!(ready(&[], &[NOTES]), MeaningReady::Ready);
+    assert_eq!(ready(&[], &[NOTES, "slack/T01"]), MeaningReady::NoVectors);
+    let sent = calls.load(Ordering::SeqCst);
+    for (only, except) in [
+        (&[LATE][..], &[][..]),
+        (&["no/such"][..], &[][..]),
+        (&[][..], &[NOTES, "slack/T01"][..]),
+    ] {
+        let nothing = search(&mut w, only, except, Some(RecallSearch::Meaning));
+        assert_eq!(
+            (nothing.found, nothing.meaning, nothing.compared),
+            (RecallFound::NotSearched, RecallMeaning::NoVectors, None)
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), sent);
+    // The words of that source are searched all the same.
+    let words = search(&mut w, &[LATE], &[], None);
+    assert_eq!(
+        (words.found, words.meaning, words.matched),
+        (RecallFound::NoMatch, RecallMeaning::NoVectors, Some(0))
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), sent);
 }
 
 #[test]
@@ -1564,4 +1751,65 @@ fn the_engine_role_embeds_and_recalls_by_meaning_and_can_change_no_vector() {
     admin
         .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role};"))
         .unwrap();
+}
+
+#[test]
+fn an_embedding_call_whose_worker_died_is_found_by_the_id_it_carried_and_its_chunks_stay_owed() {
+    let config = format!(
+        "{}request_id_header = \"{}\"\n",
+        embed_config(""),
+        common::ID_HEADER
+    );
+    let mut w = World::with_config(&config);
+    w.db.connect()
+        .batch_execute(&format!(
+            "SELECT core_memory.grant_destination('acme', '{DESTINATION}')"
+        ))
+        .unwrap();
+    // Where the server has the vector type, a question is compared by
+    // meaning further down.
+    let by_meaning = install_vectors(&w, "public");
+    w.accept(&chat("1", "The subscription fee goes up in March."));
+    w.accept(&chat("2", "The rollout is on Friday."));
+    let model = common::TakenIn::default();
+    common::dies(|| {
+        round(&mut w, &model);
+    });
+    let call = common::a_dead_call_is_found_and_its_work_stays_owed(
+        &mut w,
+        &config,
+        &model,
+        Purpose::Embed,
+        2,
+    );
+    // The queue embeds both chunks again by its own rules.
+    w.clock.advance_millis(3_600_000);
+    let report = handled(round(&mut w, &FnEmbedTransport(vectors)));
+    assert_eq!((report.calls, report.stored), (1, 2));
+    let found = w.store.call_outcome("w1", call).unwrap().expect("the call");
+    assert_eq!(found.effective.as_str(), "processed");
+    assert_eq!(found.work, core_memory_store_postgres::WorkOwed::default());
+    // A question's own vector is asked for with no receipt, and so with
+    // no ID: there is no call of the engine's to find again.
+    let asked = std::sync::Mutex::new(Vec::new());
+    #[derive(Debug)]
+    struct Asked<'a>(&'a std::sync::Mutex<Vec<bool>>);
+    impl EmbedTransport for Asked<'_> {
+        fn embed(
+            &self,
+            binding: &core_memory_core::model::BindingConfig,
+            request: &EmbedRequest,
+            call: Option<core_memory_contract::CallId>,
+        ) -> Result<EmbedResponse, TransportError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(binding.request_id(call).is_some());
+            vectors(request)
+        }
+    }
+    if by_meaning {
+        recall(&mut w, &Asked(&asked), &request("when does the fee change"));
+        assert_eq!(*asked.lock().unwrap(), [false]);
+    }
 }

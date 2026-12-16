@@ -128,6 +128,7 @@ pub fn render(shown: &ToolCallShown, max_output_tokens: u32) -> ModelRequest {
     ModelRequest {
         system: SYSTEM_PROMPT.to_string(),
         user: shown.user.clone(),
+        stable_cuts: Vec::new(),
         response_schema: reply_schema(),
         enforce_schema: true,
         max_output_tokens,
@@ -449,6 +450,7 @@ mod tests {
             timeout_ms: 60_000,
             api_key_env: None,
             credentials_file: None,
+            request_id_header: None,
             signed_in: false,
         };
         let rev = tool_binding_rev(&binding).unwrap();

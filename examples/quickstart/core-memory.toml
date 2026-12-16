@@ -34,16 +34,23 @@ types = [
 #
 # [judge]
 # binding = "small"
-# max_window_beads = 48      # memories shown beside the new ones, nearest in time first
+# max_window_beads = 48      # memories shown beside the new ones; see below
 # max_window_bytes = 64000   # and at most this much of their text
+# max_conflict_beads = 6     # most memories of open disputes, taken first
 # max_new_beads = 8          # new memories judged in one call
 # second_read = true         # check a replacement or a contradiction before it is written
 #
-# Each line above shows the default. max_window_beads sets how far the
-# judge looks: the 48 nearest memories are shown however long ago they
-# were written. Raising it widens the reach and costs tokens in
-# proportion. To leave out memories older than some time as well, add
-# window_ms, in milliseconds: 604800000 is seven days.
+# Each line above but binding shows the default. The judge is shown the
+# memories of open disputes first, then those a new memory's source names,
+# then the others nearest in time, and sees them all in time order. The list
+# ends at its length or at max_window_bytes, whichever is reached first, so
+# raising one changes nothing while the other binds. Its length is
+# max_window_beads, or up to a third more (64 where it is 48) where it keeps
+# the start the call before it had, so that a provider can keep that start.
+# If you lower max_window_beads below max_conflict_beads, lower that too. To
+# leave out memories chosen by time that lie further off, before or after,
+# add window_ms, in milliseconds: 604800000 is seven days. It does not leave
+# out disputes or what a source names.
 #
 # To have recall find memories by what they mean as well as by their words,
 # add an embedder: a model that gives each chunk a vector. It speaks the
