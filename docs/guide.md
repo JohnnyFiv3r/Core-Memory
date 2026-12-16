@@ -1988,7 +1988,8 @@ Where a role must not learn that anything else exists, give it these
 instead. A table with a `scope` is decided by the scope. A table without
 one is read only through rows the role may already read, and the two lists
 of a judge's read, which name every bead of every scope it showed, are not
-granted at all:
+granted at all. Of a call's receipt the role is given two IDs, and only for
+a call that has a verdict it may read:
 
 <!-- tested: coverage-grants -->
 ```sql
@@ -2006,6 +2007,9 @@ GRANT SELECT (call_id, workspace_id, seq, read_no, rubric_rev, binding_id, bindi
    ON core_memory.judge_reads TO app_reader;
 -- The queue, without why an item failed or how often it was tried.
 GRANT SELECT (kind, item_id, scope, state) ON core_memory.work TO app_reader;
+-- A call's receipt, as two IDs and no more: the call, and the call whose
+-- reply it repaired.
+GRANT SELECT (call_id, repairs) ON core_memory.outbound_calls TO app_reader;
 
 CREATE POLICY app_reader ON core_memory.arrows FOR SELECT TO app_reader
     USING (true);   -- the directory of arrows and their names
@@ -2034,6 +2038,9 @@ CREATE POLICY app_reader ON core_memory.chunk_read_spans FOR SELECT TO app_reade
 CREATE POLICY app_reader ON core_memory.judge_reads FOR SELECT TO app_reader
     USING (EXISTS (SELECT 1 FROM core_memory.verdicts AS v
                     WHERE v.call_id = judge_reads.call_id));
+CREATE POLICY app_reader ON core_memory.outbound_calls FOR SELECT TO app_reader
+    USING (EXISTS (SELECT 1 FROM core_memory.verdicts AS v
+                    WHERE v.call_id = outbound_calls.call_id));
 CREATE POLICY app_reader ON core_memory.edges FOR SELECT TO app_reader
     USING (EXISTS (SELECT 1 FROM core_memory.beads AS b WHERE b.bead_id = edges.from_bead)
        AND EXISTS (SELECT 1 FROM core_memory.beads AS b WHERE b.bead_id = edges.to_bead));
@@ -2052,12 +2059,17 @@ CREATE POLICY app_reader ON core_memory.pending_chains FOR SELECT TO app_reader
                                            WHERE b.bead_id = h.bead_id)));
 -- Queued work of the role's scopes. A check is listed only with an arrow
 -- the role may read: by itself it would say that a statement proposes to
--- change something, when what it would change is hidden.
+-- change something, when what it would change is hidden. The read of a
+-- pair an operator named is queued under the scope of one of the two, and
+-- is listed only with its request, which names both.
 CREATE POLICY app_reader ON core_memory.work FOR SELECT TO app_reader
     USING (app.may_read_scope(scope)
        AND (kind <> 'second_read'
             OR EXISTS (SELECT 1 FROM core_memory.pending_chains AS p
-                        WHERE p.source_bead = work.item_id)));
+                        WHERE p.source_bead = work.item_id))
+       AND (kind <> 'pair_read'
+            OR EXISTS (SELECT 1 FROM core_memory.nominations AS n
+                        WHERE n.call_id = work.item_id)));
 ```
 
 `app.may_read_scope` is yours: the engine keeps no record of who may read
@@ -2172,7 +2184,10 @@ SELECT v.seq,
        r.model, r.judged_at
   FROM core_memory.verdicts AS v
   JOIN core_memory.judge_reads AS r USING (call_id)
-  LEFT JOIN core_memory.nominations AS n ON n.call_id = v.call_id
+  -- A reply that had to be repaired is stored under the repair's call, and
+  -- a request keeps the ID of its first.
+  LEFT JOIN core_memory.outbound_calls AS o ON o.call_id = v.call_id
+  LEFT JOIN core_memory.nominations AS n ON n.call_id = coalesce(o.repairs, v.call_id)
   LEFT JOIN core_memory.edges AS e
     ON e.call_id = v.call_id AND e.arrow = v.arrow
    AND e.from_bead IN (v.earlier_bead, v.later_bead)
@@ -2187,6 +2202,12 @@ new ones. `shown beside a new memory`: it was one of those shown, and the
 question was asked of the other bead. `named pair`: an operator named the
 two (`request_id` is the name the request was given). `check`: the second
 read of a statement that would replace, withdraw or contradict.
+
+`call_id` is the call whose reply was stored. A reply that cannot be used
+is asked for once more, in a call of its own, and what that one says is
+stored under its ID. A named pair's request keeps the ID of its first
+call, which is why the query looks up what a call repaired before it looks
+for the request.
 
 `outcome` is what came of the pair in that read:
 
@@ -2223,7 +2244,13 @@ UNION ALL
 SELECT 'held arrow', NULL, p.arrow, h.bead_id
   FROM core_memory.pending_chains AS p
  CROSS JOIN LATERAL unnest(p.head_beads) AS h (bead_id)
- WHERE p.source_bead = $1;
+ WHERE p.source_bead = $1
+UNION ALL
+SELECT 'named pair', w.state, NULL,
+       CASE WHEN n.new_bead = $1 THEN n.other_bead ELSE n.new_bead END
+  FROM core_memory.nominations AS n
+  JOIN core_memory.work AS w ON w.kind = 'pair_read' AND w.item_id = n.call_id
+ WHERE $1 IN (n.new_bead, n.other_bead);
 ```
 
 `judge` is the bead's own read as a new memory, and `second_read` the one
@@ -2232,12 +2259,16 @@ check of the arrows it waits with. `ready` and `leased` are still to come;
 (`core-memory read queue`). A `held arrow` is one arrow the statement would
 end or dispute `about` with. A statement has one check however many arrows
 it holds, so count held arrows from their own rows and never from the
-checks.
+checks. A `named pair` is the read of a pair an operator named, taken and
+not finished: the bead is one of the two and `about` the other. It is
+being made now, or the worker that took it stopped, and asking for the
+request again (`core-memory read pair`) settles which.
 
 A role held to some scopes is shown a held arrow only when it may read
 every bead the arrow is about, and a check only with such an arrow. It can
 still tell a proposed change from a verdict it may read (`held for its
-check`), and should then report the check as not known.
+check`), and should then report the check as not known. It is shown a
+named pair, and the read of one, only when it may read both beads.
 
 **Where a memory came from.** Everything above is IDs. The bead's event
 says who sent it and when:

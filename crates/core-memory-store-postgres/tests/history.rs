@@ -16,6 +16,7 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 use common::{CONFIG, World, chat, crm, documented_sql, engine_with, tool_call};
 use core_memory_contract::{
@@ -26,10 +27,10 @@ use core_memory_core::model::{
     EmbedRequest, EmbedResponse, FnEmbedTransport, FnTransport, ModelRequest, ModelResponse,
     ModelTransport, TransportError, Usage,
 };
-use core_memory_core::store::Nomination;
+use core_memory_core::store::{Nomination, NominationClaim, NominationClaimed};
 use core_memory_core::{
-    JudgeReport, JudgeRound, MeaningLeg, ReadRound, RecallQuery, ScopeGrants, Search, Sources,
-    Store,
+    Clock, JudgeReport, JudgeRound, MeaningLeg, ReadRound, RecallQuery, ScopeGrants, Search,
+    Sources, Store,
 };
 use core_memory_store_postgres::testing::TestRole;
 use postgres::{Client, NoTls};
@@ -924,6 +925,7 @@ impl Reader {
             "nominations",
             "pending_chains",
             "work",
+            "outbound_calls",
             "bead_state",
             "links",
         ] {
@@ -1272,7 +1274,11 @@ fn a_reader_is_told_what_was_read_what_was_compared_and_what_is_owed() {
         "SELECT call_id FROM core_memory.judge_reads WHERE cardinality(window_beads) > 0",
         "SELECT problem FROM core_memory.work",
         "SELECT attempts FROM core_memory.work",
+        // Of a receipt it is given the call's ID and the ID of the call it
+        // repaired, and nothing of what was sent or to whom.
         "SELECT * FROM core_memory.outbound_calls",
+        "SELECT bead_ids FROM core_memory.outbound_calls",
+        "SELECT call_id FROM core_memory.outbound_calls WHERE purpose = 'pair_read'",
     ] {
         let message = reader.refused(sql);
         assert!(message.contains("permission denied"), "{sql}: {message}");
@@ -1714,6 +1720,209 @@ fn arrows_that_wait_are_counted_apart_from_the_check_they_share() {
             "thursday: check, written repl",
         ])
     );
+}
+
+#[test]
+fn a_named_pair_is_known_by_its_request_when_its_reply_had_to_be_repaired() {
+    // Two reports of one failure, days apart: no judge's window holds
+    // both, so each was settled with nothing to compare.
+    let mut story = Story::open(Trace::Missing);
+    story.equip();
+    for (name, id, at, actor, session, text) in [
+        (
+            "failure",
+            "m-2",
+            "2026-10-08T10:00:00Z",
+            "traveler-bo",
+            "session-b",
+            FAILURE,
+        ),
+        (
+            "repeat",
+            "m-3",
+            "2026-10-12T10:00:00Z",
+            "traveler-cy",
+            "session-c",
+            REPEAT,
+        ),
+    ] {
+        story.hears(name, &said("trip", id, at, actor, session, text));
+    }
+    story.reads();
+    story.judges();
+    assert_eq!(story.count("SELECT count(*) FROM core_memory.verdicts"), 0);
+
+    // An operator names the two. The judge's first reply cannot be used,
+    // and the one repair of it can.
+    let asked = Mutex::new(0u32);
+    let stumbles = FnTransport(|request: &ModelRequest| {
+        let mut asked = asked.lock().unwrap();
+        *asked += 1;
+        if *asked == 1 {
+            answer("not a reply".into())
+        } else {
+            judges(request)
+        }
+    });
+    let named = story.names(&stumbles, "reopen-r", "repeat", "failure");
+    assert_eq!(
+        (named.refused, named.made.len(), named.calls.len()),
+        (None, 1, 2),
+        "{named:?}"
+    );
+    assert_eq!(*asked.lock().unwrap(), 2);
+
+    // What the repair said is stored under the repair's call. The request
+    // holds the ID of the first call, which stored nothing.
+    assert_eq!(
+        story.count(
+            "SELECT count(*) FROM core_memory.verdicts AS v
+               JOIN core_memory.outbound_calls AS o USING (call_id)
+               JOIN core_memory.nominations AS n ON n.call_id = o.repairs
+              WHERE n.request_id = 'reopen-r'"
+        ),
+        1
+    );
+    assert_eq!(
+        story.count(
+            "SELECT count(*) FROM core_memory.verdicts AS v
+               JOIN core_memory.nominations AS n USING (call_id)"
+        ),
+        0
+    );
+
+    // The comparison is a named pair all the same, with its request, to
+    // the role and to the owner of the database, from either bead.
+    let mut reader = Reader::new(&story.w, &["trip"]);
+    let mut owner = Reader {
+        role: TestRole::new(&story.w.db, "history_owner"),
+        client: story.w.db.connect(),
+    };
+    for asks in [&mut reader, &mut owner] {
+        assert_eq!(
+            asks.compared(&story, "repeat"),
+            strings(&["failure: named pair, written confirms reopen-r"])
+        );
+        assert_eq!(
+            asks.compared(&story, "failure"),
+            strings(&["repeat: named pair, written confirms reopen-r"])
+        );
+        assert_eq!(asks.owed(&story, "repeat"), Vec::<String>::new());
+    }
+
+    // Of the two receipts the role is shown the one whose reply was
+    // stored, as its ID and the ID of the call it repaired.
+    assert_eq!(
+        story.count("SELECT count(*) FROM core_memory.outbound_calls WHERE purpose = 'pair_read'"),
+        2
+    );
+    assert_eq!(
+        reader.count("SELECT count(*) FROM core_memory.outbound_calls"),
+        1
+    );
+    assert_eq!(
+        reader.count(
+            "SELECT count(*) FROM core_memory.outbound_calls AS o
+               JOIN core_memory.nominations AS n ON n.call_id = o.repairs"
+        ),
+        1
+    );
+}
+
+#[test]
+fn a_named_pair_being_read_is_shown_only_to_a_role_that_may_read_both_of_it() {
+    // A request in one scope, and a message in a scope the host's reader
+    // is not allowed, days before it.
+    let mut story = Story::open(Trace::Missing);
+    story.equip();
+    story.hears(
+        "hidden",
+        &said(
+            "ops",
+            "o-1",
+            "2026-10-05T09:30:00Z",
+            "ops-lead",
+            "ops-1",
+            HIDDEN,
+        ),
+    );
+    story.hears(
+        "decision",
+        &said(
+            "trip",
+            "m-1",
+            "2026-10-08T10:00:00Z",
+            "traveler-ana",
+            "session-a",
+            DECISION,
+        ),
+    );
+    story.reads();
+    story.judges();
+    assert_eq!(story.count("SELECT count(*) FROM core_memory.work"), 0);
+    let mut reader = Reader::new(&story.w, &["trip"]);
+    let before = reader.everything(&story);
+
+    // An operator names the two, and a worker has taken the read and not
+    // finished it. Its work is queued under the scope of the request.
+    let now = story.w.clock.now();
+    let claim = NominationClaim {
+        nomination: Nomination {
+            workspace: "w1",
+            request: "across",
+            bead: story.bead("decision"),
+            other: story.bead("hidden"),
+        },
+        now,
+        lease_until: now.plus_millis(60_000),
+        max_attempts: 3,
+    };
+    let claimed = story.w.store.claim_nomination(&claim).unwrap();
+    assert!(
+        matches!(claimed, NominationClaimed::Leased { .. }),
+        "{claimed:?}"
+    );
+    assert_eq!(
+        story.count(
+            "SELECT count(*) FROM core_memory.work
+              WHERE kind = 'pair_read' AND scope = 'trip' AND state = 'leased'"
+        ),
+        1
+    );
+    assert_eq!(
+        story.count("SELECT count(*) FROM core_memory.nominations"),
+        1
+    );
+
+    // The role may read the request and not what it was named with. To it
+    // nothing has happened: no request, no work, nothing owed.
+    assert_eq!(reader.everything(&story), before);
+    assert_eq!(reader.count("SELECT count(*) FROM core_memory.work"), 0);
+    assert_eq!(
+        reader.count("SELECT count(*) FROM core_memory.nominations"),
+        0
+    );
+    assert_eq!(reader.owed(&story, "decision"), Vec::<String>::new());
+
+    // Given the other scope by the host, it is shown the request and the
+    // read that is owed to it, from either bead.
+    reader.allow("ops");
+    assert_eq!(
+        reader.count("SELECT count(*) FROM core_memory.work WHERE kind = 'pair_read'"),
+        1
+    );
+    assert_eq!(
+        reader.owed(&story, "decision"),
+        strings(&["named pair leased about hidden"])
+    );
+    assert_eq!(
+        reader.owed(&story, "hidden"),
+        strings(&["named pair leased about decision"])
+    );
+    // And no longer, the moment the host takes the scope back.
+    reader.forbid("ops");
+    assert_eq!(reader.everything(&story), before);
+    assert_eq!(reader.count("SELECT count(*) FROM core_memory.work"), 0);
 }
 
 /// What the engine has stored for the workspace: every change in order,
