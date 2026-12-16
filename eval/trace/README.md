@@ -431,3 +431,13 @@ or a cent a statement.
   is not in its words.
 - **One run is one run.** A run before it, whose searches took loose words
   and not a supposed statement, gave all 11 an arrow and no wrong one.
+
+**2026-12-16, what was done with these.** The engine was not made to show
+a judge what a search finds. A search brings a judge only what a caller's
+own search would have brought back, so it adds no history a recall could
+not already reach, and `explore.py` stays a measurement. What changed
+instead: a recall gives what a judge said beside a match and never in
+place of it, a judge's window keeps its start from one read to the next,
+and an arrow that would end a statement is checked later, when the check
+can be shown what was said meanwhile. Every figure above was measured
+before those changes.
