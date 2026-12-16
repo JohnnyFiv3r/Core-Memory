@@ -15,10 +15,10 @@ use core_memory_core::store::{
     AdmissionCommit, AdmissionWrite, CallFinish, CallFinished, Change, CheckpointAdvance,
     CheckpointState, EmbedBatch, EmbedFinish, JudgeBatch, JudgeClaim, JudgePermit,
     JudgePermitRequest, JudgeSettle, JudgmentFinish, JudgmentFinished, LeasedToolCall,
-    MeaningReady, Permit, PermitRequest, PinKind, PinResult, Purpose, ReadBatch, ScopeInfo, Store,
-    StoredEvent, WorkCounts, WorkUpdate,
+    MeaningReady, NominationClaim, NominationClaimed, NominationRecord, Permit, PermitRequest,
+    PinKind, PinResult, Purpose, ReadBatch, ScopeInfo, Store, StoredEvent, WorkCounts, WorkUpdate,
 };
-use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, StoreError};
+use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, Sources, StoreError};
 
 use crate::connect::{ConnectConfig, Connector};
 use crate::store::PostgresStore;
@@ -255,11 +255,12 @@ impl Store for PoolStore<'_> {
         &mut self,
         scopes: &ScopeGrants,
         chunks: Option<&[ChunkId]>,
+        sources: &Sources,
         destination: &str,
         embedder_rev: &Sha256Digest,
     ) -> Result<MeaningReady, StoreError> {
         self.checkout()?
-            .meaning_ready(scopes, chunks, destination, embedder_rev)
+            .meaning_ready(scopes, chunks, sources, destination, embedder_rev)
     }
 
     fn settle_judgment(&mut self, settle: &JudgeSettle<'_>) -> Result<(), StoreError> {
@@ -268,6 +269,29 @@ impl Store for PoolStore<'_> {
 
     fn work_counts(&mut self, purpose: Purpose) -> Result<WorkCounts, StoreError> {
         self.checkout()?.work_counts(purpose)
+    }
+
+    fn claim_nomination(
+        &mut self,
+        claim: &NominationClaim<'_>,
+    ) -> Result<NominationClaimed, StoreError> {
+        self.checkout()?.claim_nomination(claim)
+    }
+
+    fn claim_nominated_check(
+        &mut self,
+        claim: &NominationClaim<'_>,
+    ) -> Result<Option<JudgeBatch>, StoreError> {
+        self.checkout()?.claim_nominated_check(claim)
+    }
+
+    fn nomination(
+        &mut self,
+        workspace: &str,
+        request: &str,
+        now: Timestamp,
+    ) -> Result<Option<NominationRecord>, StoreError> {
+        self.checkout()?.nomination(workspace, request, now)
     }
 }
 

@@ -1,5 +1,5 @@
 //! Recall against PostgreSQL: words find the chunks that hold them, what a
-//! judge ended is answered by what ended it, disputes and arrows come with
+//! judge ended comes with what ended it, disputes and arrows come with
 //! the beads, and nothing is returned of a scope the caller did not name or
 //! of a message that was erased.
 
@@ -17,7 +17,7 @@ use core_memory_contract::{
 };
 use core_memory_core::model::{FnTransport, ModelRequest, ModelResponse, TransportError, Usage};
 use core_memory_core::store::Store;
-use core_memory_core::{JudgeRound, RecallQuery, ScopeGrants};
+use core_memory_core::{JudgeRound, RecallQuery, ScopeGrants, Sources};
 use core_memory_store_postgres::testing::unique_name;
 use core_memory_store_postgres::{ConnectConfig, PostgresStore};
 use serde_json::{Value, json};
@@ -147,6 +147,7 @@ fn ask(query: &str) -> RecallQuery {
         include_ended: false,
         matching: core_memory_contract::RecallMatch::Any,
         search: core_memory_core::Search::Words,
+        sources: Sources::All,
         meaning: core_memory_core::MeaningLeg::Without(
             core_memory_contract::RecallMeaning::NotAsked,
         ),
@@ -171,6 +172,7 @@ fn seek(query: &str, depth: u32) -> core_memory_core::SearchQuery {
         depth,
         search: core_memory_core::Search::Words,
         chunks: None,
+        sources: Sources::All,
         meaning: core_memory_core::MeaningLeg::Without(
             core_memory_contract::RecallMeaning::NotAsked,
         ),
@@ -181,6 +183,28 @@ fn seek(query: &str, depth: u32) -> core_memory_core::SearchQuery {
 fn seek_in(query: &str, depth: u32, chunks: &[ChunkId]) -> core_memory_core::SearchQuery {
     core_memory_core::SearchQuery {
         chunks: Some(chunks.to_vec()),
+        ..seek(query, depth)
+    }
+}
+
+/// The source that keeps an assistant's own notes, in these tests.
+const NOTES: &str = "claude-code/memory";
+
+/// The same event, as the source `source` sent it.
+fn from(source: &str, mut event: SourceEvent) -> SourceEvent {
+    event.source_ns = source.into();
+    event
+}
+
+/// The sources `names`, as a request's list of them is kept.
+fn named(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_string()).collect()
+}
+
+/// The same search, of what `sources` allows alone.
+fn seek_of(query: &str, depth: u32, sources: Sources) -> core_memory_core::SearchQuery {
+    core_memory_core::SearchQuery {
+        sources,
         ..seek(query, depth)
     }
 }
@@ -498,10 +522,14 @@ fn a_search_returns_a_statement_that_was_replaced_as_any_other() {
     let friday = bead(&mut w, &said("2", 5, "We moved it: Friday now."));
     judge(&mut w, &[("Friday now", "Thursday", "repl")]);
 
-    // A recall answers with what replaced it. A search is for a caller
-    // that reads what is current for itself, so it returns the match.
+    // A recall gives the match and what a judge said replaced it. A search
+    // is for a caller that reads what is current for itself, so it returns
+    // the match alone.
     let recall = w.store.recall(&ask("Thursday")).unwrap();
-    assert_eq!(recall.beads[0].bead_id, friday);
+    assert_eq!(
+        recall.beads.iter().map(|b| b.bead_id).collect::<Vec<_>>(),
+        [thursday, friday]
+    );
     let search = w.store.search(&seek("Thursday", 10)).unwrap();
     assert_eq!(
         search.hits.iter().map(|h| h.bead_id).collect::<Vec<_>>(),
@@ -510,29 +538,17 @@ fn a_search_returns_a_statement_that_was_replaced_as_any_other() {
 }
 
 #[test]
-fn a_statement_that_was_replaced_is_answered_by_what_replaced_it() {
+fn a_statement_a_judge_ended_is_returned_with_what_replaced_it() {
     let mut w = world();
     let thursday = bead(&mut w, &said("1", 0, "The launch is on Thursday."));
     let friday = bead(&mut w, &said("2", 5, "We moved it: Friday now."));
     judge(&mut w, &[("Friday now", "Thursday", "repl")]);
 
-    // Only the old statement holds the word. What replaced it answers.
+    // Only the old statement holds the word. It is returned, marked as
+    // ended, by what and with which arrow, and what replaced it follows
+    // it with the arrow between them. Nothing has to be asked for.
     let answer = w.store.recall(&ask("Thursday")).unwrap();
     assert_eq!(answer.found, RecallFound::Matched);
-    assert_eq!(
-        told(&answer),
-        [pair("We moved it: Friday now.", "successor")]
-    );
-    let successor = &answer.beads[0];
-    assert_eq!(successor.bead_id, friday);
-    assert_eq!(successor.via, RecallVia::Successor { of: thursday });
-    assert!(successor.current);
-
-    // Asked for, the old statement comes too, marked as ended and by what,
-    // with the arrow that ended it.
-    let mut asked = ask("Thursday");
-    asked.include_ended = true;
-    let answer = w.store.recall(&asked).unwrap();
     assert_eq!(
         told(&answer),
         [
@@ -540,8 +556,18 @@ fn a_statement_that_was_replaced_is_answered_by_what_replaced_it() {
             pair("We moved it: Friday now.", "successor"),
         ]
     );
-    assert!(!answer.beads[0].current);
-    assert_eq!(answer.beads[0].ended_by, Some(friday));
+    let ended = &answer.beads[0];
+    assert!(!ended.current && !ended.revised);
+    assert_eq!(ended.ended_by, Some(friday));
+    assert_eq!(
+        ended.ended_with.map(core_memory_contract::Arrow::as_str),
+        Some("repl")
+    );
+    let successor = &answer.beads[1];
+    assert_eq!(successor.bead_id, friday);
+    assert_eq!(successor.via, RecallVia::Successor { of: thursday });
+    assert!(successor.current);
+    assert_eq!((successor.ended_by, successor.ended_with), (None, None));
     assert_eq!(answer.arrows.len(), 1);
     let arrow = &answer.arrows[0];
     assert_eq!(
@@ -549,8 +575,19 @@ fn a_statement_that_was_replaced_is_answered_by_what_replaced_it() {
         (friday, thursday, "repl")
     );
 
+    // Asking for ended matches changes nothing here: that is for versions
+    // a source replaced.
+    let mut asked = ask("Thursday");
+    asked.include_ended = true;
+    assert_eq!(w.store.recall(&asked).unwrap(), answer);
+
+    // What replaced it follows it even when no arrow is followed.
+    let mut alone = ask("Thursday");
+    alone.follow = 0;
+    assert_eq!(told(&w.store.recall(&alone).unwrap()), told(&answer));
+
     // Without following arrows, the ended statement is not reached from
-    // what replaced it either.
+    // what replaced it.
     let mut alone = ask("Friday");
     alone.follow = 0;
     assert_eq!(
@@ -567,6 +604,131 @@ fn a_statement_that_was_replaced_is_answered_by_what_replaced_it() {
         ]
     );
     assert!(!answer.beads[1].current);
+    assert_eq!(
+        answer.beads[1]
+            .ended_with
+            .map(core_memory_contract::Arrow::as_str),
+        Some("repl")
+    );
+}
+
+#[test]
+fn two_matches_a_judge_read_as_one_replacing_the_other_are_both_returned() {
+    let mut w = world();
+    let nonstop = bead(&mut w, &said("1", 0, "For flights, nonstop matters most."));
+    let cheap = bead(&mut w, &said("2", 5, "For flights, keep the fare low."));
+    let before = w.store.recall(&ask("flights")).unwrap();
+    assert_eq!(before.beads.len(), 2);
+    assert!(before.beads.iter().all(|b| b.current));
+
+    // A judge reads the later statement as replacing the earlier, and its
+    // check agrees. Both still match, and both are returned where they
+    // ranked: what the judge said is beside the text, not in place of it.
+    judge(&mut w, &[("fare low", "nonstop", "repl")]);
+    let after = w.store.recall(&ask("flights")).unwrap();
+    assert_eq!(
+        after.beads.iter().map(|b| b.bead_id).collect::<Vec<_>>(),
+        before.beads.iter().map(|b| b.bead_id).collect::<Vec<_>>()
+    );
+    assert!(
+        after
+            .beads
+            .iter()
+            .all(|b| matches!(b.via, RecallVia::Match { .. }))
+    );
+    let earlier = find(&after, "nonstop");
+    assert!(!earlier.current);
+    assert_eq!(
+        (
+            earlier.ended_by,
+            earlier.ended_with.map(core_memory_contract::Arrow::as_str)
+        ),
+        (Some(cheap), Some("repl"))
+    );
+    assert!(find(&after, "fare low").current);
+    assert_eq!(after.arrows.len(), 1);
+    assert_eq!(
+        (after.arrows[0].from_bead, after.arrows[0].to_bead),
+        (cheap, nonstop)
+    );
+}
+
+#[test]
+fn a_judges_arrows_take_no_match_out_of_an_answer_and_no_place_from_one() {
+    let mut w = world();
+    // Three statements hold the word, and a fourth does not. Statements
+    // that hold the same words come newest first.
+    bead(&mut w, &said("1", 0, "The travel budget is separate."));
+    bead(&mut w, &said("2", 5, "The hiring budget is frozen."));
+    bead(&mut w, &said("3", 9, "The budget is ten thousand."));
+    bead(&mut w, &said("4", 12, "Revised figure: twelve thousand."));
+    let mut asked = ask("budget");
+    asked.limit = 2;
+    let before = w.store.recall(&asked).unwrap();
+    let matches = |answer: &RecallAnswer| -> Vec<BeadId> {
+        answer
+            .beads
+            .iter()
+            .filter(|b| matches!(b.via, RecallVia::Match { .. }))
+            .map(|b| b.bead_id)
+            .collect()
+    };
+    assert_eq!(matches(&before).len(), 2);
+    assert_eq!(before.beads.len(), 2);
+    assert!(text(&before.beads[0]).contains("ten thousand"));
+
+    // A judge says the fourth replaced the first. The same two matches
+    // hold the two places, in the same order. What replaced the first
+    // follows it and takes no place from the second.
+    judge(&mut w, &[("Revised figure", "ten thousand", "repl")]);
+    let after = w.store.recall(&asked).unwrap();
+    assert_eq!(matches(&after), matches(&before));
+    assert_eq!(
+        told(&after)[..2],
+        [
+            pair("The budget is ten thousand.", "match"),
+            pair("Revised figure: twelve thousand.", "successor"),
+        ]
+    );
+    assert_eq!(after.beads.len(), 3);
+    assert_eq!(
+        told(&after)[2],
+        pair("The hiring budget is frozen.", "match")
+    );
+}
+
+#[test]
+fn a_version_its_source_replaced_gives_its_place_away_whatever_a_judge_said_of_it() {
+    let mut w = world();
+    let thursday = bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    let friday = bead(&mut w, &said("2", 5, "We moved it: Friday now."));
+    judge(&mut w, &[("Friday now", "Thursday", "repl")]);
+    // The source then sends a new version of the first message itself.
+    let edited = bead(
+        &mut w,
+        &revising("3", 9, "The launch was to be on Thursday the 4th.", "1"),
+    );
+
+    // The source said the first version is over, and that is not a
+    // reading: it gives its place away as any replaced version does.
+    let answer = w.store.recall(&ask("Thursday")).unwrap();
+    assert!(answer.beads.iter().all(|b| b.bead_id != thursday));
+    assert!(answer.beads.iter().any(|b| b.bead_id == edited));
+
+    // Asked for, it comes marked with both: what its source said and what
+    // a judge said.
+    let mut asked = ask("Thursday");
+    asked.include_ended = true;
+    let answer = w.store.recall(&asked).unwrap();
+    let first = answer.beads.iter().find(|b| b.bead_id == thursday).unwrap();
+    assert!(!first.current && first.revised);
+    assert_eq!(
+        (
+            first.ended_by,
+            first.ended_with.map(core_memory_contract::Arrow::as_str)
+        ),
+        (Some(friday), Some("repl"))
+    );
 }
 
 /// A message whose source says it is a new version of the message `of`.
@@ -590,14 +752,23 @@ fn a_chain_runs_through_a_judges_arrows_and_a_sources_revisions_alike() {
     let monday = bead(&mut w, &revising("3", 9, "We moved it again: Monday.", "2"));
 
     // A judge's arrow leads from the first to the second, and the source's
-    // revision from the second to the third.
+    // revision from the second to the third. The first keeps its place,
+    // since only a judge ended it, and the end of the chain follows it.
+    // The second is reached along the judge's arrow, marked as a version
+    // its source replaced.
     let answer = w.store.recall(&ask("Thursday")).unwrap();
     assert_eq!(
         told(&answer),
-        [pair("We moved it again: Monday.", "successor")]
+        [
+            pair("The launch is on Thursday.", "match"),
+            pair("We moved it again: Monday.", "successor"),
+            pair("We moved it: Friday now.", "linked 1"),
+        ]
     );
-    assert_eq!(answer.beads[0].bead_id, monday);
-    assert_eq!(answer.beads[0].via, RecallVia::Successor { of: thursday });
+    assert_eq!(answer.beads[1].bead_id, monday);
+    assert_eq!(answer.beads[1].via, RecallVia::Successor { of: thursday });
+    assert!(!answer.beads[2].current && answer.beads[2].revised);
+    assert_eq!(answer.beads[2].ended_with, None);
 
     // The judge is still shown what the source names, and is shown it as
     // no longer current: the source replaced it, so no arrow of a judge
@@ -621,9 +792,16 @@ fn a_chain_runs_through_a_judges_arrows_and_a_sources_revisions_alike() {
     let last = find(&answer, "Monday");
     assert!(last.current && !last.revised);
     assert_eq!(
-        w.store.recall(&ask("Thursday")).unwrap().beads[0].bead_id,
+        w.store.recall(&ask("Thursday")).unwrap().beads[1].bead_id,
         monday
     );
+    // The second version matches "moved" and gave its place to the third.
+    let answer = w.store.recall(&ask("moved")).unwrap();
+    assert_eq!(
+        told(&answer)[0],
+        pair("We moved it again: Monday.", "match")
+    );
+    assert!(answer.beads.iter().all(|b| !text(b).contains("Friday now")));
 }
 
 #[test]
@@ -776,15 +954,16 @@ fn what_ended_a_statement_in_a_scope_not_named_is_not_shown() {
 
     let mut asked = ask("budget");
     asked.scopes = only(&["acme"]);
-    // Ended, and what ended it is in a scope the caller did not name.
-    assert!(w.store.recall(&asked).unwrap().beads.is_empty());
-    asked.include_ended = true;
+    // A judge ended it, and what ended it is in a scope the caller did not
+    // name. The match is returned and says it is no longer current; the
+    // bead that ended it, the arrow and what stands in its place are not
+    // shown.
     let answer = w.store.recall(&asked).unwrap();
     assert_eq!(answer.beads.len(), 1);
     let ended = &answer.beads[0];
     assert_eq!(ended.bead_id, mine);
     assert!(!ended.current);
-    assert_eq!(ended.ended_by, None);
+    assert_eq!((ended.ended_by, ended.ended_with), (None, None));
     assert!(answer.arrows.is_empty());
 }
 
@@ -1086,10 +1265,15 @@ fn the_read_views_say_what_recall_says_of_what_is_current() {
     let answer = w.store.recall(&asked).unwrap();
     assert_eq!(answer.beads.len(), 4);
     for recalled in &answer.beads {
-        let (current, ended_by, _, disputed) = &state[&recalled.bead_id];
+        let (current, ended_by, ended_with, disputed) = &state[&recalled.bead_id];
         assert_eq!(
-            (recalled.current, recalled.ended_by, recalled.disputed),
-            (*current, *ended_by, *disputed),
+            (
+                recalled.current,
+                recalled.ended_by,
+                recalled.ended_with.map(core_memory_contract::Arrow::as_str),
+                recalled.disputed
+            ),
+            (*current, *ended_by, ended_with.as_deref(), *disputed),
             "{}",
             text(recalled)
         );
@@ -1246,6 +1430,356 @@ fn a_search_confined_to_chunks_is_the_search_of_a_store_that_holds_no_others() {
         .map(|hit| hit.bead_id.0)
         .collect();
     assert_eq!(found, BTreeSet::from([ids[0].0, ids[1].0]));
+}
+
+#[test]
+fn a_search_kept_to_some_sources_is_the_search_of_a_store_that_holds_no_others() {
+    // What one source said.
+    let chosen = [
+        from(NOTES, said("a", 0, "The launch date is set.")),
+        from(NOTES, said("b", 1, "A launch needs a date and a venue.")),
+        from(NOTES, said("c", 2, "The date slipped.")),
+    ];
+    // What two others said: statements that hold the same words, so that
+    // each word is rarer or commoner in the whole store than in the one
+    // source.
+    let others = [
+        said("m", 3, "Launch checklist."),
+        said("n", 4, "Launch rehearsal on Tuesday."),
+        from("codex/memory", said("o", 5, "The venue is booked.")),
+    ];
+    let mut w = world();
+    let mut ids: Vec<BeadId> = Vec::new();
+    for (mine, theirs) in chosen.iter().zip(&others) {
+        bead(&mut w, theirs);
+        ids.push(bead(&mut w, mine));
+    }
+    let kept = Sources::Only(named(&[NOTES]));
+    let confined = w
+        .store
+        .search(&seek_of("launch date venue", 10, kept.clone()))
+        .unwrap();
+    assert_eq!(
+        (confined.found, confined.matched, confined.hits.len()),
+        (RecallFound::Matched, Some(3), 3)
+    );
+
+    // A store that holds that source alone gives the same answer: the same
+    // beads, in the same order, with the same ranks and the same count.
+    let mut alone = world();
+    for mine in &chosen {
+        bead(&mut alone, mine);
+    }
+    assert_eq!(
+        alone.store.search(&seek("launch date venue", 10)).unwrap(),
+        confined
+    );
+    // The whole store ranks them otherwise, so the test would notice a
+    // weight taken from another source.
+    let whole = w.store.search(&seek("launch date venue", 10)).unwrap();
+    assert_eq!(whole.matched, Some(6));
+    let rank_in = |answer: &core_memory_contract::SearchAnswer, id: BeadId| {
+        answer
+            .hits
+            .iter()
+            .find(|hit| hit.bead_id == id)
+            .map(|hit| hit.rank)
+    };
+    assert_ne!(rank_in(&whole, ids[2]), rank_in(&confined, ids[2]));
+
+    // Leaving every other source out is the same search again.
+    let left = Sources::Except(named(&["codex/memory", "slack/T01"]));
+    assert_eq!(
+        w.store
+            .search(&seek_of("launch date venue", 10, left))
+            .unwrap(),
+        confined
+    );
+    // Leaving one out keeps the rest: the three, and the one statement of
+    // the third source that holds a word.
+    let fewer = w
+        .store
+        .search(&seek_of(
+            "launch date venue",
+            10,
+            Sources::Except(named(&["slack/T01"])),
+        ))
+        .unwrap();
+    assert_eq!((fewer.matched, fewer.hits.len()), (Some(4), 4));
+
+    // A better match than any of the three, from another source, changes
+    // nothing: not the hits, their order, their ranks or the count.
+    let better = bead(
+        &mut w,
+        &said("z", 9, "Launch date and venue: launch, date, venue."),
+    );
+    assert_eq!(
+        w.store.search(&seek("launch date venue", 10)).unwrap().hits[0].bead_id,
+        better
+    );
+    assert_eq!(
+        w.store
+            .search(&seek_of("launch date venue", 10, kept.clone()))
+            .unwrap(),
+        confined
+    );
+
+    // The cut falls among the three, and the count is still of the three.
+    let first = w
+        .store
+        .search(&seek_of("launch date venue", 1, kept.clone()))
+        .unwrap();
+    assert_eq!(first.hits, confined.hits[..1]);
+    assert_eq!(first.matched, Some(3));
+
+    // Asked for every word, it is the same: of the statements that hold
+    // "launch" and "date", the two of that source.
+    let mut every = seek_of("launch date", 10, kept.clone());
+    every.matching = core_memory_contract::RecallMatch::All;
+    let found: BTreeSet<BeadId> = w
+        .store
+        .search(&every)
+        .unwrap()
+        .hits
+        .iter()
+        .map(|hit| hit.bead_id)
+        .collect();
+    assert_eq!(found, BTreeSet::from([ids[0], ids[1]]));
+
+    // A recall searches as the search does: its matches are the search's
+    // hits, in the same order.
+    let mut asked = ask("launch date venue");
+    asked.follow = 0;
+    asked.sources = kept;
+    let answer = w.store.recall(&asked).unwrap();
+    assert_eq!(answer.found, RecallFound::Matched);
+    assert_eq!(
+        answer.beads.iter().map(|b| b.bead_id).collect::<Vec<_>>(),
+        confined
+            .hits
+            .iter()
+            .map(|hit| hit.bead_id)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        answer
+            .beads
+            .iter()
+            .all(|b| b.event.as_ref().unwrap().key.source_ns == NOTES)
+    );
+}
+
+#[test]
+fn a_source_is_named_whole_and_a_name_that_matches_none_finds_nothing() {
+    let mut w = world();
+    let note = bead(
+        &mut w,
+        &from(NOTES, said("a", 0, "The launch date is set.")),
+    );
+    bead(&mut w, &said("b", 1, "The launch date is public."));
+    let found = |w: &mut World, sources: Sources| {
+        let answer = w
+            .store
+            .search(&seek_of("launch date", 10, sources))
+            .unwrap();
+        (
+            answer.found,
+            answer.matched,
+            answer
+                .hits
+                .iter()
+                .map(|hit| hit.bead_id)
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        found(&mut w, Sources::Only(named(&[NOTES]))),
+        (RecallFound::Matched, Some(1), vec![note])
+    );
+
+    // The start of a name, a name in other letters and a name that was
+    // never used are each another source, and the answer is that of a
+    // search that found nothing: it does not say which names exist.
+    let nothing = (RecallFound::NoMatch, Some(0), Vec::new());
+    for other in [
+        "claude-code",
+        "claude-code/",
+        "Claude-Code/Memory",
+        "no/such",
+    ] {
+        assert_eq!(found(&mut w, Sources::Only(named(&[other]))), nothing);
+    }
+    // Left out, such a name leaves nothing out.
+    assert_eq!(
+        found(&mut w, Sources::Except(named(&["claude-code", "no/such"]))).1,
+        Some(2)
+    );
+    // Named with one that is used, it adds nothing.
+    assert_eq!(
+        found(&mut w, Sources::Only(named(&[NOTES, "no/such"]))),
+        (RecallFound::Matched, Some(1), vec![note])
+    );
+
+    // What a source said in a scope the caller did not name is not found
+    // by the source's name either.
+    bead(
+        &mut w,
+        &from(
+            NOTES,
+            said_in("other", "p", 2, "Their launch date is a secret."),
+        ),
+    );
+    let mut asked = seek_of("launch date", 10, Sources::Only(named(&[NOTES])));
+    asked.scopes = only(&["acme"]);
+    let answer = w.store.search(&asked).unwrap();
+    assert_eq!(answer.matched, Some(1));
+    assert_eq!(answer.hits[0].bead_id, note);
+
+    // An erased statement has no source any more. It is found by neither
+    // list.
+    let (gone, _) = w.accept(&from(NOTES, said("g", 3, "The launch date was a rumour.")));
+    w.db.connect()
+        .execute(
+            "SELECT core_memory.erase_event($1, 'user_request', 'test')",
+            &[&gone.0],
+        )
+        .unwrap();
+    assert_eq!(found(&mut w, Sources::Only(named(&[NOTES]))).1, Some(2));
+    assert_eq!(
+        found(&mut w, Sources::Except(named(&["no/such"]))).1,
+        Some(3)
+    );
+}
+
+#[test]
+fn chunks_and_sources_together_search_what_both_allow() {
+    let mut w = world();
+    let note = ChunkId(
+        bead(
+            &mut w,
+            &from(NOTES, said("a", 0, "The launch date is set.")),
+        )
+        .0,
+    );
+    let other = ChunkId(
+        bead(
+            &mut w,
+            &from(NOTES, said("b", 1, "The launch date may slip.")),
+        )
+        .0,
+    );
+    let message = ChunkId(bead(&mut w, &said("c", 2, "The launch date is public.")).0);
+
+    let found = |w: &mut World, chunks: &[ChunkId], sources: Sources| {
+        let mut asked = seek_in("launch date", 10, chunks);
+        asked.sources = sources;
+        let answer = w.store.search(&asked).unwrap();
+        (
+            answer.matched,
+            answer
+                .hits
+                .iter()
+                .map(|hit| hit.bead_id.0)
+                .collect::<BTreeSet<Uuid>>(),
+        )
+    };
+    // A chunk is searched when it is named and its source is searched.
+    assert_eq!(
+        found(&mut w, &[note, message], Sources::Only(named(&[NOTES]))),
+        (Some(1), BTreeSet::from([note.0]))
+    );
+    assert_eq!(
+        found(&mut w, &[note, message], Sources::Except(named(&[NOTES]))),
+        (Some(1), BTreeSet::from([message.0]))
+    );
+    // Neither widens the other: a chunk of the source that was not named
+    // is not searched, and a named chunk of another source is not either.
+    assert_eq!(
+        found(&mut w, &[message], Sources::Only(named(&[NOTES]))),
+        (Some(0), BTreeSet::new())
+    );
+    assert_eq!(
+        found(&mut w, &[note, other, message], Sources::All),
+        (Some(3), BTreeSet::from([note.0, other.0, message.0]))
+    );
+}
+
+#[test]
+fn a_recall_kept_to_a_source_follows_arrows_out_of_it() {
+    let mut w = world();
+    let note = bead(
+        &mut w,
+        &from(NOTES, said("n1", 0, "The launch is on Thursday.")),
+    );
+    let reason = bead(&mut w, &said("1", 3, "Thursday suits the press."));
+    let moved = bead(&mut w, &said("2", 5, "We moved the launch: Friday now."));
+    let later = bead(
+        &mut w,
+        &from(NOTES, said("n2", 8, "The venue for the launch is booked.")),
+    );
+    bead(
+        &mut w,
+        &said("3", 9, "The caterer needs the venue by noon."),
+    );
+    judge(
+        &mut w,
+        &[
+            ("Friday now", "The launch is on Thursday", "repl"),
+            ("The caterer", "The venue for the launch", "enables"),
+        ],
+    );
+
+    // Of the two statements that hold the word, only the note is searched.
+    // A judge read it as replaced, and what replaced it follows it, though
+    // another source said it: a filter chooses what is searched, never what
+    // an answer says of it.
+    let mut asked = ask("Thursday");
+    asked.sources = Sources::Only(named(&[NOTES]));
+    let answer = w.store.recall(&asked).unwrap();
+    assert_eq!(
+        told(&answer),
+        [
+            pair("The launch is on Thursday.", "match"),
+            pair("We moved the launch: Friday now.", "successor"),
+        ]
+    );
+    assert_eq!(answer.beads[0].bead_id, note);
+    assert!(!answer.beads[0].current);
+    assert_eq!(answer.beads[0].ended_by, Some(moved));
+    assert_eq!(answer.beads[1].bead_id, moved);
+    assert_eq!(answer.beads[1].via, RecallVia::Successor { of: note });
+    assert_eq!(
+        answer.beads[1].event.as_ref().unwrap().key.source_ns,
+        "slack/T01"
+    );
+    // The message that only holds the word is not a match.
+    assert!(answer.beads.iter().all(|b| b.bead_id != reason));
+
+    // An arrow from a match is followed to a statement of another source.
+    let mut asked = ask("venue booked");
+    asked.sources = Sources::Only(named(&[NOTES]));
+    let answer = w.store.recall(&asked).unwrap();
+    assert_eq!(
+        told(&answer),
+        [
+            pair("The venue for the launch is booked.", "match"),
+            pair("The caterer needs the venue by noon.", "linked 1"),
+        ]
+    );
+    assert_eq!(answer.beads[0].bead_id, later);
+    assert_eq!(answer.arrows.len(), 1);
+
+    // Left out, the notes are not searched, and are still reached: the
+    // message is the match and the note comes one step from it.
+    let mut asked = ask("caterer venue");
+    asked.sources = Sources::Except(named(&[NOTES]));
+    assert_eq!(
+        told(&w.store.recall(&asked).unwrap()),
+        [
+            pair("The caterer needs the venue by noon.", "match"),
+            pair("The venue for the launch is booked.", "linked 1"),
+        ]
+    );
 }
 
 #[test]

@@ -1,0 +1,16 @@
+{
+  "name": "core-memory",
+  "version": "0.1.0",
+  "description": "Keeps what is said in Claude Code sessions in your own Core Memory database, and lets Claude look it up.",
+  "author": {
+    "name": "Core Memory"
+  },
+  "homepage": "https://github.com/JohnnyFiv3r/Core-Memory",
+  "repository": "https://github.com/JohnnyFiv3r/Core-Memory",
+  "license": "Apache-2.0",
+  "keywords": [
+    "memory",
+    "recall",
+    "postgresql"
+  ]
+}

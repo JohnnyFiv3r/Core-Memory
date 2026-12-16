@@ -260,6 +260,55 @@ fn recall_prints_the_text_that_holds_the_words() {
     let confined = &q.ok(&["search", "Northwind", "renewal", "--chunk", &one])[0];
     assert_eq!(ids(&confined["hits"], "bead_id"), [one]);
     assert_eq!(confined["matched"], 1);
+    // Kept to the source that sent the record, the search finds it as
+    // before. With that source left out, nothing holds the words.
+    let kept = &q.ok(&[
+        "search",
+        "Northwind",
+        "renewal",
+        "--source",
+        "salesforce/prod",
+    ])[0];
+    assert_eq!(
+        (ids(&kept["hits"], "bead_id"), &kept["matched"]),
+        (ids(&searched["hits"], "bead_id"), &searched["matched"])
+    );
+    let left = &q.ok(&[
+        "search",
+        "Northwind",
+        "renewal",
+        "--except-source",
+        "salesforce/prod",
+    ])[0];
+    assert_eq!(
+        (&left["found"], &left["matched"]),
+        (&json!("no_match"), &json!(0))
+    );
+    let elsewhere = &q.ok(&["recall", "Northwind", "--source", "slack/T01"])[0];
+    assert_eq!(elsewhere["found"], "no_match");
+    // A name that could not be a source's is refused, and so are the two
+    // lists together.
+    let refused = q.run(&["search", "Northwind", "--source", ""]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr(&refused).contains("must name between 1 and 32 sources"),
+        "{}",
+        stderr(&refused)
+    );
+    let both = q.run(&[
+        "recall",
+        "Northwind",
+        "--source",
+        "slack/T01",
+        "--except-source",
+        "docs/drive",
+    ]);
+    assert!(!both.status.success());
+    assert!(
+        stderr(&both).contains("cannot be used with"),
+        "{}",
+        stderr(&both)
+    );
     let refused = q.run(&["search", "Northwind", "--depth", "2001"]);
     assert_eq!(refused.status.code(), Some(1));
     assert!(
@@ -1882,13 +1931,20 @@ fn new_beads_are_judged_and_what_the_judge_said_is_exported() {
         )
     );
 
-    // Admission queues every bead for the judge. There are five kinds of
+    // Admission queues every bead for the judge. There are six kinds of
     // work, and a line for each.
     q.ok(&["ingest", "--input", "events.jsonl"]);
     let status = q.ok(&["read", "status"]);
     assert_eq!(
         status.iter().map(|line| &line["work"]).collect::<Vec<_>>(),
-        ["chunk_read", "tool_read", "judge", "second_read", "embed"]
+        [
+            "chunk_read",
+            "tool_read",
+            "judge",
+            "second_read",
+            "pair_read",
+            "embed"
+        ]
     );
     assert_eq!(queue_of(&status, "judge")["ready"], 4);
 
@@ -2152,6 +2208,289 @@ fn new_beads_are_judged_and_what_the_judge_said_is_exported() {
             .any(|edge| edge["arrow"] == "repl")
     );
     assert_eq!(of_kind(&after, "erasure").len(), 1);
+}
+
+#[test]
+fn a_pair_an_operator_names_is_read_by_the_command_and_answered_from_what_is_stored() {
+    let model = StandIn::start();
+    let destination = model.addr.to_string();
+    let q = Quickstart::ready();
+    // A judge that reads one bead beside the one before it, so a decision
+    // and what changes it are never in one read with other talk between.
+    q.configure(&format!(
+        "\n[judge]\nbinding = \"local\"\ndebounce_ms = 0\nmax_new_beads = 1\nmax_window_beads = 1\nmax_conflict_beads = 0\n{}",
+        model.binding()
+    ));
+    let said = |id: &str, at: &str, text: &str| {
+        format!(
+            r#"{{"scope":"acme","source_ns":"slack/T01","external_id":"{id}","profile_id":"core.chat_transcript","occurred_at":{{"at":"{at}","precision":"second"}},"media_type":"text/plain","content":{{"text":"{text}"}},"parser_contract_version":"slack-export/1"}}"#
+        )
+    };
+    std::fs::write(
+        q.dir.path().join("far.jsonl"),
+        [
+            said(
+                "C1/1",
+                "2026-10-20T15:00:00Z",
+                "Billing migration: we're going with the phased cutover.",
+            ),
+            said("C1/2", "2026-10-22T12:00:00Z", "Lunch was good."),
+            said(
+                "C1/3",
+                "2026-10-25T10:00:00Z",
+                "Change of plan: big bang cutover on November 3 after all.",
+            ),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    q.ok(&["ingest", "--input", "far.jsonl"]);
+    q.ok(&["scope", "allow", "acme", "--binding", "local"]);
+    let rounds = q.ok(&["read", "run"]);
+    assert_eq!(sum(&judged(&rounds), "verdicts"), 2, "{rounds:?}");
+    let records = q.ok(&["export"]);
+    assert!(of_kind(&records, "edge").is_empty());
+    let bead = |holds: &str| -> String {
+        of_kind(&records, "chunk")
+            .iter()
+            .find(|chunk| chunk["text"].as_str().unwrap().contains(holds))
+            .unwrap_or_else(|| panic!("no chunk holds {holds}"))["chunk_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (decision, lunch, change) = (
+        bead("phased cutover"),
+        bead("Lunch"),
+        bead("Change of plan"),
+    );
+    let pair = |request: &str, bead: &str, other: &str| -> (Option<i32>, Value) {
+        let output = q.run(&[
+            "read",
+            "pair",
+            "--workspace",
+            "demo",
+            "--request",
+            request,
+            bead,
+            other,
+        ]);
+        let mut printed = lines(&output);
+        assert_eq!(printed.len(), 1, "{}", stderr(&output));
+        (output.status.code(), printed.remove(0))
+    };
+
+    // The change is read beside the decision, and what it would end is
+    // checked before it is written. One line says all of it.
+    let sent = model.requests().len();
+    let (code, line) = pair("review-1", &change, &decision);
+    assert_eq!(code, Some(0), "{line}");
+    assert_eq!(model.requests().len(), sent + 2);
+    assert_eq!(
+        (
+            &line["workspace"],
+            &line["request"],
+            &line["bead"],
+            &line["other"]
+        ),
+        (
+            &json!("demo"),
+            &json!("review-1"),
+            &json!(change),
+            &json!(decision)
+        )
+    );
+    assert_eq!(
+        (&line["state"], &line["final"], &line["problem"]),
+        (&json!("judged"), &json!(true), &Value::Null)
+    );
+    let calls = line["calls"].as_array().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| (
+                call["purpose"].as_str().unwrap(),
+                call["attempt"].as_u64().unwrap(),
+                call["result"].as_str().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [("pair_read", 1, "accepted"), ("second_read", 1, "accepted")]
+    );
+    assert!(calls.iter().all(|call| {
+        call["input_tokens"].as_u64().is_some_and(|n| n > 0)
+            && call["output_tokens"].as_u64().is_some_and(|n| n > 0)
+            && call["reserved_tokens"].as_u64().is_some_and(|n| n > 0)
+            && call["finished_at"].is_string()
+    }));
+    assert_eq!(
+        line["sent"],
+        json!([calls[0]["call_id"], calls[1]["call_id"]])
+    );
+    assert_eq!(
+        line["check"],
+        json!({"state": "made", "call_id": calls[1]["call_id"]})
+    );
+    let verdicts = line["verdicts"].as_array().unwrap();
+    assert_eq!(
+        verdicts
+            .iter()
+            .map(|verdict| (
+                verdict["read_no"].as_u64().unwrap(),
+                verdict["verdict"].as_str().unwrap(),
+                verdict["arrow"].as_str().unwrap(),
+                &verdict["call_id"]
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (1, "leadsto", "repl", &calls[0]["call_id"]),
+            (2, "leadsto", "repl", &calls[1]["call_id"])
+        ]
+    );
+    assert_eq!(verdicts[0]["note"], "awaits_second_read");
+    let edges = line["effects"]["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(
+        (
+            &edges[0]["arrow"],
+            &edges[0]["from_bead"],
+            &edges[0]["to_bead"],
+            &edges[0]["call_id"]
+        ),
+        (
+            &json!("repl"),
+            &json!(change),
+            &json!(decision),
+            &calls[1]["call_id"]
+        )
+    );
+    // Nothing of it is text.
+    let text = line.to_string();
+    assert!(
+        !text.contains("cutover") && !text.contains("Billing"),
+        "{text}"
+    );
+    // Each call showed the two beads and no other, and both went where
+    // the scope allowed.
+    for request in &model.requests()[sent..] {
+        let shown: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let memories = shown["memories"].as_array().unwrap();
+        assert_eq!(memories.len(), 2, "{shown}");
+        assert!(
+            !memories
+                .iter()
+                .any(|memory| memory["text"].as_str().unwrap().contains("Lunch"))
+        );
+    }
+    assert!(!destination.is_empty());
+
+    // What it wrote is in the export as what any read writes, under the
+    // same keys: a host meets nothing here that the export does not give.
+    let exported = q.ok(&["export"]);
+    for record in verdicts.iter().chain(edges) {
+        assert!(exported.contains(record), "{record}");
+    }
+    assert_eq!(of_kind(&exported, "verdict").len(), 4);
+
+    // Asked again, the request makes no call and prints what is stored.
+    let (code, again) = pair("review-1", &change, &decision);
+    assert_eq!(code, Some(0));
+    assert_eq!(model.requests().len(), sent + 2);
+    assert_eq!(again["sent"], json!([]));
+    for field in ["state", "calls", "verdicts", "check", "effects"] {
+        assert_eq!(again[field], line[field], "{field}");
+    }
+
+    // The name is these two beads' for good.
+    let (code, reused) = pair("review-1", &change, &lunch);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        (&reused["state"], &reused["problem"]),
+        (&json!("refused"), &json!("request_reused"))
+    );
+    assert!(reused.get("calls").is_none());
+    // A bead, or a workspace, that is not there.
+    let nowhere = "00000000-0000-4000-8000-000000000000";
+    let (code, unknown) = pair("review-2", &change, nowhere);
+    assert_eq!(code, Some(3));
+    assert_eq!(
+        (
+            &unknown["state"],
+            &unknown["problem"],
+            &unknown["problem_bead"]
+        ),
+        (&json!("refused"), &json!("unknown_bead"), &json!(nowhere))
+    );
+    let output = q.run(&[
+        "read",
+        "pair",
+        "--workspace",
+        "elsewhere",
+        "--request",
+        "review-2",
+        &change,
+        &decision,
+    ]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(lines(&output)[0]["problem"], "unknown_workspace");
+    // Something that is not an ID at all is a mistake in the command.
+    let output = q.run(&[
+        "read",
+        "pair",
+        "--workspace",
+        "demo",
+        "--request",
+        "review-2",
+        &change,
+        "the decision",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(lines(&output).is_empty());
+    assert!(
+        stderr(&output).contains("is not a bead ID"),
+        "{}",
+        stderr(&output)
+    );
+
+    // Without the scope's consent nothing is sent. The request is kept,
+    // and decided afresh when it is asked again.
+    q.ok(&["scope", "disallow", "acme", "--destination", &destination]);
+    let (code, withheld) = pair("review-3", &lunch, &decision);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        (
+            &withheld["state"],
+            &withheld["final"],
+            &withheld["problem"],
+            &withheld["sent"]
+        ),
+        (
+            &json!("not_read"),
+            &json!(false),
+            &json!("no_consent"),
+            &json!([])
+        )
+    );
+    assert_eq!(withheld["calls"], json!([]));
+    assert_eq!(model.requests().len(), sent + 2);
+    q.ok(&["scope", "allow", "acme", "--binding", "local"]);
+    let (code, read) = pair("review-3", &lunch, &decision);
+    assert_eq!(code, Some(0), "{read}");
+    assert_eq!(model.requests().len(), sent + 3);
+    assert_eq!(
+        (&read["state"], &read["check"]["state"]),
+        (&json!("judged"), &json!("not_needed"))
+    );
+    assert_eq!(read["verdicts"][0]["verdict"], "none");
+
+    // The work of a pair is done when its read is: nothing of it is left
+    // in the queue, and no other queued work was taken.
+    let status = q.ok(&["read", "status"]);
+    let left = queue_of(&status, "pair_read");
+    assert_eq!(
+        (&left["ready"], &left["leased"], &left["failed"]),
+        (&json!(0), &json!(0), &json!(0))
+    );
 }
 
 #[test]
@@ -2570,4 +2909,314 @@ fn an_embedder_must_name_a_provider_that_embeds() {
         "{}",
         stderr(&refused)
     );
+}
+
+/// A local responder that takes requests in and never answers. It keeps
+/// what a gateway's record would: the ID each request carried under
+/// `x-client-request-id`.
+struct Silent {
+    addr: std::net::SocketAddr,
+    carried: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    taken_in: std::sync::mpsc::Receiver<()>,
+}
+
+impl Silent {
+    fn start() -> Self {
+        use std::io::{BufRead, Read};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let carried = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tell, taken_in) = std::sync::mpsc::channel();
+        let record = carried.clone();
+        std::thread::spawn(move || {
+            // Connections are kept, so that none is answered or closed
+            // from this side.
+            let mut kept = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let (mut length, mut id) = (0usize, None);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap_or(0);
+                        } else if name.eq_ignore_ascii_case("x-client-request-id") {
+                            id = Some(value.trim().to_string());
+                        }
+                    }
+                }
+                let mut body = vec![0u8; length];
+                if reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                record.lock().unwrap().push(id);
+                let _ = tell.send(());
+                kept.push(stream);
+            }
+        });
+        Self {
+            addr,
+            carried,
+            taken_in,
+        }
+    }
+
+    fn carried(&self) -> Vec<Option<String>> {
+        self.carried.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn a_call_whose_worker_was_killed_is_shown_open_and_resolved_from_the_record_of_its_id() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let model = Silent::start();
+    let q = Quickstart::ready();
+    // A judge whose calls carry their IDs. Its lease is the shortest a
+    // two-second timeout allows, so the test waits for it only once.
+    q.configure(&format!(
+        "\n[judge]\nbinding = \"local\"\ndebounce_ms = 0\nlease_ms = 14000\n\n[[binding]]\nid = \"local\"\nprovider = \"openai-compatible\"\nendpoint = \"http://{}/v1\"\nmodel = \"stand-in-1\"\nmax_output_tokens = 512\ntimeout_ms = 2000\nrequest_id_header = \"x-client-request-id\"\n",
+        model.addr
+    ));
+    let said = |id: &str, at: &str, text: &str| {
+        format!(
+            r#"{{"scope":"acme","source_ns":"slack/T01","external_id":"{id}","profile_id":"core.chat_transcript","occurred_at":{{"at":"{at}","precision":"second"}},"media_type":"text/plain","content":{{"text":"{text}"}},"parser_contract_version":"slack-export/1"}}"#
+        )
+    };
+    std::fs::write(
+        q.dir.path().join("two.jsonl"),
+        [
+            said("C1/1", "2026-10-20T15:00:00Z", "The launch is on Thursday."),
+            said(
+                "C1/2",
+                "2026-10-25T10:00:00Z",
+                "The launch moves to Friday.",
+            ),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    q.ok(&["ingest", "--input", "two.jsonl"]);
+    q.ok(&["scope", "allow", "acme", "--binding", "local"]);
+    // `check` says which bindings' calls carry their IDs.
+    let checked = q.ok(&["check"]);
+    assert!(
+        checked
+            .iter()
+            .any(|l| l["binding"] == "local" && l["request_id_header"] == "x-client-request-id"),
+        "{checked:?}"
+    );
+    let records = q.ok(&["export"]);
+    let bead = |holds: &str| -> String {
+        of_kind(&records, "chunk")
+            .iter()
+            .find(|chunk| chunk["text"].as_str().unwrap().contains(holds))
+            .unwrap_or_else(|| panic!("no chunk holds {holds}"))["chunk_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (thursday, friday) = (bead("Thursday"), bead("Friday"));
+    let pair = ["read", "pair", "--workspace", "demo", "--request", "r-1"];
+
+    // A worker is asked to read the pair. The responder takes its request
+    // in, and the worker is killed before any reply.
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_core-memory"))
+        .args(pair)
+        .args([&friday, &thursday])
+        .current_dir(q.dir.path())
+        .env("CORE_MEMORY_DATABASE_URL", &q.db.url)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    model
+        .taken_in
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the request");
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+
+    // One line for the call: permitted, with what it reserved, and nothing
+    // of how it ended. While its lease runs it is being made as far as
+    // anyone can tell, and no finding is taken.
+    let call = |args: &[&str]| -> (Option<i32>, Vec<Value>) {
+        let output = q.run(args);
+        (output.status.code(), lines(&output))
+    };
+    let (code, open) = call(&["call", "open", "--workspace", "demo"]);
+    assert_eq!((code, open.len()), (Some(0), 1), "{open:?}");
+    let shown = &open[0];
+    assert_eq!(
+        (
+            &shown["purpose"],
+            &shown["attempt"],
+            &shown["effective"],
+            &shown["open"],
+            &shown["resolvable"],
+            &shown["request_id_header"]
+        ),
+        (
+            &json!("pair_read"),
+            &json!(1),
+            &json!("in_flight"),
+            &json!(true),
+            &json!(true),
+            &json!("x-client-request-id")
+        )
+    );
+    assert!(shown["reserved_tokens"].as_u64().is_some_and(|n| n > 0));
+    for unknown in ["result", "input_tokens", "output_tokens", "finished_at"] {
+        assert!(shown[unknown].is_null(), "{unknown}: {shown}");
+    }
+    assert!(shown["resolution"].is_null());
+    let id = shown["call_id"].as_str().unwrap().to_string();
+    let (binding_rev, destination) = (
+        shown["binding_rev"].as_str().unwrap().to_string(),
+        shown["destination"].as_str().unwrap().to_string(),
+    );
+    assert_eq!(destination, model.addr.to_string());
+    // The responder's record holds one request, and it carried this ID.
+    assert_eq!(model.carried(), [Some(id.clone())]);
+    let resolve = |finding: &str, attempt: &str, reference: &str, id: &str| {
+        call(&[
+            "call",
+            "resolve",
+            "--workspace",
+            "demo",
+            "--purpose",
+            "pair_read",
+            "--binding-rev",
+            &binding_rev,
+            "--destination",
+            &destination,
+            "--attempt",
+            attempt,
+            "--finding",
+            finding,
+            "--evidence",
+            "gateway_record",
+            "--reference",
+            reference,
+            id,
+        ])
+    };
+    let answered = |answer: &(Option<i32>, Vec<Value>)| -> (Option<i32>, String) {
+        assert_eq!(answer.1.len(), 1, "{answer:?}");
+        (
+            answer.0,
+            answer.1[0]["result"].as_str().unwrap().to_string(),
+        )
+    };
+    let early = resolve("processed", "1", "gateway-log:0001", &id);
+    assert_eq!(answered(&early), (Some(75), "in_flight".to_string()));
+
+    // The lease runs out. Nobody has accounted for the call, and the
+    // request it was made for is not read again.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (_, shown) = call(&["call", "show", "--workspace", "demo", &id]);
+        if shown[0]["effective"] == "unresolved" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the lease did not run out");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let again = q.run(&[
+        "read",
+        "pair",
+        "--workspace",
+        "demo",
+        "--request",
+        "r-1",
+        &friday,
+        &thursday,
+    ]);
+    let asked = lines(&again);
+    assert_eq!(asked[0]["state"], "in_doubt", "{asked:?}");
+    assert_eq!(model.carried().len(), 1);
+
+    // Evidence about another permit is not taken for this one, and a call
+    // the workspace does not have is not found.
+    let wrong = resolve("processed", "2", "gateway-log:0001", &id);
+    assert_eq!(answered(&wrong), (Some(1), "not_this_call".to_string()));
+    let missing = resolve(
+        "processed",
+        "1",
+        "gateway-log:0001",
+        "00000000-0000-4000-8000-000000000001",
+    );
+    assert_eq!(answered(&missing), (Some(3), "unknown_call".to_string()));
+    let (code, none) = call(&[
+        "call",
+        "show",
+        "--workspace",
+        "demo",
+        "00000000-0000-4000-8000-000000000001",
+    ]);
+    assert_eq!(
+        (code, &none[0]["result"]),
+        (Some(3), &json!("unknown_call"))
+    );
+
+    // What the record shows is given, and given again after an answer
+    // that was lost. A finding that says otherwise is refused.
+    let first = resolve("processed", "1", "gateway-log:0001", &id);
+    assert_eq!(answered(&first), (Some(0), "resolved".to_string()));
+    let repeat = resolve("processed", "1", "gateway-log:0001", &id);
+    assert_eq!(answered(&repeat), (Some(0), "unchanged".to_string()));
+    let contrary = resolve("not_processed", "1", "gateway-log:0001", &id);
+    assert_eq!(answered(&contrary), (Some(1), "conflicts".to_string()));
+
+    // Read back by its ID, the call has what was found beside how it
+    // ended, which is still nothing, and the outcome that follows. What
+    // it reserved is as it was, and what it used is not made up.
+    let (code, after) = call(&["call", "show", "--workspace", "demo", &id]);
+    assert_eq!(code, Some(0));
+    let after = &after[0];
+    assert_eq!(
+        (&after["effective"], &after["open"], &after["result"]),
+        (&json!("processed"), &json!(false), &Value::Null)
+    );
+    assert_eq!(
+        (
+            &after["resolution"]["finding"],
+            &after["resolution"]["evidence"],
+            &after["resolution"]["reference"],
+            &after["resolution"]["actor"]
+        ),
+        (
+            &json!("processed"),
+            &json!("gateway_record"),
+            &json!("gateway-log:0001"),
+            &json!("operator")
+        )
+    );
+    assert!(after["resolution"]["resolved_at"].is_string());
+    assert_eq!(after["reserved_tokens"], shown["reserved_tokens"]);
+    assert!(after["input_tokens"].is_null() && after["output_tokens"].is_null());
+    assert_eq!(
+        after["work"],
+        json!({"ready": 0, "held": 0, "lapsed": 0, "failed": 0})
+    );
+    // Nothing of it is text, and no call is open.
+    let text = after.to_string();
+    assert!(
+        !text.contains("launch") && !text.contains("Friday"),
+        "{text}"
+    );
+    let (code, open) = call(&["call", "open", "--workspace", "demo"]);
+    assert_eq!((code, open.len()), (Some(0), 0));
+
+    // No call was made because of any of it, and nothing was judged.
+    assert_eq!(model.carried().len(), 1);
+    let records = q.ok(&["export"]);
+    assert!(of_kind(&records, "verdict").is_empty());
+    assert!(of_kind(&records, "edge").is_empty());
 }

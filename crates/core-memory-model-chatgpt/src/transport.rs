@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use core_memory_core::model::{
-    BindingConfig, ModelRequest, ModelResponse, ModelTransport, TransportError,
+    BindingConfig, CallId, ModelRequest, ModelResponse, ModelTransport, TransportError,
 };
 use core_memory_model_http::HttpClient;
 use serde::Serialize;
@@ -174,6 +174,15 @@ impl ChatGptTransport {
                 ));
             }
         }
+        // Nothing the plan offers finds a request again by an ID its
+        // sender chose. A receipt that said the call carried one would
+        // promise a lookup nobody can make.
+        if binding.request_id_header.is_some() {
+            return Err(format!(
+                "binding `{id}`: the ChatGPT plan keeps no record a call can be found in by an \
+                 ID of its own; remove request_id_header"
+            ));
+        }
         Ok(())
     }
 
@@ -331,6 +340,8 @@ impl ModelTransport for ChatGptTransport {
         &self,
         binding: &BindingConfig,
         request: &ModelRequest,
+        // Never sent: the plan's binding names no header for it.
+        _: Option<CallId>,
     ) -> Result<ModelResponse, TransportError> {
         Self::check_settings(binding).map_err(|message| TransportError::Permanent { message })?;
         // The call goes where the binding says, and the binding may say
@@ -441,7 +452,7 @@ mod tests {
         let f = signed_in(|_| {});
         let (url, server) = serve(1, |_| sse_reply("{\"items\": []}"));
         let response = transport(&f.path, &url)
-            .send(&binding(&format!("{url}/v1")), &request())
+            .send(&binding(&format!("{url}/v1")), &request(), None)
             .unwrap();
         assert_eq!(response.text, "{\"items\": []}");
         let received = server.join().unwrap().remove(0);
@@ -496,11 +507,21 @@ mod tests {
                 .unwrap_err()
                 .contains("signed_in")
         );
+        // The plan keeps no record a call could be found in afterwards, so
+        // a binding that would have its calls carry their IDs is refused
+        // before it promises what cannot be kept.
+        let mut b = binding(ENDPOINT);
+        b.request_id_header = Some("x-client-request-id".into());
+        assert!(
+            ChatGptTransport::check_binding(&b)
+                .unwrap_err()
+                .contains("request_id_header")
+        );
         // The transport itself sends a token nowhere else.
         let f = signed_in(|_| {});
         let t = ChatGptTransport::new(f.path.clone(), HttpClient::new(Duration::from_secs(1)));
         let err = t
-            .send(&binding("https://proxy.example.com/v1"), &request())
+            .send(&binding("https://proxy.example.com/v1"), &request(), None)
             .unwrap_err();
         assert!(matches!(err, TransportError::Permanent { .. }), "{err:?}");
     }
@@ -511,7 +532,7 @@ mod tests {
         let unreachable = "http://127.0.0.1:9";
         let check = |f: &Fixture| {
             transport(&f.path, unreachable)
-                .send(&binding(&format!("{unreachable}/v1")), &request())
+                .send(&binding(&format!("{unreachable}/v1")), &request(), None)
                 .unwrap_err()
         };
         let no_consent = signed_in(|c| c.background_use = None);
@@ -542,7 +563,7 @@ mod tests {
         ));
         let dir = tempfile::tempdir().unwrap();
         let err = transport(&dir.path().join("none.json"), unreachable)
-            .send(&binding(&format!("{unreachable}/v1")), &request())
+            .send(&binding(&format!("{unreachable}/v1")), &request(), None)
             .unwrap_err();
         assert!(matches!(err, TransportError::SignInRequired { .. }));
         let _ = &no_consent.host;
@@ -571,7 +592,7 @@ mod tests {
             }
         });
         transport(&f.path, &url)
-            .send(&binding(&format!("{url}/v1")), &request())
+            .send(&binding(&format!("{url}/v1")), &request(), None)
             .unwrap();
         let received = server.join().unwrap();
         let form = &received[0].body;
@@ -624,7 +645,7 @@ mod tests {
             .into_iter()
             .map(|t| {
                 let endpoint = endpoint.clone();
-                std::thread::spawn(move || t.send(&binding(&endpoint), &request()))
+                std::thread::spawn(move || t.send(&binding(&endpoint), &request(), None))
             })
             .collect();
         for call in calls {
@@ -655,7 +676,7 @@ mod tests {
                 .to_string();
             let (url, _server) = serve(1, move |_| Reply::json(400, body.clone()));
             let err = transport(&f.path, &url)
-                .send(&binding(&format!("{url}/v1")), &request())
+                .send(&binding(&format!("{url}/v1")), &request(), None)
                 .unwrap_err();
             let TransportError::SignInRequired { message } = &err else {
                 panic!("{code}: {err:?}");
@@ -673,7 +694,7 @@ mod tests {
             Reply::json(401, r#"{"error": {"code": "refresh_token_reused"}}"#)
         });
         assert!(matches!(
-            transport(&f.path, &url).send(&binding(&format!("{url}/v1")), &request()),
+            transport(&f.path, &url).send(&binding(&format!("{url}/v1")), &request(), None),
             Err(TransportError::SignInRequired { .. })
         ));
     }
@@ -683,7 +704,7 @@ mod tests {
         let f = signed_in(expired);
         let (url, _server) = serve(1, |_| Reply::json(401, r#"{"error": "invalid_client"}"#));
         let err = transport(&f.path, &url)
-            .send(&binding(&format!("{url}/v1")), &request())
+            .send(&binding(&format!("{url}/v1")), &request(), None)
             .unwrap_err();
         let TransportError::Permanent { message } = &err else {
             panic!("{err:?}");
@@ -692,7 +713,7 @@ mod tests {
         let f2 = signed_in(expired);
         let (url, _server) = serve(1, |_| Reply::json(503, "{}"));
         assert!(matches!(
-            transport(&f2.path, &url).send(&binding(&format!("{url}/v1")), &request()),
+            transport(&f2.path, &url).send(&binding(&format!("{url}/v1")), &request(), None),
             Err(TransportError::Transient { .. })
         ));
         for f in [f, f2] {
@@ -722,10 +743,10 @@ mod tests {
         let endpoint = format!("{url}/v1");
         // One request, no hidden retry: the 401 is the answer.
         assert!(matches!(
-            t.send(&binding(&endpoint), &request()),
+            t.send(&binding(&endpoint), &request(), None),
             Err(TransportError::SignInRequired { .. })
         ));
-        t.send(&binding(&endpoint), &request()).unwrap();
+        t.send(&binding(&endpoint), &request(), None).unwrap();
         let lines: Vec<_> = server
             .join()
             .unwrap()
@@ -753,7 +774,7 @@ mod tests {
             )
         });
         let err = transport(&f.path, &url)
-            .send(&binding(&format!("{url}/v1")), &request())
+            .send(&binding(&format!("{url}/v1")), &request(), None)
             .unwrap_err();
         let shown = format!("{err} {err:?}");
         assert!(!shown.contains("access-token-secret"), "{shown}");

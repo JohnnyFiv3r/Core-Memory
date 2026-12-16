@@ -25,7 +25,9 @@ use core_memory_contract::{
     RecallMatch, RecallMeaning, RecallVia, RecallWords, RecalledArrow, RecalledBead, RecalledChunk,
     RecalledEvent, SEARCH_MAX_DEPTH, SearchAnswer, SearchHit, TimeBasis, Timestamp,
 };
-use core_memory_core::{MeaningLeg, QuestionVector, RecallQuery, Search, SearchQuery, StoreError};
+use core_memory_core::{
+    MeaningLeg, QuestionVector, RecallQuery, ScopeGrants, Search, SearchQuery, Sources, StoreError,
+};
 use postgres::Transaction;
 use postgres::error::SqlState;
 use postgres::types::Json;
@@ -33,7 +35,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::connect::SearchLimits;
-use crate::embed::{chosen, dimensions, named, vector_schema};
+use crate::embed::{SourceOf, chosen, dimensions, from_sources, listed, named, vector_schema};
 use crate::error::{backend, corrupt};
 use crate::store::{PostgresStore, read_transaction, to_u32, to_u64};
 
@@ -81,6 +83,16 @@ fn ender_of(bead: &str) -> String {
                WHERE rv.revises = {bead}.event_id
                ORDER BY (nc.ordinal IS NOT DISTINCT FROM oc.ordinal) DESC, n.seq
                LIMIT 1))"
+    )
+}
+
+/// The arrow of a judge that ended the bead aliased `bead`, as an
+/// expression: NULL while no arrow has. The same arrows, and the same probe
+/// of the same index, as [`ender_of`].
+fn ending_arrow_of(bead: &str) -> String {
+    format!(
+        "(SELECT x.arrow FROM core_memory.edges AS x
+           WHERE x.to_bead = {bead}.bead_id AND x.arrow IN ('repl', 'withdraws'))"
     )
 }
 
@@ -235,19 +247,49 @@ fn within<T>(
     }
 }
 
+/// What a search reads, as its statements take it: the scopes, and of what
+/// they hold the chunks named, and what the sources kept sent or the
+/// sources left out did not. `None` is no limit of that kind.
+struct Reach {
+    scopes: Option<Vec<String>>,
+    chunks: Option<Vec<Uuid>>,
+    only: Option<Vec<String>>,
+    except: Option<Vec<String>>,
+    sources: Sources,
+}
+
+impl Reach {
+    fn of(scopes: &ScopeGrants, chunks: Option<&[ChunkId]>, sources: &Sources) -> Self {
+        let (only, except) = listed(sources);
+        Reach {
+            scopes: named(scopes),
+            chunks: chosen(chunks),
+            only,
+            except,
+            sources: sources.clone(),
+        }
+    }
+
+    /// The condition that an event came from a source searched, for a
+    /// statement whose parameters `only` and `except` are this reach's.
+    fn sourced(&self, of: &SourceOf<'_>, only: u8, except: u8) -> String {
+        from_sources(&self.sources, of, only, except)
+    }
+}
+
 /// Compares the query's vector with the stored ones.
 ///
-/// Every vector of the scopes searched is compared, or of `chunks` alone
-/// where the search is confined to some: the search is exact, and its cost
-/// grows with what is searched. Only vectors the query's own embedder made
-/// are compared, and only those of scopes that allow the embedder's
+/// Every vector of what `reach` allows is compared: of the scopes
+/// searched, of the chunks named where the search is confined to some,
+/// and of the sources searched. The search is exact, and its cost grows
+/// with what is searched. Only vectors the query's own embedder made are
+/// compared, and only those of scopes that allow the embedder's
 /// destination now: a scope that has taken its consent back is no longer
 /// searched this way.
 fn nearest(
     tx: &mut Transaction<'_>,
     question: &QuestionVector,
-    scopes: &Option<Vec<String>>,
-    chunks: &Option<Vec<Uuid>>,
+    reach: &Reach,
     depth: i64,
     limits: SearchLimits,
 ) -> Result<Near, StoreError> {
@@ -255,6 +297,7 @@ fn nearest(
         return Ok(Near::NotInstalled);
     };
     let size = dimensions(&question.vector)?;
+    let searched = reach.sourced(&SourceOf::Chunk("v.chunk_id"), 9, 10);
     let sql = format!(
         "SELECT near.chunk_id, near.distance::float4
                    FROM (SELECT v.chunk_id,
@@ -265,6 +308,7 @@ fn nearest(
                           WHERE v.embedder_rev = $2 AND v.dimensions = $3
                             AND ($4::text[] IS NULL OR v.scope = ANY ($4))
                             AND ($8::uuid[] IS NULL OR v.chunk_id = ANY ($8))
+                            AND {searched}
                             AND EXISTS (SELECT 1 FROM core_memory.scope_destinations AS d
                                          WHERE d.scope = v.scope AND d.destination = $5
                                            AND d.state = 'granted')) AS near
@@ -281,11 +325,13 @@ fn nearest(
                 &question.vector,
                 &question.embedder_rev.as_bytes().as_slice(),
                 &size,
-                scopes,
+                &reach.scopes,
                 &question.destination,
                 &question.max_distance.map(f64::from),
                 &depth,
-                chunks,
+                &reach.chunks,
+                &reach.only,
+                &reach.except,
             ],
         )
     })?;
@@ -297,21 +343,25 @@ fn nearest(
 
 /// How much of what is searched a search by meaning reaches: the vectors
 /// [`nearest`] compares, and the beads of messages and tool calls in the
-/// scopes searched. Where the search is confined to `chunks`, those are
-/// the beads that hold one of them.
+/// scopes searched. Where the search is confined to chunks, those are the
+/// beads that hold one of them. Either way only what the sources searched
+/// sent is counted.
 fn compared(
     tx: &mut Transaction<'_>,
     question: &QuestionVector,
-    scopes: &Option<Vec<String>>,
-    chunks: &Option<Vec<Uuid>>,
+    reach: &Reach,
 ) -> Result<RecallCompared, StoreError> {
+    let vectors = reach.sourced(&SourceOf::Chunk("v.chunk_id"), 6, 7);
+    let beads = reach.sourced(&SourceOf::Event("b.event_id"), 6, 7);
     let row = tx
         .query_one(
-            "SELECT (SELECT pg_catalog.count(*)
+            &format!(
+                "SELECT (SELECT pg_catalog.count(*)
                        FROM core_memory.chunk_vectors AS v
                       WHERE v.embedder_rev = $1 AND v.dimensions = $2
                         AND ($3::text[] IS NULL OR v.scope = ANY ($3))
                         AND ($5::uuid[] IS NULL OR v.chunk_id = ANY ($5))
+                        AND {vectors}
                         AND EXISTS (SELECT 1 FROM core_memory.scope_destinations AS d
                                      WHERE d.scope = v.scope AND d.destination = $4
                                        AND d.state = 'granted')),
@@ -319,7 +369,8 @@ fn compared(
                         (SELECT pg_catalog.count(*)
                            FROM core_memory.beads AS b
                           WHERE b.kind IN ('chunk', 'tool') AND b.state = 'live'
-                            AND ($3::text[] IS NULL OR b.scope = ANY ($3)))
+                            AND ($3::text[] IS NULL OR b.scope = ANY ($3))
+                            AND {beads})
                     ELSE
                         (SELECT pg_catalog.count(DISTINCT b.bead_id)
                            FROM core_memory.chunks AS c
@@ -327,14 +378,18 @@ fn compared(
                              ON b.bead_id = ANY (ARRAY[c.chunk_id, c.event_id])
                             AND b.kind IN ('chunk', 'tool') AND b.state = 'live'
                           WHERE c.chunk_id = ANY ($5)
-                            AND ($3::text[] IS NULL OR b.scope = ANY ($3)))
-                    END",
+                            AND ($3::text[] IS NULL OR b.scope = ANY ($3))
+                            AND {beads})
+                    END"
+            ),
             &[
                 &question.embedder_rev.as_bytes().as_slice(),
                 &dimensions(&question.vector)?,
-                scopes,
+                &reach.scopes,
                 &question.destination,
-                chunks,
+                &reach.chunks,
+                &reach.only,
+                &reach.except,
             ],
         )
         .map_err(backend)?;
@@ -344,20 +399,20 @@ fn compared(
     })
 }
 
-/// Looks for the query's words in the text of the scopes searched, or of
-/// `chunks` alone where the search is confined to some.
+/// Looks for the query's words in the text `reach` allows: that of the
+/// scopes searched, of the chunks named where the search is confined to
+/// some, and of the sources searched.
 ///
-/// A search confined to chunks is the search of a store that holds no
-/// others: which chunks match, how much each word counts, how many
-/// matched and where the cut falls are all worked out from those chunks.
-/// So nothing outside them changes the answer, and the answer says
-/// nothing of what is outside them.
+/// A search confined to chunks, or to sources, is the search of a store
+/// that holds no others: which chunks match, how much each word counts,
+/// how many matched and where the cut falls are all worked out from what
+/// is searched. So nothing outside it changes the answer, and the answer
+/// says nothing of what is outside it.
 fn worded(
     tx: &mut Transaction<'_>,
     text: &str,
     matching: RecallMatch,
-    scopes: &Option<Vec<String>>,
-    chunks: &Option<Vec<Uuid>>,
+    reach: &Reach,
     depth: i64,
     limits: SearchLimits,
 ) -> Result<Worded, StoreError> {
@@ -393,12 +448,24 @@ fn worded(
                   WHERE {SEARCHED} @@ {QUERY}
                     AND ($2::text[] IS NULL OR t.scope = ANY ($2))
                     AND ($4::uuid[] IS NULL OR t.chunk_id = ANY ($4))
+                    AND {searched}
                   GROUP BY b.bead_id, b.time_at, b.seq
                   ORDER BY 2 DESC, b.time_at DESC, b.seq DESC
-                  LIMIT $3"
+                  LIMIT $3",
+                searched = reach.sourced(&SourceOf::Event("c.event_id"), 5, 6)
             );
             within(tx, limits, |tx| {
-                tx.query(&sql, &[&text, scopes, &depth, chunks])
+                tx.query(
+                    &sql,
+                    &[
+                        &text,
+                        &reach.scopes,
+                        &depth,
+                        &reach.chunks,
+                        &reach.only,
+                        &reach.except,
+                    ],
+                )
             })?
         }
         RecallMatch::Any => {
@@ -431,7 +498,12 @@ fn worded(
             // cost is that of the chunks named and not of the store. A
             // chunk holds a word in the one reading exactly when it does
             // in the other, and everything after is the same.
-            let held = match chunks {
+            //
+            // A chunk of a source that is not searched is left out here,
+            // before any word is weighed, so the weights are those of the
+            // sources searched.
+            let searched = reach.sourced(&SourceOf::Chunk("t.chunk_id"), 5, 6);
+            let held = match reach.chunks {
                 None => format!(
                     "SELECT w.stem, h.chunk_id
                        FROM pg_catalog.unnest($1::text[]) AS w (stem)
@@ -442,6 +514,7 @@ fn worded(
                                       ARRAY[w.stem])::text::pg_catalog.tsquery
                               AND ($2::text[] IS NULL OR t.scope = ANY ($2))
                               AND $4::uuid[] IS NULL
+                              AND {searched}
                        ) AS h"
                 ),
                 Some(_) => format!(
@@ -451,6 +524,7 @@ fn worded(
                            pg_catalog.tsvector_to_array({SEARCHED})) AS s (stem)
                       WHERE t.chunk_id = ANY ($4::uuid[])
                         AND ($2::text[] IS NULL OR t.scope = ANY ($2))
+                        AND {searched}
                         AND s.stem = ANY ($1::text[])"
                 ),
             };
@@ -483,7 +557,17 @@ fn worded(
                   LIMIT $3"
             );
             within(tx, limits, |tx| {
-                tx.query(&sql, &[&stems, scopes, &depth, chunks])
+                tx.query(
+                    &sql,
+                    &[
+                        &stems,
+                        &reach.scopes,
+                        &depth,
+                        &reach.chunks,
+                        &reach.only,
+                        &reach.except,
+                    ],
+                )
             })?
         }
     };
@@ -504,7 +588,7 @@ impl PostgresStore {
     pub(crate) fn read_recall(&mut self, query: &RecallQuery) -> Result<RecallAnswer, StoreError> {
         let limits = self.search_limits();
         let mut tx = read_transaction(self.client()?)?;
-        let scopes: Option<Vec<String>> = named(&query.scopes);
+        let reach = Reach::of(&query.scopes, None, &query.sources);
 
         // By meaning, if the query came with a vector.
         let mut reached = None;
@@ -512,9 +596,9 @@ impl PostgresStore {
             (Search::Words, _) => (None, RecallMeaning::NotAsked),
             (_, MeaningLeg::Without(why)) => (None, *why),
             (_, MeaningLeg::Vector(question)) => {
-                match nearest(&mut tx, question, &scopes, &None, fused_depth(), limits)? {
+                match nearest(&mut tx, question, &reach, fused_depth(), limits)? {
                     Near::Found(near) => {
-                        reached = Some(compared(&mut tx, question, &scopes, &None)?);
+                        reached = Some(compared(&mut tx, question, &reach)?);
                         (Some(near), RecallMeaning::Used)
                     }
                     Near::NotInstalled => (None, RecallMeaning::NotInstalled),
@@ -541,18 +625,17 @@ impl PostgresStore {
                     distance: Some(*distance),
                 })
                 .collect();
-            return answer(tx, query, &scopes, hits, said);
+            return answer(tx, query, &reach.scopes, hits, said);
         }
 
         // By the words, as deep as a search by meaning is read, whatever
-        // the answer holds: a match that is no longer current gives up its
-        // place, and the next match takes it.
+        // the answer holds: a match its source replaced gives up its place,
+        // and the next match takes it.
         let asked = worded(
             &mut tx,
             &query.query,
             query.matching,
-            &scopes,
-            &None,
+            &reach,
             fused_depth(),
             limits,
         )?;
@@ -586,7 +669,7 @@ impl PostgresStore {
                 })
                 .collect(),
         };
-        answer(tx, query, &scopes, hits, said)
+        answer(tx, query, &reach.scopes, hits, said)
     }
 
     /// What [`PostgresStore::read_recall`] searches for, read as deep as
@@ -595,8 +678,7 @@ impl PostgresStore {
     pub(crate) fn read_search(&mut self, query: &SearchQuery) -> Result<SearchAnswer, StoreError> {
         let limits = self.search_limits();
         let mut tx = read_transaction(self.client()?)?;
-        let scopes: Option<Vec<String>> = named(&query.scopes);
-        let chunks: Option<Vec<Uuid>> = chosen(query.chunks.as_deref());
+        let reach = Reach::of(&query.scopes, query.chunks.as_deref(), &query.sources);
         let depth = i64::from(query.depth);
 
         // Two searches are put together from what a recall puts together,
@@ -610,9 +692,9 @@ impl PostgresStore {
                     Search::Meaning => depth,
                     Search::Both | Search::Words => fused_depth(),
                 };
-                match nearest(&mut tx, question, &scopes, &chunks, depth, limits)? {
+                match nearest(&mut tx, question, &reach, depth, limits)? {
                     Near::Found(near) => {
-                        compared_with = Some(compared(&mut tx, question, &scopes, &chunks)?);
+                        compared_with = Some(compared(&mut tx, question, &reach)?);
                         (Some(near), RecallMeaning::Used)
                     }
                     Near::NotInstalled => (None, RecallMeaning::NotInstalled),
@@ -627,15 +709,7 @@ impl PostgresStore {
                 Some(_) => fused_depth(),
                 None => depth,
             };
-            match worded(
-                &mut tx,
-                &query.query,
-                query.matching,
-                &scopes,
-                &chunks,
-                depth,
-                limits,
-            )? {
+            match worded(&mut tx, &query.query, query.matching, &reach, depth, limits)? {
                 Worded::Found(words, matched) => (Some(words), RecallWords::Used, Some(matched)),
                 Worded::NoTerms => (None, RecallWords::NoTerms, None),
                 Worded::TooSlow => (None, RecallWords::Unavailable, None),
@@ -709,11 +783,18 @@ impl PostgresStore {
 /// in the place of a match that is no longer current; what a judge related
 /// to them; and the arrows between all of them.
 ///
-/// A match that is no longer current takes no place unless the caller asked
-/// for such matches. What now stands in its place takes it, and where that
-/// is already in the answer, or is gone, the place goes to the next match.
-/// So an object with many replaced versions, or a statement replaced many
-/// times, takes one place and not the whole answer.
+/// A match its source replaced takes no place unless the caller asked for
+/// such matches. What now stands in its place takes it, and where that is
+/// already in the answer, or is gone, the place goes to the next match. So
+/// an object with many replaced versions takes one place and not the whole
+/// answer.
+///
+/// A match a judge's arrow ended keeps its place. A judge read two
+/// statements when the later one was stored, without the question that is
+/// asked now, and what it said is given beside the text and never instead
+/// of it: the match comes marked, and the current end of its chain follows
+/// it and takes no place. So a judge's arrows add to an answer and take no
+/// match out of it.
 fn answer(
     mut tx: Transaction<'_>,
     query: &RecallQuery,
@@ -739,12 +820,17 @@ fn answer(
 
     let mut placed: Vec<Placed> = Vec::new();
     let mut seen: BTreeSet<Uuid> = BTreeSet::new();
-    let mut ended: Vec<Uuid> = Vec::new();
+    // The matches read that gave their place away.
+    let mut gave_way: Vec<Uuid> = Vec::new();
     let mut chains = Chains::default();
+    // Places taken: one for each match listed, and one for what stands in
+    // for a match that gave its place away. What follows a match a judge
+    // ended takes none.
+    let mut places = 0;
     let mut next = 0;
-    while next < matched.len() && (query.include_ended || placed.len() < limit) {
-        // The first `limit` matches fill the answer unless some are no
-        // longer current, and most answers end there. Places left after
+    while next < matched.len() && (query.include_ended || places < limit) {
+        // The first `limit` matches fill the answer unless some gave
+        // their place away, and most answers end there. Places left after
         // that are filled from all the rest at once: a run of replaced
         // versions, however long, is then read in one step, and each of its
         // chains once.
@@ -753,12 +839,15 @@ fn answer(
         next += window.len();
         let ids: Vec<Uuid> = window.iter().map(|hit| hit.bead).collect();
 
-        // The bead that ended each match that is no longer current: by a
-        // judge's arrow, or in the version its source replaced it with.
-        let enders: BTreeSet<Uuid> = tx
+        // Each match that is no longer current, and whether its source
+        // replaced it. A source that sent a later version said so itself,
+        // whatever a judge said of the earlier one as well.
+        let over: BTreeMap<Uuid, bool> = tx
             .query(
                 &format!(
-                    "SELECT b.bead_id
+                    "SELECT b.bead_id,
+                            EXISTS (SELECT 1 FROM core_memory.revisions AS rv
+                                     WHERE rv.revises = b.event_id)
                        FROM core_memory.beads AS b
                       WHERE b.bead_id = ANY ($1) AND {ender} IS NOT NULL",
                     ender = ender_of("b")
@@ -767,15 +856,17 @@ fn answer(
             )
             .map_err(backend)?
             .iter()
-            .map(|r| r.get(0))
+            .map(|r| (r.get(0), r.get(1)))
             .collect();
-        let over: Vec<Uuid> = ids
+        let ended: Vec<Uuid> = ids
             .iter()
             .copied()
-            .filter(|id| enders.contains(id))
+            .filter(|id| over.contains_key(id))
             .collect();
-        let heads = successors(&mut tx, &over, scopes, &mut chains)?;
-        ended.extend(&over);
+        let heads = successors(&mut tx, &ended, scopes, &mut chains)?;
+        if !query.include_ended {
+            gave_way.extend(ended.iter().filter(|id| over[*id]));
+        }
 
         // Matches, best first, each followed by what now stands in its
         // place.
@@ -786,10 +877,12 @@ fn answer(
             distance,
         } in window
         {
-            if !query.include_ended && placed.len() >= limit {
+            if !query.include_ended && places >= limit {
                 break;
             }
-            if (!enders.contains(bead) || query.include_ended) && seen.insert(*bead) {
+            let gives_way = !query.include_ended && over.get(bead) == Some(&true);
+            let mut took = false;
+            if !gives_way && seen.insert(*bead) {
                 placed.push(Placed {
                     bead: *bead,
                     via: RecallVia::Match {
@@ -798,6 +891,7 @@ fn answer(
                         distance: *distance,
                     },
                 });
+                took = true;
             }
             if let Some(head) = heads.get(bead) {
                 // A successor that matched too is listed as a match.
@@ -806,16 +900,18 @@ fn answer(
                         bead: *head,
                         via: RecallVia::Successor { of: BeadId(*bead) },
                     });
+                    took |= gives_way;
                 }
             }
+            places += usize::from(took);
         }
     }
 
     // What a judge related to them, up to `follow` steps away. A match
-    // left out because it was ended is not brought back that way, and
-    // nothing is reached through it.
+    // left out because its source replaced it is not brought back that
+    // way, and nothing is reached through it.
     let seeds: Vec<Uuid> = placed.iter().map(|p| p.bead).collect();
-    let left_out: Vec<Uuid> = ended
+    let left_out: Vec<Uuid> = gave_way
         .iter()
         .copied()
         .filter(|id| !seen.contains(id))
@@ -1030,6 +1126,8 @@ struct Detail {
     time_at: Timestamp,
     time_basis: TimeBasis,
     ended_by: Option<(Uuid, bool)>,
+    /// The arrow of a judge that ended it.
+    ended_with: Option<Arrow>,
     /// Its source sent a later version of its event.
     revised: bool,
     disputed: bool,
@@ -1070,14 +1168,16 @@ fn describe(
                                    WHERE (b.kind = 'chunk' AND c.chunk_id = b.chunk_id)
                                       OR (b.kind = 'tool' AND c.event_id = b.event_id)), 0),
                         EXISTS (SELECT 1 FROM core_memory.revisions AS rv
-                                 WHERE rv.revises = b.event_id)
+                                 WHERE rv.revises = b.event_id),
+                        {ending_arrow}
                    FROM core_memory.beads AS b
                    LEFT JOIN core_memory.events AS ev ON ev.event_id = b.event_id
                    CROSS JOIN LATERAL (SELECT {ender} AS bead) AS ender
                    LEFT JOIN core_memory.beads AS eb ON eb.bead_id = ender.bead
                   WHERE b.bead_id = ANY ($1)",
                 ender = ender_of("b"),
-                other_ender = ender_of("o")
+                other_ender = ender_of("o"),
+                ending_arrow = ending_arrow_of("b")
             ),
             &[&ids, scopes],
         )
@@ -1127,6 +1227,13 @@ fn describe(
                 ended_by: row
                     .get::<_, Option<Uuid>>(10)
                     .map(|ender| (ender, row.get::<_, Option<bool>>(11).unwrap_or(false))),
+                ended_with: row
+                    .get::<_, Option<&str>>(16)
+                    .map(|arrow| {
+                        Arrow::from_name(arrow)
+                            .ok_or_else(|| corrupt(format!("unknown arrow `{arrow}`")))
+                    })
+                    .transpose()?,
                 revised: row.get(15),
                 disputed: row.get::<_, Option<bool>>(12).unwrap_or(false),
                 type_key: row.get(13),
@@ -1202,6 +1309,12 @@ fn describe(
             ended_by: detail
                 .ended_by
                 .and_then(|(ender, readable)| readable.then_some(BeadId(ender))),
+            // The arrow is the ender's to say, and is shown to a caller
+            // that may read the ender.
+            ended_with: detail
+                .ended_by
+                .and_then(|(_, readable)| readable.then_some(detail.ended_with))
+                .flatten(),
             revised: detail.revised,
             disputed: detail.disputed,
             type_key: detail.type_key,
