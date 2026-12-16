@@ -84,6 +84,16 @@ fn ender_of(bead: &str) -> String {
     )
 }
 
+/// The arrow of a judge that ended the bead aliased `bead`, as an
+/// expression: NULL while no arrow has. The same arrows, and the same probe
+/// of the same index, as [`ender_of`].
+fn ending_arrow_of(bead: &str) -> String {
+    format!(
+        "(SELECT x.arrow FROM core_memory.edges AS x
+           WHERE x.to_bead = {bead}.bead_id AND x.arrow IN ('repl', 'withdraws'))"
+    )
+}
+
 /// The constant of reciprocal rank fusion: a bead's score is the sum, over
 /// the searches that found it, of one over this plus its place in that
 /// search. With 60, the usual value, a bead both searches put among their
@@ -709,11 +719,18 @@ impl PostgresStore {
 /// in the place of a match that is no longer current; what a judge related
 /// to them; and the arrows between all of them.
 ///
-/// A match that is no longer current takes no place unless the caller asked
-/// for such matches. What now stands in its place takes it, and where that
-/// is already in the answer, or is gone, the place goes to the next match.
-/// So an object with many replaced versions, or a statement replaced many
-/// times, takes one place and not the whole answer.
+/// A match its source replaced takes no place unless the caller asked for
+/// such matches. What now stands in its place takes it, and where that is
+/// already in the answer, or is gone, the place goes to the next match. So
+/// an object with many replaced versions takes one place and not the whole
+/// answer.
+///
+/// A match a judge's arrow ended keeps its place. A judge read two
+/// statements when the later one was stored, without the question that is
+/// asked now, and what it said is given beside the text and never instead
+/// of it: the match comes marked, and the current end of its chain follows
+/// it and takes no place. So a judge's arrows add to an answer and take no
+/// match out of it.
 fn answer(
     mut tx: Transaction<'_>,
     query: &RecallQuery,
@@ -739,12 +756,17 @@ fn answer(
 
     let mut placed: Vec<Placed> = Vec::new();
     let mut seen: BTreeSet<Uuid> = BTreeSet::new();
-    let mut ended: Vec<Uuid> = Vec::new();
+    // The matches read that gave their place away.
+    let mut gave_way: Vec<Uuid> = Vec::new();
     let mut chains = Chains::default();
+    // Places taken: one for each match listed, and one for what stands in
+    // for a match that gave its place away. What follows a match a judge
+    // ended takes none.
+    let mut places = 0;
     let mut next = 0;
-    while next < matched.len() && (query.include_ended || placed.len() < limit) {
-        // The first `limit` matches fill the answer unless some are no
-        // longer current, and most answers end there. Places left after
+    while next < matched.len() && (query.include_ended || places < limit) {
+        // The first `limit` matches fill the answer unless some gave
+        // their place away, and most answers end there. Places left after
         // that are filled from all the rest at once: a run of replaced
         // versions, however long, is then read in one step, and each of its
         // chains once.
@@ -753,12 +775,15 @@ fn answer(
         next += window.len();
         let ids: Vec<Uuid> = window.iter().map(|hit| hit.bead).collect();
 
-        // The bead that ended each match that is no longer current: by a
-        // judge's arrow, or in the version its source replaced it with.
-        let enders: BTreeSet<Uuid> = tx
+        // Each match that is no longer current, and whether its source
+        // replaced it. A source that sent a later version said so itself,
+        // whatever a judge said of the earlier one as well.
+        let over: BTreeMap<Uuid, bool> = tx
             .query(
                 &format!(
-                    "SELECT b.bead_id
+                    "SELECT b.bead_id,
+                            EXISTS (SELECT 1 FROM core_memory.revisions AS rv
+                                     WHERE rv.revises = b.event_id)
                        FROM core_memory.beads AS b
                       WHERE b.bead_id = ANY ($1) AND {ender} IS NOT NULL",
                     ender = ender_of("b")
@@ -767,15 +792,17 @@ fn answer(
             )
             .map_err(backend)?
             .iter()
-            .map(|r| r.get(0))
+            .map(|r| (r.get(0), r.get(1)))
             .collect();
-        let over: Vec<Uuid> = ids
+        let ended: Vec<Uuid> = ids
             .iter()
             .copied()
-            .filter(|id| enders.contains(id))
+            .filter(|id| over.contains_key(id))
             .collect();
-        let heads = successors(&mut tx, &over, scopes, &mut chains)?;
-        ended.extend(&over);
+        let heads = successors(&mut tx, &ended, scopes, &mut chains)?;
+        if !query.include_ended {
+            gave_way.extend(ended.iter().filter(|id| over[*id]));
+        }
 
         // Matches, best first, each followed by what now stands in its
         // place.
@@ -786,10 +813,12 @@ fn answer(
             distance,
         } in window
         {
-            if !query.include_ended && placed.len() >= limit {
+            if !query.include_ended && places >= limit {
                 break;
             }
-            if (!enders.contains(bead) || query.include_ended) && seen.insert(*bead) {
+            let gives_way = !query.include_ended && over.get(bead) == Some(&true);
+            let mut took = false;
+            if !gives_way && seen.insert(*bead) {
                 placed.push(Placed {
                     bead: *bead,
                     via: RecallVia::Match {
@@ -798,6 +827,7 @@ fn answer(
                         distance: *distance,
                     },
                 });
+                took = true;
             }
             if let Some(head) = heads.get(bead) {
                 // A successor that matched too is listed as a match.
@@ -806,16 +836,18 @@ fn answer(
                         bead: *head,
                         via: RecallVia::Successor { of: BeadId(*bead) },
                     });
+                    took |= gives_way;
                 }
             }
+            places += usize::from(took);
         }
     }
 
     // What a judge related to them, up to `follow` steps away. A match
-    // left out because it was ended is not brought back that way, and
-    // nothing is reached through it.
+    // left out because its source replaced it is not brought back that
+    // way, and nothing is reached through it.
     let seeds: Vec<Uuid> = placed.iter().map(|p| p.bead).collect();
-    let left_out: Vec<Uuid> = ended
+    let left_out: Vec<Uuid> = gave_way
         .iter()
         .copied()
         .filter(|id| !seen.contains(id))
@@ -1030,6 +1062,8 @@ struct Detail {
     time_at: Timestamp,
     time_basis: TimeBasis,
     ended_by: Option<(Uuid, bool)>,
+    /// The arrow of a judge that ended it.
+    ended_with: Option<Arrow>,
     /// Its source sent a later version of its event.
     revised: bool,
     disputed: bool,
@@ -1070,14 +1104,16 @@ fn describe(
                                    WHERE (b.kind = 'chunk' AND c.chunk_id = b.chunk_id)
                                       OR (b.kind = 'tool' AND c.event_id = b.event_id)), 0),
                         EXISTS (SELECT 1 FROM core_memory.revisions AS rv
-                                 WHERE rv.revises = b.event_id)
+                                 WHERE rv.revises = b.event_id),
+                        {ending_arrow}
                    FROM core_memory.beads AS b
                    LEFT JOIN core_memory.events AS ev ON ev.event_id = b.event_id
                    CROSS JOIN LATERAL (SELECT {ender} AS bead) AS ender
                    LEFT JOIN core_memory.beads AS eb ON eb.bead_id = ender.bead
                   WHERE b.bead_id = ANY ($1)",
                 ender = ender_of("b"),
-                other_ender = ender_of("o")
+                other_ender = ender_of("o"),
+                ending_arrow = ending_arrow_of("b")
             ),
             &[&ids, scopes],
         )
@@ -1127,6 +1163,13 @@ fn describe(
                 ended_by: row
                     .get::<_, Option<Uuid>>(10)
                     .map(|ender| (ender, row.get::<_, Option<bool>>(11).unwrap_or(false))),
+                ended_with: row
+                    .get::<_, Option<&str>>(16)
+                    .map(|arrow| {
+                        Arrow::from_name(arrow)
+                            .ok_or_else(|| corrupt(format!("unknown arrow `{arrow}`")))
+                    })
+                    .transpose()?,
                 revised: row.get(15),
                 disputed: row.get::<_, Option<bool>>(12).unwrap_or(false),
                 type_key: row.get(13),
@@ -1202,6 +1245,12 @@ fn describe(
             ended_by: detail
                 .ended_by
                 .and_then(|(ender, readable)| readable.then_some(BeadId(ender))),
+            // The arrow is the ender's to say, and is shown to a caller
+            // that may read the ender.
+            ended_with: detail
+                .ended_by
+                .and_then(|(_, readable)| readable.then_some(detail.ended_with))
+                .flatten(),
             revised: detail.revised,
             disputed: detail.disputed,
             type_key: detail.type_key,
