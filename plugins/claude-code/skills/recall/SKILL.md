@@ -25,7 +25,8 @@ rather than a description of it.
 - `--limit 20` gives more matches: 10 unless asked, 50 at most.
 - `--match all` requires every word. `"quoted words"` then stand together,
   and `-word` leaves out what holds that word.
-- `--include-ended` also shows statements a later one replaced.
+- `--include-ended` also shows earlier versions of a statement that was
+  edited or sent again.
 - `--follow 2` also shows statements related to the matches, up to two
   steps away.
 
@@ -38,13 +39,32 @@ entry of `beads` is one statement:
   chunks, in `ordinal` order.
 - `event.actor.role` says who said it: `user` or `assistant`.
 - `time_at` is when it was said.
-- `current: false` means a later statement replaced or withdrew it. Unless
-  `--include-ended` was given, the answer already shows the later one in
-  its place.
-- `disputed: true` means another current statement contradicts it. Say so
-  rather than choosing one of the two.
-- `via` says whether the statement matched the query or was reached along
-  a relationship, and `arrows` lists those relationships.
+- `current: false` with `ended_with` means a judge model read a later
+  statement as replacing (`repl`) or withdrawing (`withdraws`) this one.
+  `ended_by` is that later statement, and the answer holds both.
+- `current: false` with `revised: true` means the statement was edited or
+  sent again. That is a fact, not a reading: go by the later version.
+- `disputed: true` means a judge read another current statement as
+  contradicting it. Say so rather than choosing one of the two.
+- `via` says whether the statement matched the query, follows a match as
+  what replaced it (`successor`), or was reached along a relationship, and
+  `arrows` lists those relationships.
+
+## What a relationship is worth
+
+A relationship is a reading. A judge model made it when the later
+statement was stored, from the two texts, without knowing what would be
+asked now. Use it as a pointer: it says the two bear on one matter, and
+the second is worth reading with the first. It can be wrong, and whether
+an earlier statement is over often depends on the question, which the
+judge did not have.
+
+So read the text of both and decide with the question in front of you. An
+earlier statement is over when the later one says so, or gives a new value
+for the same fact. Where the later one says something else about the same
+matter (another preference, a limit, a correction of one part), both may
+still hold: if they point to different choices now, say so and ask rather
+than going by the later one.
 
 ## Using what comes back
 
