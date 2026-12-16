@@ -150,12 +150,15 @@ pub const JUDGE_VALIDATOR_REV: u32 = 9;
 /// to a matter.
 const ONE_TELLING_NS: i128 = 24 * 60 * 60 * 1_000_000_000;
 
-/// Whether two beads were written too far apart to be one telling. Pieces
-/// of one message never are, whatever their times. The times are compared
-/// as finely as they are stored.
+/// Whether a reply may not make one memory of two beads, because they were
+/// written too far apart to be one telling. Pieces of one message never
+/// are, whatever their times. Nor are two beads one recorded group already
+/// holds: a reply that says so adds nothing, and nothing stored is
+/// rewritten. The times are compared as finely as they are stored.
 fn two_tellings(a: &ShownBead, b: &ShownBead) -> bool {
     let apart = a.time_at.0.unix_timestamp_nanos() - b.time_at.0.unix_timestamp_nanos();
-    a.key != b.key && apart.abs() > ONE_TELLING_NS
+    let recorded_together = a.group.is_some() && a.group == b.group;
+    a.key != b.key && !recorded_together && apart.abs() > ONE_TELLING_NS
 }
 
 const BINDING_REV_DOMAIN: &str = "core-memory/judge-binding-rev/v1";
@@ -1420,11 +1423,9 @@ pub fn validate(reply: &str, shown: &Shown, names: Names) -> Result<Judged, Reje
             .filter(|bead| joins.find(*bead) == *memory)
             .collect();
         for (n, later) in members.iter().enumerate() {
-            let too_far = members[..n].iter().find(|earlier| {
-                let (a, b) = (listing.beads[**earlier], listing.beads[*later]);
-                let recorded_together = a.group.is_some() && a.group == b.group;
-                !recorded_together && two_tellings(a, b)
-            });
+            let too_far = members[..n]
+                .iter()
+                .find(|earlier| two_tellings(listing.beads[**earlier], listing.beads[*later]));
             if let Some(earlier) = too_far {
                 problems.push(
                     Fault::Group,
@@ -4946,6 +4947,29 @@ mod tests {
         };
         let said = judged(&join_last(&shown), &shown).unwrap();
         assert_eq!(said.groups[0].existing, group);
+
+        // So is a reply that names the two together, as the read of a pair
+        // an operator names may: it says what is already so, and adds
+        // nothing. The same two in no group are refused.
+        let named = |grouped: Option<BeadId>| {
+            let mut began = bead(1, 0, "I'm looking for a flat.");
+            let mut signed = bead(2, hours(36), "Signed for the second one.");
+            began.group = grouped;
+            signed.group = grouped;
+            let shown = Shown {
+                window: vec![began],
+                new: vec![signed],
+            };
+            let said = reply(
+                &shown,
+                vec![json!({"id": "N1", "unsure": [], "related": [
+                    {"to": "B1", "arrow": "same-memory"}]})],
+            );
+            validate(&said.to_string(), &shown, Names::MustBeFound)
+                .map_err(|refused| refused.faults)
+        };
+        assert!(named(group).is_ok());
+        assert_eq!(named(None).unwrap_err(), [Fault::Group]);
     }
 
     #[test]
