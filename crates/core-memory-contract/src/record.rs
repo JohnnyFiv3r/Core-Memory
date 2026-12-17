@@ -238,8 +238,14 @@ pub struct EventDetails {
     /// For a tool call: the tool, and where its arguments end in the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call: Option<ToolCallDetails>,
-    /// Unknown SourceEvent fields, unchanged.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// Unknown SourceEvent fields, unchanged. Read with every key as an
+    /// ordinary key: an earlier release stored some holding
+    /// [`crate::json::RESERVED_KEY`].
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::json::plain_object"
+    )]
     pub extra: BTreeMap<String, serde_json::Value>,
     pub parser_contract_version: String,
 }
@@ -676,4 +682,27 @@ pub fn event_record_key(event_id: &EventId) -> String {
 /// Key of a chunk record.
 pub fn chunk_record_key(chunk_id: &ChunkId) -> String {
     format!("chunk:{chunk_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Text shaped as jsonb returns it: the marker key first, because the
+    /// key beside it is longer.
+    const STORED: &str = r#"{"content_kind":"text","source_type":"transcript","source_system":"slack",
+        "media_type":"text/plain","parser_contract_version":"1",
+        "extra":{"y":{"$serde_json::private::RawValue":"x","zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz":1}}}"#;
+
+    #[test]
+    fn event_details_with_the_marker_first_read_back() {
+        let details: EventDetails = serde_json::from_str(STORED).unwrap();
+        assert_eq!(details.extra["y"][crate::json::RESERVED_KEY], "x");
+        // Written out and read again, and through a `Value`, it is the same.
+        let written = serde_json::to_string(&details).unwrap();
+        assert_eq!(
+            serde_json::from_str::<EventDetails>(&written).unwrap(),
+            details
+        );
+    }
 }

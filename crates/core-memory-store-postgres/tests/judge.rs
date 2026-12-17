@@ -9599,3 +9599,153 @@ fn version_9_adds_call_resolutions_and_changes_nothing_else_a_host_sees() {
         .get(0);
     assert_eq!(answer, "no_request_id");
 }
+
+/// What an earlier release stored for an event whose unknown field holds
+/// serde_json's own marker as a key: it comes back first, and the event's
+/// metadata did not read.
+const LONG_SIBLING: &str = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+
+/// Runs judge rounds until none is due, each of which must succeed.
+fn judge_until_idle(w: &mut World, transport: &dyn ModelTransport) -> usize {
+    let mut rounds = 0;
+    loop {
+        match w.engine.judge_once(&mut w.store, transport) {
+            Ok(JudgeRound::Idle) => return rounds,
+            Ok(JudgeRound::Handled(_)) => rounds += 1,
+            Err(e) => panic!("round {rounds} failed: {e:?}"),
+        }
+        assert!(rounds < 50, "the judge never went idle");
+    }
+}
+
+fn failed_judge_work(w: &World) -> i64 {
+    w.count("SELECT count(*) FROM core_memory.work WHERE kind = 'judge' AND state = 'failed'")
+}
+
+#[test]
+fn an_event_stored_with_the_marker_first_is_shown_and_the_rest_are_judged() {
+    let mut w = judging("max_new_beads = 1\nmax_window_beads = 6\nmax_conflict_beads = 0");
+    w.db.connect()
+        .batch_execute("SELECT core_memory.enroll_scope('other', 'w1')")
+        .unwrap();
+    allow(&w, "other");
+    let transport = FnTransport(nothing);
+    bead(&mut w, &said("p", 0, "The launch is on Thursday."));
+    judge_until_idle(&mut w, &transport);
+    common::plant_reserved_key(&w.db, "p", LONG_SIBLING);
+
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let recording = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    for (n, minutes) in [(1, 10), (2, 11), (3, 12)] {
+        bead(
+            &mut w,
+            &said_in(
+                "other",
+                &format!("o{n}"),
+                minutes,
+                &format!("Another note {n}."),
+            ),
+        );
+    }
+    judge_until_idle(&mut w, &recording);
+
+    assert_eq!(failed_judge_work(&w), 0);
+    assert_eq!(
+        w.count("SELECT count(DISTINCT later_bead) FROM core_memory.verdicts"),
+        3
+    );
+    // It is shown as it is shown without the marker.
+    let requests = requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|request| handle(&shown(request).0, "The launch is on Thursday.").is_some()),
+        "the event with the marker was never shown"
+    );
+}
+
+#[test]
+fn a_new_event_with_the_marker_first_is_judged_itself() {
+    let mut w = judging("max_new_beads = 8\nmax_conflict_beads = 0");
+    let transport = FnTransport(nothing);
+    for (id, minutes) in [("p", 0), ("c", 5), ("d", 9)] {
+        bead(&mut w, &said(id, minutes, &format!("Message {id}.")));
+    }
+    // Planted before judging: p has work of its own, in one batch with the
+    // others.
+    common::plant_reserved_key(&w.db, "p", LONG_SIBLING);
+    judge_until_idle(&mut w, &transport);
+
+    assert_eq!(failed_judge_work(&w), 0);
+    // p came first, so it was judged with nothing before it; the other two
+    // were judged against it.
+    assert_eq!(
+        w.count("SELECT count(DISTINCT later_bead) FROM core_memory.verdicts"),
+        2
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.work WHERE kind = 'judge'"),
+        0
+    );
+}
+
+#[test]
+fn work_an_earlier_release_set_aside_is_judged_after_retry_without_erasing() {
+    let mut w = judging("max_new_beads = 8\nmax_conflict_beads = 0");
+    w.db.connect()
+        .batch_execute("SELECT core_memory.enroll_scope('other', 'w1')")
+        .unwrap();
+    allow(&w, "other");
+    let transport = FnTransport(nothing);
+    for (id, minutes) in [("p", 0), ("c", 5), ("d", 9)] {
+        bead(&mut w, &said(id, minutes, &format!("Message {id}.")));
+    }
+    bead(&mut w, &said_in("other", "e", 12, "Message e."));
+    common::plant_reserved_key(&w.db, "p", LONG_SIBLING);
+    // What the earlier release left: the work set aside.
+    w.db.connect()
+        .batch_execute(
+            "UPDATE core_memory.work SET state = 'failed', leased_until = NULL,
+                    problem = 'attempts_spent' WHERE kind = 'judge'",
+        )
+        .unwrap();
+    assert_eq!(failed_judge_work(&w), 4);
+
+    let now = w.clock.now();
+    assert_eq!(w.store.retry_failed_reads(None, now).unwrap(), 4);
+    judge_until_idle(&mut w, &transport);
+
+    assert_eq!(failed_judge_work(&w), 0);
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.work WHERE kind = 'judge'"),
+        0
+    );
+    assert_eq!(
+        w.count(
+            "SELECT count(*) FROM core_memory.events WHERE external_id = 'p' AND state = 'live'"
+        ),
+        1
+    );
+    assert!(w.count("SELECT count(*) FROM core_memory.verdicts") > 0);
+}
+
+#[test]
+fn a_check_reads_an_event_stored_with_the_marker_first() {
+    let mut w = judging("second_read = true");
+    let transport = FnTransport(judge_saying(&[("Plan B", "Plan A", "repl")]));
+    bead(&mut w, &said("p", 0, "Plan A is set."));
+    judge_until_idle(&mut w, &transport);
+    common::plant_reserved_key(&w.db, "p", LONG_SIBLING);
+    bead(&mut w, &said("q", 5, "Plan B replaces it."));
+    judge_until_idle(&mut w, &transport);
+
+    assert_eq!(failed_judge_work(&w), 0);
+    assert!(w.count("SELECT count(*) FROM core_memory.judge_reads WHERE read_no = 2") > 0);
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.edges WHERE arrow = 'repl'"),
+        1
+    );
+}

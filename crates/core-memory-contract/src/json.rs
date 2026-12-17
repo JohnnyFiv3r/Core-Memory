@@ -9,8 +9,12 @@
 //! It also refuses a document nested deeper than [`MAX_DEPTH`]. Parsers
 //! stop at some depth, `serde_json` at 128, and a value that was accepted
 //! is later read back from inside the records that carry it.
+//!
+//! The key [`RESERVED_KEY`] is refused too, and objects stored holding it
+//! before it was refused are read with it as an ordinary key
+//! ([`plain_object`]).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -22,6 +26,98 @@ pub const MAX_EXACT_INTEGER: u64 = 1 << 53;
 /// Deepest nesting of arrays and objects an accepted document may have,
 /// counted from the outermost value a caller sends.
 pub const MAX_DEPTH: usize = 64;
+
+/// The key `serde_json` gives a raw value inside its own data model. Its
+/// `Value` reads an object whose first key this is as JSON text held in a
+/// string, so such an object does not read back as itself. PostgreSQL's
+/// jsonb writes an object's shorter keys first, so the key can come first
+/// on reading where it did not on writing.
+pub const RESERVED_KEY: &str = "$serde_json::private::RawValue";
+
+/// Reads a JSON object of values with every key as an ordinary key,
+/// [`RESERVED_KEY`] included, where `serde_json::Value` would take it for
+/// its marker. For what was stored before admission refused that key. For
+/// any object without it, the values are those `serde_json::Value` reads.
+pub fn plain_object<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, serde_json::Value>, D::Error> {
+    struct Object;
+    impl<'de> Visitor<'de> for Object {
+        type Value = BTreeMap<String, serde_json::Value>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut object = BTreeMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                object.insert(key, map.next_value_seed(Plain)?);
+            }
+            Ok(object)
+        }
+    }
+    deserializer.deserialize_map(Object)
+}
+
+/// One JSON value, read as `serde_json::Value` reads it but with every
+/// object key an ordinary key.
+#[derive(Clone, Copy)]
+struct Plain;
+
+impl<'de> DeserializeSeed<'de> for Plain {
+    type Value = serde_json::Value;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Plain {
+    type Value = serde_json::Value;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(serde_json::Number::from_f64(v)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v.to_owned()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v))
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(self)? {
+            items.push(item);
+        }
+        Ok(serde_json::Value::Array(items))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            object.insert(key, map.next_value_seed(self)?);
+        }
+        Ok(serde_json::Value::Object(object))
+    }
+}
 
 /// Which integers a document may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +273,32 @@ impl<'de> Visitor<'de> for Strict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_object_reads_as_serde_json_reads_it() {
+        let doc = r#"{"neg0":-0.0,"big":1e300,"tiny":1e-400,"max":18446744073709551615,
+            "min":-9223372036854775808,"wide":123456789012345678901234567890,
+            "nested":[[],{"a":[1,{"b":null}]},true,false],"s":"h\u00e9llo ✓","n":null}"#;
+        let plain: BTreeMap<String, serde_json::Value> =
+            plain_object(&mut serde_json::Deserializer::from_str(doc)).unwrap();
+        let value: BTreeMap<String, serde_json::Value> = serde_json::from_str(doc).unwrap();
+        assert_eq!(plain, value);
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            serde_json::to_string(&value).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_plain_object_reads_the_reserved_key_as_any_other() {
+        let doc = format!(r#"{{"{RESERVED_KEY}":"x","y":{{"{RESERVED_KEY}":"[1]","a":1}}}}"#);
+        let plain = plain_object(&mut serde_json::Deserializer::from_str(&doc)).unwrap();
+        assert_eq!(plain[RESERVED_KEY], "x");
+        assert_eq!(plain["y"][RESERVED_KEY], "[1]");
+        assert_eq!(plain["y"]["a"], 1);
+        // What serde_json's own reader does with the same text.
+        assert!(serde_json::from_str::<serde_json::Value>(&doc).is_err());
+    }
 
     #[test]
     fn duplicate_keys_are_refused_at_any_depth() {

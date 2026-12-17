@@ -517,3 +517,27 @@ pub fn documented_sql(name: &str) -> &'static str {
     let end = GUIDE[start..].find("\n```").expect("the block is closed");
     &GUIDE[start..start + end]
 }
+
+/// Gives the event `external_id` the extra field `y` holding serde_json's
+/// marker key as an earlier release stored it: `sibling` is the other key
+/// beside it, and PostgreSQL's jsonb writes the shorter of the two first.
+/// A sibling of 40 `z` puts the marker first, as read back; `a` puts it
+/// second. Only the owner, with the trigger off, can do this.
+pub fn plant_reserved_key(db: &TestDb, external_id: &str, sibling: &str) {
+    let extra = json!({"y": {sibling: 1, core_memory_contract::json::RESERVED_KEY: "x"}});
+    let mut client = db.connect();
+    client
+        .batch_execute("ALTER TABLE core_memory.events DISABLE TRIGGER events_only_erase")
+        .unwrap();
+    let changed = client
+        .execute(
+            "UPDATE core_memory.events SET info = jsonb_set(info, '{extra}', $1::text::jsonb)
+              WHERE external_id = $2",
+            &[&extra.to_string(), &external_id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "no event {external_id}");
+    client
+        .batch_execute("ALTER TABLE core_memory.events ENABLE TRIGGER events_only_erase")
+        .unwrap();
+}

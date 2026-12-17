@@ -1967,3 +1967,64 @@ fn a_permanent_database_error_says_what_it_was() {
     assert!(message.contains("permission denied"), "{message}");
     assert!(message.contains("SQLSTATE 42501"), "{message}");
 }
+
+#[test]
+fn an_event_stored_with_the_marker_is_exported_as_stored() {
+    let mut w = World::new();
+    w.db.connect()
+        .batch_execute("SELECT core_memory.enroll_scope('beta', 'w1')")
+        .unwrap();
+    w.accept(&chat("p", "One."));
+    w.accept(&chat("p2", "Two."));
+    w.accept(&chat_in("beta", "b", "Three."));
+    let before =
+        w.count("SELECT last_seq FROM core_memory.workspace_seq WHERE workspace_id = 'w1'") as u64;
+    w.accept(&chat("late", "Four."));
+    // The key comes back first for p, and second for p2.
+    common::plant_reserved_key(&w.db, "p", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz");
+    common::plant_reserved_key(&w.db, "p2", "a");
+
+    for (scope, after, events) in [(None, 0, 4), (Some("acme"), 0, 3), (None, before, 1)] {
+        let changes = w.store.export("w1", after, 100, scope).unwrap();
+        assert_eq!(common::events(changes).len(), events);
+    }
+    for (id, sibling) in [
+        ("p", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+        ("p2", "a"),
+    ] {
+        let exported = w.export();
+        let record = exported
+            .iter()
+            .find(|e| e.event.key.external_id == id)
+            .unwrap();
+        let extra = &record.event.details.extra;
+        assert_eq!(extra["y"][core_memory_contract::json::RESERVED_KEY], "x");
+        assert_eq!(extra["y"][sibling], 1);
+        // What was exported is what the row holds.
+        let same: bool =
+            w.db.connect()
+                .query_one(
+                    "SELECT $1::text::jsonb = info -> 'extra' FROM core_memory.events
+                  WHERE external_id = $2",
+                    &[&serde_json::to_string(extra).unwrap(), &id],
+                )
+                .unwrap()
+                .get(0);
+        assert!(
+            same,
+            "{id}: the export differs from the stored extra fields"
+        );
+    }
+
+    // Erasing it leaves the others exported.
+    let p = w
+        .export()
+        .iter()
+        .find(|e| e.event.key.external_id == "p")
+        .unwrap()
+        .event
+        .event_id
+        .clone();
+    w.store.erase_event(&p, "user_request", "owner").unwrap();
+    assert_eq!(w.export().len(), 3);
+}
