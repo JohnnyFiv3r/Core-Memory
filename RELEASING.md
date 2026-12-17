@@ -38,9 +38,13 @@ These are the owner's settings; a contributor cannot change them.
 1. Set the version in `[workspace.package]` and the `=` pins under
    `[workspace.dependencies]` in [`Cargo.toml`](Cargo.toml), run
    `cargo update --workspace` so `Cargo.lock` follows, and merge that
-   through a pull request. A Cargo pre-release is published to PyPI in its
-   Python form: `2.1.0-alpha.1` as `2.1.0a1`, `2.1.0-rc.1` as `2.1.0rc1`;
-   `2.1.0` is published as itself.
+   through a pull request. This replaces the
+   [development version](#between-releases) that `main` carries. The same
+   pull request moves the version that the install sections of
+   [`README.md`](README.md) and [`docs/guide.md`](docs/guide.md) show. A
+   Cargo pre-release is published to PyPI in its Python form:
+   `2.1.0-alpha.1` as `2.1.0a1`, `2.1.0-rc.1` as `2.1.0rc1`; `2.1.0` is
+   published as itself.
 2. Tag the merged commit with `v` and the Cargo version. Either publish a
    GitHub release that creates the tag (Releases → Draft a new release,
    tag `v2.1.0`, target the branch holding the merged commit, "Set as a
@@ -69,16 +73,45 @@ These are the owner's settings; a contributor cannot change them.
    uv tool install core-memory==2.1.0
    core-memory --version
    ```
+6. Move `main` on to the next [development version](#between-releases),
+   through a pull request: the released version's next patch number with
+   `-dev`, so `2.1.1-dev` after `2.1.0`. It goes where step 1 put the
+   release's version: the workspace version, the `=` pins and `Cargo.lock`.
+   The README and the guide keep showing the release.
 
 A pre-release (`a`, `b`, `rc`) is installed only by someone who names it or
 asks for pre-releases. `pip install core-memory` installs the newest final
 release.
 
+## Between releases
+
+`main` carries a development version: the last release's next patch number
+with `-dev`, such as `2.1.1-dev` after `2.1.0`. A build of `main` prints it
+for `core-memory --version` and gives it as the version of its HTTP API's
+description, so a build that holds changes no release has does not say it
+is that release.
+
+The number says that the build is later than the last release, and nothing
+of what the next release will be called. After `2.1.0` that may be `2.1.1`
+or `2.2.0`: step 1 sets it when the release is made. Only a release and
+step 6 change the version; a pull request for anything else leaves it.
+
+A development version is never published. The workflow refuses a tag on a
+commit that carries one before it builds anything, so a release cannot be
+made from `main` until step 1 has merged. A pull request that changes the
+packaging still builds its wheels, with the version in the form Python
+gives it (`2.1.1.dev0`), and uploads nothing.
+
 ## If something goes wrong
 
 - **A build fails:** nothing was uploaded. Fix it through a pull request,
   delete the tag (`git push --delete origin v2.1.0`, or the tag's "…" menu
-  on the Tags page), and tag the fixed commit with the same version.
+  on the Tags page), and tag the fixed commit with the same version. Leave
+  step 6 until the release is out, so that the fixed commit still carries
+  the release's version.
+- **The workflow says the version is a development version:** the tag is on
+  a commit of `main` from between releases. Delete the tag, do step 1, and
+  tag the commit that step 1 merged.
 - **An upload stopped part way:** PyPI keeps the files that arrived and
   never takes a file of that version again. Move the version on and
   release again.
