@@ -1315,9 +1315,9 @@ SSTorytime.
 
 A chain has one head and never branches: a bead is replaced or withdrawn at
 most once, and a statement ends at most two beads, all with one arrow.
-The edge runs from the later statement itself to each bead it ends. The
-beads of an open dispute are both shown to the judge first, for as long as
-the dispute is open.
+The edge runs from the later statement itself to each bead it ends. While
+a dispute is open its beads are taken first for the window of each later
+read, the most recent first, up to `max_conflict_beads`.
 
 ### A judge read
 
@@ -1679,9 +1679,10 @@ verdict is kept and noted: `not_current`, or `chain_taken`.
 An arrow that ends currency changes what a reader takes as current, so it
 is not written by the read that gives it. It is held, its verdict is noted
 `awaits_second_read`, and a check is owed. A contradiction is held the same
-way. It ends nothing, but it is shown first to every later read while both
-statements are current, an answer reports it, and an edge is never deleted:
-one that should not have been written stays for good.
+way. It ends nothing, but while both statements are current its beads are
+taken first for the window of each later read, the most recent first, up
+to `max_conflict_beads`; an answer reports the dispute, and an edge is
+never deleted: one that should not have been written stays for good.
 
 **The check.** A check is a second read with a question of its own. It is
 shown the source as the new memory, the beads the held arrows are about,
