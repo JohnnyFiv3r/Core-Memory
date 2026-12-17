@@ -27,7 +27,7 @@ use core_memory_core::store::{
 use core_memory_core::{
     Clock, JudgeReport, JudgeRound, MeaningLeg, RecallQuery, ScopeGrants, Search,
 };
-use core_memory_store_postgres::testing::{STANDING_AFTER_SQL, unique_name};
+use core_memory_store_postgres::testing::{STANDING_AFTER_SQL, TestRole};
 use core_memory_store_postgres::{ConnectConfig, PostgresStore, QueuedReads};
 use serde_json::{Value, json};
 
@@ -4569,17 +4569,10 @@ fn beads_stored_before_there_was_a_judge_are_queued_when_asked() {
 #[test]
 fn the_engine_role_judges_and_cannot_rewrite_what_was_judged() {
     let w = judging("second_read = true");
-    let role = unique_name("cm_t_judge_engine");
+    let mut role = TestRole::new(&w.db, "judge_engine");
+    role.grant("GRANT core_memory_engine TO {role}");
+    let url = role.url.clone();
     let mut admin = w.db.connect();
-    admin
-        .batch_execute(&format!(
-            "CREATE ROLE {role} LOGIN PASSWORD 'synthetic';
-             GRANT core_memory_engine TO {role};"
-        ))
-        .unwrap();
-    let (scheme, rest) = w.db.url.split_once("://").unwrap();
-    let (_, host) = rest.split_once('@').unwrap();
-    let url = format!("{scheme}://{role}:synthetic@{host}");
     // Whole rounds with the engine's privileges and nothing more: beads
     // are admitted and judged, a replacement is held, read again and
     // written, and a group and a name link are made.
@@ -4730,11 +4723,6 @@ fn the_engine_role_judges_and_cannot_rewrite_what_was_judged() {
         let message = refused(&mut admin, sql);
         assert!(message.contains(why), "{sql}: {message}");
     }
-    drop(raw);
-    drop(store);
-    admin
-        .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
-        .unwrap();
 }
 
 #[test]
@@ -5001,20 +4989,19 @@ fn a_verdict_and_a_name_link_carry_the_scopes_of_their_beads() {
 
     // So a host can let a role that reads one scope read what was judged
     // inside it, with a policy that looks at the row and nothing else.
-    let role = unique_name("cm_t_verdict_reader");
+    let mut role = TestRole::new(&w.db, "verdict_reader");
+    role.grant(
+        "GRANT USAGE ON SCHEMA core_memory TO {role};
+         GRANT SELECT ON core_memory.verdicts, core_memory.name_links
+            TO {role};
+         CREATE POLICY host_reads ON core_memory.verdicts FOR SELECT TO {role}
+             USING (earlier_scope = 'acme' AND later_scope = 'acme');
+         CREATE POLICY host_reads ON core_memory.name_links FOR SELECT
+             TO {role} USING (a_scope = 'acme' AND b_scope = 'acme');",
+    );
     let mut admin = w.db.connect();
     admin
-        .batch_execute(&format!(
-            "CREATE ROLE {role};
-             GRANT USAGE ON SCHEMA core_memory TO {role};
-             GRANT SELECT ON core_memory.verdicts, core_memory.name_links
-                TO {role};
-             CREATE POLICY host_reads ON core_memory.verdicts FOR SELECT TO {role}
-                 USING (earlier_scope = 'acme' AND later_scope = 'acme');
-             CREATE POLICY host_reads ON core_memory.name_links FOR SELECT
-                 TO {role} USING (a_scope = 'acme' AND b_scope = 'acme');
-             SET ROLE {role};"
-        ))
+        .batch_execute(&format!("SET ROLE {}", role.name))
         .unwrap();
     let seen: i64 = admin
         .query_one("SELECT count(*) FROM core_memory.verdicts", &[])
@@ -5064,14 +5051,6 @@ fn a_verdict_and_a_name_link_carry_the_scopes_of_their_beads() {
         .unwrap_err();
     let message = refused.as_db_error().unwrap().message().to_string();
     assert!(message.contains("earlier_scope"), "{message}");
-    admin
-        .batch_execute(&format!(
-            "DROP POLICY host_reads ON core_memory.verdicts;
-             DROP POLICY host_reads ON core_memory.name_links;
-             DROP OWNED BY {role};
-             DROP ROLE {role};"
-        ))
-        .unwrap();
 }
 
 #[test]
@@ -7739,7 +7718,6 @@ fn version_8_adds_nominations_and_changes_nothing_else_a_host_sees() {
 #[test]
 fn the_engine_role_reads_a_named_pair_and_the_tables_keep_what_was_asked() {
     use core_memory_core::store::{NominatedCheck, NominatedState, Nomination};
-    use core_memory_store_postgres::testing::TestRole;
 
     let w = judging("max_new_beads = 1\nmax_window_beads = 1\nmax_conflict_beads = 0");
     let mut role = TestRole::new(&w.db, "pair_engine");
@@ -9318,7 +9296,6 @@ fn a_finding_about_a_read_of_the_queues_changes_nothing_of_the_work_it_was_for()
 #[test]
 fn only_a_governor_says_what_became_of_a_call_and_nobody_changes_what_was_said() {
     use core_memory_core::error::StoreError;
-    use core_memory_store_postgres::testing::TestRole;
 
     let (mut w, config) = accountable("", "");
     let lease_ms = lease_of(&w);
