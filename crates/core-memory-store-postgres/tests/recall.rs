@@ -18,7 +18,7 @@ use core_memory_contract::{
 use core_memory_core::model::{FnTransport, ModelRequest, ModelResponse, TransportError, Usage};
 use core_memory_core::store::Store;
 use core_memory_core::{JudgeRound, RecallQuery, ScopeGrants, Sources};
-use core_memory_store_postgres::testing::unique_name;
+use core_memory_store_postgres::testing::TestRole;
 use core_memory_store_postgres::{ConnectConfig, PostgresStore};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -1165,18 +1165,10 @@ fn the_planner_keeps_no_sample_of_the_words_of_the_text() {
 fn the_engine_role_recalls_and_the_search_uses_the_index() {
     let mut w = world();
     bead(&mut w, &said("1", 0, "Codename hyacinth is ready."));
-    let role = unique_name("cm_t_recall_engine");
+    let mut role = TestRole::new(&w.db, "recall_engine");
+    role.grant("GRANT core_memory_engine TO {role}");
     let mut admin = w.db.connect();
-    admin
-        .batch_execute(&format!(
-            "CREATE ROLE {role} LOGIN PASSWORD 'synthetic';
-             GRANT core_memory_engine TO {role};"
-        ))
-        .unwrap();
-    let (scheme, rest) = w.db.url.split_once("://").unwrap();
-    let (_, host) = rest.split_once('@').unwrap();
-    let url = format!("{scheme}://{role}:synthetic@{host}");
-    let mut store = PostgresStore::new(&ConnectConfig::new(url)).unwrap();
+    let mut store = PostgresStore::new(&ConnectConfig::new(role.url.clone())).unwrap();
     let answer = store.recall(&ask("hyacinth")).unwrap();
     assert_eq!(answer.beads.len(), 1);
 
@@ -1202,10 +1194,6 @@ fn the_engine_role_recalls_and_the_search_uses_the_index() {
             .any(|line| line.contains("chunk_text_search_idx")),
         "{plan:?}"
     );
-    drop(store);
-    admin
-        .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role};"))
-        .unwrap();
 }
 
 // ---- The read views (migration 3) ------------------------------------------
@@ -2047,17 +2035,15 @@ fn a_reader_of_links_is_not_told_of_a_bead_it_may_not_read() {
     judge(&mut w, &[("4pm", "3pm", "!contradicts")]);
     assert_eq!(links(&w).len(), 2, "the owner sees the link from both ends");
 
-    let role = unique_name("cm_t_links_reader");
+    let mut reader = TestRole::new(&w.db, "links_reader");
+    reader.grant(
+        "GRANT USAGE ON SCHEMA core_memory TO {role};
+         GRANT SELECT ON core_memory.links, core_memory.edges, core_memory.arrows,
+                         core_memory.beads
+            TO {role};",
+    );
+    let role = reader.name.clone();
     let mut admin = w.db.connect();
-    admin
-        .batch_execute(&format!(
-            "CREATE ROLE {role} NOLOGIN;
-             GRANT USAGE ON SCHEMA core_memory TO {role};
-             GRANT SELECT ON core_memory.links, core_memory.edges, core_memory.arrows,
-                             core_memory.beads
-                TO {role};"
-        ))
-        .unwrap();
     let seen = |admin: &mut postgres::Client| -> Vec<(Uuid, Uuid)> {
         let mut tx = admin.transaction().unwrap();
         tx.batch_execute(&format!("SET LOCAL ROLE {role}")).unwrap();
@@ -2082,37 +2068,23 @@ fn a_reader_of_links_is_not_told_of_a_bead_it_may_not_read() {
     // scope. The link joins a bead it may read to one it may not, so it
     // is not shown from either end: the reader is not told the other
     // bead exists.
-    admin
-        .batch_execute(&format!(
-            "CREATE POLICY t_reader ON core_memory.edges FOR SELECT TO {role} USING (true);
-             CREATE POLICY t_reader ON core_memory.arrows FOR SELECT TO {role} USING (true);
-             CREATE POLICY t_reader ON core_memory.beads FOR SELECT TO {role}
-                 USING (scope = 'acme');"
-        ))
-        .unwrap();
+    reader.grant(
+        "CREATE POLICY t_reader ON core_memory.edges FOR SELECT TO {role} USING (true);
+         CREATE POLICY t_reader ON core_memory.arrows FOR SELECT TO {role} USING (true);
+         CREATE POLICY t_reader ON core_memory.beads FOR SELECT TO {role}
+             USING (scope = 'acme');",
+    );
     assert!(seen(&mut admin).is_empty());
 
     // Allowed both scopes, it sees the link from both ends.
-    admin
-        .batch_execute(&format!(
-            "DROP POLICY t_reader ON core_memory.beads;
-             CREATE POLICY t_reader ON core_memory.beads FOR SELECT TO {role}
-                 USING (scope IN ('acme', 'other'));"
-        ))
-        .unwrap();
+    reader.grant(
+        "DROP POLICY t_reader ON core_memory.beads;
+         CREATE POLICY t_reader ON core_memory.beads FOR SELECT TO {role}
+             USING (scope IN ('acme', 'other'));",
+    );
     let both = seen(&mut admin);
     assert_eq!(both.len(), 2);
     assert!(both.contains(&(mine.0, theirs.0)) && both.contains(&(theirs.0, mine.0)));
-
-    admin
-        .batch_execute(&format!(
-            "DROP POLICY t_reader ON core_memory.beads;
-             DROP POLICY t_reader ON core_memory.edges;
-             DROP POLICY t_reader ON core_memory.arrows;
-             DROP OWNED BY {role};
-             DROP ROLE {role};"
-        ))
-        .unwrap();
 }
 
 #[test]
@@ -2151,18 +2123,16 @@ fn a_reader_of_the_views_sees_only_what_its_own_policies_let_it() {
     judge(&mut w, &[("4pm", "3pm", "!contradicts")]);
     assert!(states(&w)[&mine].3, "the owner sees the dispute");
 
-    let role = unique_name("cm_t_view_reader");
+    let mut reader = TestRole::new(&w.db, "view_reader");
+    reader.grant(
+        "GRANT USAGE ON SCHEMA core_memory TO {role};
+         GRANT SELECT ON core_memory.bead_state, core_memory.bead_text,
+                         core_memory.beads, core_memory.edges, core_memory.chunk_reads,
+                         core_memory.chunks, core_memory.chunk_text
+            TO {role};",
+    );
+    let role = reader.name.clone();
     let mut admin = w.db.connect();
-    admin
-        .batch_execute(&format!(
-            "CREATE ROLE {role} NOLOGIN;
-             GRANT USAGE ON SCHEMA core_memory TO {role};
-             GRANT SELECT ON core_memory.bead_state, core_memory.bead_text,
-                             core_memory.beads, core_memory.edges, core_memory.chunk_reads,
-                             core_memory.chunks, core_memory.chunk_text
-                TO {role};"
-        ))
-        .unwrap();
     let seen = |admin: &mut postgres::Client| -> (Vec<(Uuid, bool)>, i64) {
         let mut tx = admin.transaction().unwrap();
         tx.batch_execute(&format!("SET LOCAL ROLE {role}")).unwrap();
@@ -2185,37 +2155,23 @@ fn a_reader_of_the_views_sees_only_what_its_own_policies_let_it() {
     assert_eq!(seen(&mut admin), (vec![], 0));
 
     // Its own policies let it read one scope.
-    admin
-        .batch_execute(&format!(
-            "CREATE POLICY t_reader ON core_memory.beads FOR SELECT TO {role}
-                 USING (scope = 'acme');
-             CREATE POLICY t_reader ON core_memory.edges FOR SELECT TO {role}
-                 USING (true);
-             CREATE POLICY t_reader ON core_memory.chunk_reads FOR SELECT TO {role}
-                 USING (scope = 'acme');
-             CREATE POLICY t_reader ON core_memory.chunks FOR SELECT TO {role}
-                 USING (true);
-             CREATE POLICY t_reader ON core_memory.chunk_text FOR SELECT TO {role}
-                 USING (scope = 'acme');"
-        ))
-        .unwrap();
+    reader.grant(
+        "CREATE POLICY t_reader ON core_memory.beads FOR SELECT TO {role}
+             USING (scope = 'acme');
+         CREATE POLICY t_reader ON core_memory.edges FOR SELECT TO {role}
+             USING (true);
+         CREATE POLICY t_reader ON core_memory.chunk_reads FOR SELECT TO {role}
+             USING (scope = 'acme');
+         CREATE POLICY t_reader ON core_memory.chunks FOR SELECT TO {role}
+             USING (true);
+         CREATE POLICY t_reader ON core_memory.chunk_text FOR SELECT TO {role}
+             USING (scope = 'acme');",
+    );
     // It sees its scope's bead and text only. The other side of the dispute
     // is in a scope it may not read, so the view does not show it as
     // disputed: no view shows more than its tables would.
     assert_eq!(seen(&mut admin), (vec![(mine.0, false)], 1));
     assert!(!seen(&mut admin).0.iter().any(|(b, _)| *b == theirs.0));
-
-    admin
-        .batch_execute(&format!(
-            "DROP POLICY t_reader ON core_memory.beads;
-             DROP POLICY t_reader ON core_memory.edges;
-             DROP POLICY t_reader ON core_memory.chunk_reads;
-             DROP POLICY t_reader ON core_memory.chunks;
-             DROP POLICY t_reader ON core_memory.chunk_text;
-             DROP OWNED BY {role};
-             DROP ROLE {role};"
-        ))
-        .unwrap();
 }
 
 #[test]
