@@ -490,6 +490,12 @@ On a server without it they say so and pass without searching. CI sets
 There is no in-memory store. The engine's guarantees are transactional, so
 they are tested against PostgreSQL.
 
+Between releases `main` carries a development version, the last release's
+next patch number with `-dev` (`2.10.1-dev` after 2.10.0), so that a build
+of it does not say it is the release. Only a release and the step after it
+change the version; [`RELEASING.md`](RELEASING.md) says how. Leave it alone
+in any other change.
+
 Requirement IDs in comments (ING-03, CHK-04, REC-01, ...) refer to the Core
 Memory Engine PRD v1.1. Where the PRD and `docs/architecture.md` differ, the
 architecture document is current.

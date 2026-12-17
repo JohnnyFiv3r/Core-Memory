@@ -325,6 +325,8 @@ cd Core-Memory
 cargo build --release      # the command is target/release/core-memory
 ```
 
+Between releases `main` carries a development version: the last release's next patch number with `-dev`, such as `2.10.1-dev` after 2.10.0. A build of `main` prints that for `core-memory --version`, so it does not pass for the release. It is never published; [Releasing](RELEASING.md#between-releases) says how the version moves.
+
 The checks CI runs:
 
 ```bash

@@ -8,6 +8,10 @@
 # A pull request that changes the packaging builds everything and publishes
 # nothing.
 #
+# Between releases main carries a development version, such as 2.10.1-dev.
+# A tag on such a commit is refused: nothing with that version is built or
+# published.
+#
 # The 1.x line published from publish-pypi.yml on any GitHub release. That
 # workflow is disabled; this one never runs on a release event.
 name: release-pypi
@@ -46,6 +50,19 @@ jobs:
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Cargo workspace version: $version"
+      # First, so that a tag on a commit of main between releases is told to
+      # set the release's version, not to name the development one.
+      - name: A development version is never released
+        if: github.event_name == 'push'
+        env:
+          VERSION: ${{ steps.cargo.outputs.version }}
+        run: |
+          case "$VERSION" in
+            *-dev*)
+              echo "::error::$VERSION is a development version: main carries it between releases and it is never published. Set the release's version through a pull request first (RELEASING.md, step 1), then tag that commit."
+              exit 1
+              ;;
+          esac
       - name: The tag must name that version
         if: github.event_name == 'push'
         env:
