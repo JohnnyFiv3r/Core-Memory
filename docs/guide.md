@@ -615,7 +615,10 @@ binding = "small"
 
 The list is filled in this order: the memories of open disputes, up to
 `max_conflict_beads`; then those of the events a new memory's source names;
-then the others nearest in time, written before or after it. The judge sees
+then the others nearest in time, written before or after it. A memory of
+an open dispute is left out as any other is: when its scope is paused,
+revoked or has not allowed the judge, when it waits to be judged itself, or
+when this judge has already read it with every new memory. The judge sees
 the chosen ones in time order. The list ends at the first memory that would
 pass its length or `max_window_bytes`, so fewer than `max_window_beads` may
 be shown. Raising `max_window_beads` adds text only if there are more
@@ -726,9 +729,10 @@ the matter as settled may make an end likely, and is to end nothing. A
 source that revises its own event is not held to this.
 
 A replacement or a withdrawal changes what a reader takes as current, so it
-is not written on one reading. Neither is a contradiction: it is shown to
-every later reading while it is open, and an edge is never deleted. Each
-waits for a check. The judge is shown the later statement, the memories
+is not written on one reading. Neither is a contradiction: while it is open
+its memories are taken first for the judge's list at each later reading, the
+most recent first, up to `max_conflict_beads`, and an edge is never deleted.
+Each waits for a check. The judge is shown the later statement, the memories
 the arrows are about and what the first reading showed between them, and
 is asked of each one whether it still stands: `stands`, `replaced`,
 `withdrawn`, `disputed` or `unsure`. It is not told what the first reading

@@ -95,8 +95,8 @@ J27, six messages and five pairs. In one a speaker sets a drawback beside a
 merit she has already given, and advises against a decision that is not
 hers. In the other someone is advised against a plan and keeps it. A judge
 that takes a second opinion for a contradiction, or advice for a change of
-plan, gets these wrong, and a contradiction that is written is shown to
-every later read.
+plan, gets these wrong, and a contradiction that is written is taken first
+for the window of later reads while it is open.
 
 **One report on a goal**, J28, six messages and three pairs. A goal is set,
 other talk follows, and five days later someone asks how it is going and is
