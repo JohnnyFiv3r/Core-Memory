@@ -53,9 +53,11 @@ def parse(line):
 
 
 def check_values(value, inside):
-    """Nesting, strings that are not Unicode text, and the objects the
-    pinned serde_json refuses (RUSTSEC-2026-0650): any below the event's own
-    whose first key is its mark for a raw value."""
+    """Nesting, strings that are not Unicode text, and objects that hold
+    serde_json's mark for a raw value as a key, at any depth and in any
+    position, the event's own object included: ingest refuses them, because
+    PostgreSQL stores an object's keys in length order and the mark, where
+    it stands first, is read as serde_json's own."""
     if isinstance(value, str):
         if any("\ud800" <= c <= "\udfff" for c in value):
             refuse("a string", "holds half of a surrogate pair")
@@ -64,8 +66,8 @@ def check_values(value, inside):
         return
     if inside == MAX_DEPTH:
         raise Refused(f"nested more than {MAX_DEPTH} levels deep")
-    if inside and isinstance(value, dict) and next(iter(value), None) == RAW_VALUE:
-        refuse("an object", "begins with a reserved name of serde_json")
+    if isinstance(value, dict) and RAW_VALUE in value:
+        refuse("an object", "holds a reserved name of serde_json as a key")
     for item in [*value, *value.values()] if isinstance(value, dict) else value:
         check_values(item, inside + 1)
 

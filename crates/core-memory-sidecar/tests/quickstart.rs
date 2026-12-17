@@ -357,6 +357,112 @@ fn bad_lines_are_reported_and_the_rest_admitted() {
     assert_eq!(accepted, 4);
 }
 
+const RESERVED: &str = core_memory_contract::json::RESERVED_KEY;
+
+#[test]
+fn an_event_holding_serde_jsons_marker_as_a_key_is_refused() {
+    let q = Quickstart::ready();
+    let path = q.dir.path().join("events.jsonl");
+    let events = std::fs::read_to_string(&path).unwrap();
+    let first = events.lines().next().unwrap();
+    let scope = r#""scope":"acme","#;
+    let long = "z".repeat(40);
+    let bad = [
+        format!(r#""y":{{"{long}":1,"{RESERVED}":"x"}}"#),
+        format!(r#""y":{{"a":1,"{RESERVED}":"x"}}"#),
+        format!(r#""{RESERVED}":1"#),
+        format!(r#""y":{{"a":{{"b":[{{"c":1,"{RESERVED}":2}}]}}}}"#),
+    ];
+    let mut text = String::new();
+    for (n, extra) in bad.iter().enumerate() {
+        let line = first
+            .replacen(scope, &format!("{scope}{extra},"), 1)
+            .replacen("C042/1730000001.000100", &format!("bad-{n}"), 1);
+        text.push_str(&line);
+        text.push('\n');
+    }
+    // The name as a text value is only text.
+    let fine = first
+        .replacen(scope, &format!(r#"{scope}"note":"{RESERVED}","#), 1)
+        .replacen("C042/1730000001.000100", "fine", 1);
+    text.push_str(&fine);
+    text.push('\n');
+    std::fs::write(&path, text).unwrap();
+
+    let outcomes = q.ok(&["ingest", "--input", "events.jsonl"]);
+    assert_eq!(outcomes.len(), 5);
+    for outcome in &outcomes[..4] {
+        assert_eq!(outcome["result"]["reason"], "malformed", "{outcome}");
+        assert!(
+            outcome.to_string().contains("reserved key"),
+            "the problem names the key: {outcome}"
+        );
+    }
+    assert_eq!(outcomes[4]["result"]["outcome"], "accepted");
+    // Nothing of the refused was stored.
+    let exported = q.ok(&["export"]);
+    let events: Vec<_> = exported
+        .iter()
+        .filter(|r| r["record_kind"] == "event")
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert!(!exported.iter().any(|r| r.to_string().contains("bad-")));
+}
+
+#[test]
+fn an_event_stored_with_the_marker_is_exported_whole() {
+    let q = Quickstart::ready();
+    q.ok(&["ingest", "--input", "events.jsonl"]);
+    let first_seq = q.ok(&["export"])[0]["seq"].as_u64().unwrap();
+    // What an earlier release stored: the key comes back first. Only the
+    // owner, with the trigger off, can put it there.
+    let extra = json!({"y": {"z".repeat(40): 1, RESERVED: "x"}}).to_string();
+    let mut client = q.db.connect();
+    client
+        .batch_execute("ALTER TABLE core_memory.events DISABLE TRIGGER events_only_erase")
+        .unwrap();
+    let changed = client
+        .execute(
+            "UPDATE core_memory.events SET info = jsonb_set(info, '{extra}', $1::text::jsonb)
+              WHERE seq = $2",
+            &[&extra, &(first_seq as i64)],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    client
+        .batch_execute("ALTER TABLE core_memory.events ENABLE TRIGGER events_only_erase")
+        .unwrap();
+
+    let after = (first_seq - 1).to_string();
+    for args in [
+        &["export"][..],
+        &["export", "--scope", "acme"],
+        &["export", "--workspace", "demo"],
+        &["export", "--workspace", "demo", "--after", &after],
+    ] {
+        let output = q.run(args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        // Read with a parser that treats every key alike: serde_json's
+        // `Value` would take the marker for its own.
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let mut records = 0;
+        let mut own = 0;
+        for line in stdout.lines() {
+            serde_json::from_str::<serde::de::IgnoredAny>(line).unwrap();
+            let record: core_memory_contract::Record = serde_json::from_str(line).unwrap();
+            records += 1;
+            if let core_memory_contract::RecordBody::Event(event) = &record.body {
+                if event.details.extra.contains_key("y") {
+                    assert_eq!(event.details.extra["y"][RESERVED], "x");
+                    own += 1;
+                }
+            }
+        }
+        assert!(records > 4, "{args:?}");
+        assert_eq!(own, 1, "{args:?}");
+    }
+}
+
 #[test]
 fn nothing_runs_against_a_database_that_was_not_migrated() {
     let q = Quickstart::new();

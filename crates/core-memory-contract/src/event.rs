@@ -62,7 +62,8 @@ impl EventKey {
 ///
 /// Deserialization only works from JSON (`serde_json`). It keeps unknown
 /// top-level fields in `extra`, and refuses input that could be read two
-/// ways: a duplicate key at any depth, an unknown field inside a known
+/// ways: a duplicate key at any depth, the key
+/// [`json::RESERVED_KEY`] at any depth, an unknown field inside a known
 /// one, or an integer in an unknown field that canonical JSON would round.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct SourceEvent {
@@ -233,6 +234,7 @@ impl<'de> serde::de::Visitor<'de> for UniqueRawEntries {
         // proportion to its size.
         let mut seen: HashSet<String> = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
+            json::refuse_reserved_key(&key)?;
             if seen.contains(&key) {
                 return Err(serde::de::Error::custom(format!("duplicate key `{key}`")));
             }
@@ -271,6 +273,9 @@ impl SourceEvent {
                     key.as_str(),
                     "is one of the event's own fields, and cannot be an unknown one as well",
                 ));
+            }
+            if let Err(e) = json::refuse_reserved_key::<serde_json::Error>(key) {
+                errors.push(FieldError::new(key.as_str(), e.to_string()));
             }
             // As when it is read: one level inside the event.
             if let Err(e) = json::check_value_inside(value, Integers::Exact, 1) {
@@ -855,19 +860,102 @@ mod tests {
             let event =
                 event_json().replacen(scope, &format!(r#"{scope} "x_hidden": {field},"#), 1);
             // The stack a thread has by default, as one that reads a
-            // request does.
+            // request does. Besides the event, serde_json's own `Value`
+            // reads the text, as a model's reply is read before it is
+            // checked: this is what stops a bump of the lockfile that
+            // would let it recurse too deep.
             let read = std::thread::Builder::new()
                 .stack_size(2 << 20)
                 .spawn(move || {
-                    serde_json::from_str::<SourceEvent>(&event)
+                    let value = serde_json::from_str::<serde_json::Value>(&field)
                         .map(|_| ())
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| e.to_string());
+                    let event = serde_json::from_str::<SourceEvent>(&event)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    (value, event)
                 })
                 .unwrap()
                 .join()
                 .unwrap();
-            assert!(read.is_err(), "{read:?}");
+            assert!(read.0.is_err(), "{read:?}");
+            assert!(read.1.is_err(), "{read:?}");
         }
+    }
+
+    #[test]
+    fn serde_jsons_marker_is_refused_as_a_key_anywhere_in_an_event() {
+        const K: &str = "$serde_json::private::RawValue";
+        let long = "z".repeat(40);
+        let scope = r#""scope": "acme","#;
+        let with = |extra: &str| event_json().replacen(scope, &format!("{scope} {extra}"), 1);
+        let bad = [
+            // Second, after a key that is longer: jsonb writes it first.
+            with(&format!(r#""y": {{"{long}": 1, "{K}": "x"}},"#)),
+            with(&format!(r#""y": {{"a": 1, "{K}": "x"}},"#)),
+            // As an unknown field's own name.
+            with(&format!(r#""{K}": 1,"#)),
+            // Deep inside, with a sibling before it.
+            with(&format!(
+                r#""y": {{"a": {{"b": [{{"c": 1, "{K}": 2}}]}}}},"#
+            )),
+            // Spelled with escapes: the key read is the same.
+            with(r#""y": {"a": 1, "\u0024serde_json::private::RawValue": "x"},"#),
+            // JSON content and a tool call's input.
+            event_json().replacen(
+                r#""content": {"text": "We decided to ship on Friday."}"#,
+                &format!(r#""content": {{"json": {{"a": 1, "{K}": "[1]"}}}}"#),
+                1,
+            ),
+        ];
+        for json in &bad {
+            let err = serde_json::from_str::<SourceEvent>(json).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("reserved key `$serde_json::private::RawValue`"),
+                "{json}: {err}"
+            );
+        }
+        // First in an object, serde_json itself refuses it, as it always has.
+        let first = with(&format!(r#""y": {{"{K}": "x"}},"#));
+        assert!(serde_json::from_str::<SourceEvent>(&first).is_err());
+        // The name as a value, or inside a longer key, is only text.
+        for fine in [
+            with(&format!(r#""note": "{K}","#)),
+            with(&format!(r#""y": {{"{K}x": 1, "k": "{K}"}},"#)),
+        ] {
+            let event: SourceEvent = serde_json::from_str(&fine).unwrap();
+            assert!(event.validate().is_ok(), "{fine}");
+        }
+    }
+
+    #[test]
+    fn an_event_built_in_code_with_the_marker_as_a_key_is_invalid() {
+        let mut event: SourceEvent = serde_json::from_str(event_json()).unwrap();
+        event
+            .extra
+            .insert(json::RESERVED_KEY.to_string(), serde_json::json!(1));
+        let errors = event.validate().unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.problem.contains("reserved key") && e.field == json::RESERVED_KEY),
+            "{errors:?}"
+        );
+
+        // Nested, it is built as a `Value` that holds it as a plain key.
+        let mut event: SourceEvent = serde_json::from_str(event_json()).unwrap();
+        let mut inner = serde_json::Map::new();
+        inner.insert("a".to_string(), serde_json::json!(1));
+        inner.insert(json::RESERVED_KEY.to_string(), serde_json::json!("x"));
+        event
+            .extra
+            .insert("y".to_string(), serde_json::Value::Object(inner));
+        let errors = event.validate().unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.problem.contains("reserved key")),
+            "{errors:?}"
+        );
     }
 
     #[test]

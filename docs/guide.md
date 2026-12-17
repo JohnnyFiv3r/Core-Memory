@@ -146,10 +146,11 @@ the engine's login or is at another schema version, which someone has to
 fix: `/v1/ready` and the log say which.
 
 An event that could be read two ways is refused as `malformed`: a duplicate
-key at any depth, an unknown field inside a known one such as `actor` or
-`structure`, or an integer too large to survive canonical JSON. So is JSON
-nested more than 64 levels deep. Unknown top-level fields are kept. A
-refusal lists at most 32 problems and says how many more there were.
+key at any depth, the reserved key `$serde_json::private::RawValue` at any
+depth, an unknown field inside a known one such as `actor` or `structure`,
+or an integer too large to survive canonical JSON. So is JSON nested more
+than 64 levels deep. Unknown top-level fields are kept. A refusal lists at
+most 32 problems and says how many more there were.
 
 The service speaks plain HTTP. Keep it on the loopback interface, or put a
 proxy that terminates TLS in front of it. It checks the token before it

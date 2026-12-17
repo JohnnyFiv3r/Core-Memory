@@ -553,9 +553,9 @@ class Explore(unittest.TestCase):
         ran = run(records=records, pairs=PLAN)
         self.assertEqual(ran.returncode, 0, ran.err)
 
-    def test_an_object_led_by_serde_jsons_own_name_is_refused_as_ingest_refuses_it(self):
-        # Since the pinned serde_json, ingest refuses such an object wherever
-        # it stands below the event's own, and takes the name anywhere else.
+    def test_serde_jsons_own_name_held_as_a_key_anywhere_is_refused_as_ingest_refuses_it(self):
+        # Ingest refuses the name as a key, first or not, at any depth and
+        # in the event's own object too, and takes it anywhere else.
         raw = "$serde_json::private::RawValue"
         good = event("x", {"text": "Fine."})
         led = {raw: "0"}
@@ -566,12 +566,12 @@ class Explore(unittest.TestCase):
             {**good, "content": {"json": [{"a": {raw: 0, "b": 1}}]}},
             {**good, "content": {"tool_call": {"tool": "t", "input": led, "output": "o"}}},
             {**good, "structure": {"record": record}},
+            {raw: "0", **good},
+            {**good, "x_extension": {"a": 1, raw: "0"}},
         ):
             with self.assertRaisesRegex(explore.events.Refused, "reserved name", msg=bad):
                 explore.events.read(json.dumps(bad))
         for fine in (
-            {raw: "0", **good},
-            {**good, "x_extension": {"a": 1, raw: "0"}},
             {**good, "content": {"json": {"a": raw}}},
             {**good, "content": {"text": raw}},
         ):

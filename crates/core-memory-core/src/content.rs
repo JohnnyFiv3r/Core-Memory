@@ -199,6 +199,17 @@ mod tests {
     }
 
     #[test]
+    fn serde_jsons_marker_is_refused_as_a_key_in_content_and_tool_input() {
+        let doc = r#"{"a":1,"$serde_json::private::RawValue":"[1]"}"#;
+        let e = accept_content(&json(doc)).unwrap_err();
+        assert!(e.0.contains("reserved key"), "{e}");
+        let e = accept_content(&tool_call(&format!(r#"{{"x":[{doc}]}}"#), "out")).unwrap_err();
+        assert!(e.0.contains("reserved key"), "{e}");
+        // As a value it is only text.
+        assert!(accept_content(&json(r#"{"a":"$serde_json::private::RawValue"}"#)).is_ok());
+    }
+
+    #[test]
     fn nesting_is_counted_from_the_event() {
         use core_memory_contract::json::MAX_DEPTH;
         let nested = |levels: usize| format!("{}0{}", "[".repeat(levels), "]".repeat(levels));

@@ -862,6 +862,9 @@ fn the_token_is_checked_before_any_of_the_body_is_read() {
     }
 }
 
+const RESERVED: &str = "$serde_json::private::RawValue";
+const LONG: &str = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+
 #[test]
 fn input_that_could_be_read_two_ways_is_malformed() {
     let s = Server::new();
@@ -883,6 +886,71 @@ fn input_that_could_be_read_two_ways_is_malformed() {
             event("5", "hi").to_string().replacen(
                 r#""scope":"acme""#,
                 r#""scope":"acme","attributes":{"a":"1","a":"2"}"#,
+                1,
+            ),
+        ),
+        // Built as text, so that the key stays where it is put: a `json!`
+        // would sort it first.
+        (
+            "serde_json's marker as a key, after a longer one",
+            event("6", "hi").to_string().replacen(
+                r#""scope":"acme""#,
+                &format!(r#""scope":"acme","y":{{"{LONG}":1,"{RESERVED}":"x"}}"#),
+                1,
+            ),
+        ),
+        (
+            "serde_json's marker after a short one",
+            event("7", "hi").to_string().replacen(
+                r#""scope":"acme""#,
+                &format!(r#""scope":"acme","y":{{"a":1,"{RESERVED}":"x"}}"#),
+                1,
+            ),
+        ),
+        (
+            "serde_json's marker as an unknown field's name",
+            event("8", "hi").to_string().replacen(
+                r#""scope":"acme""#,
+                &format!(r#""scope":"acme","{RESERVED}":1"#),
+                1,
+            ),
+        ),
+        (
+            "serde_json's marker deep inside an unknown field",
+            event("9", "hi").to_string().replacen(
+                r#""scope":"acme""#,
+                &format!(r#""scope":"acme","y":{{"a":{{"b":[{{"c":1,"{RESERVED}":2}}]}}}}"#),
+                1,
+            ),
+        ),
+        (
+            "serde_json's marker spelled with an escape",
+            event("10", "hi").to_string().replacen(
+                r#""scope":"acme""#,
+                r#""scope":"acme","y":{"a":1,"\u0024serde_json::private::RawValue":"x"}"#,
+                1,
+            ),
+        ),
+        (
+            "serde_json's marker in JSON content",
+            event("11", "hi").to_string().replacen(
+                r#""content":{"text":"hi"}"#,
+                &format!(r#""content":{{"json":{{"a":1,"{RESERVED}":"[1]"}}}}"#),
+                1,
+            ),
+        ),
+        (
+            "serde_json's marker in a tool call's input",
+            json!({
+                "scope": "acme", "source_ns": "agent/s1", "external_id": "12",
+                "profile_id": "core.tool_call", "media_type": "application/json",
+                "content": {"tool_call": {"tool": "Bash", "input": 0, "output": "ok"}},
+                "parser_contract_version": "agent-log/1"
+            })
+            .to_string()
+            .replacen(
+                r#""input":0"#,
+                &format!(r#""input":{{"a":1,"{RESERVED}":"[1]"}}"#),
                 1,
             ),
         ),

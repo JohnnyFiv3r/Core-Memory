@@ -196,11 +196,18 @@ a keyed hash of the record's key and content. It confirms nothing to anyone
 without the workspace's ID key.
 
 The engine refuses input that could be read two ways, as `malformed`: a
-duplicate key at any depth, an unknown field inside a known one, and an
-integer in an unknown field or in JSON content that canonical JSON would
-round. It also refuses JSON nested more than 64 levels deep, counted from
-the event. Parsers stop at some depth, and what is accepted must read back
-from inside the records that later carry it.
+duplicate key at any depth, the key `$serde_json::private::RawValue` at any
+depth (PostgreSQL stores an object's keys in length order, and serde_json
+reads that key, where it stands first, as its own marker, so the event
+would not read back), an unknown field inside a known one, and an integer
+in an unknown field or in JSON content that canonical JSON would round. It
+also refuses JSON nested more than 64 levels deep, counted from the event.
+Parsers stop at some depth, and what is accepted must read back from inside
+the records that later carry it. An event an earlier release accepted with
+that key is still read, judged and exported: the engine reads the unknown
+fields it stored with every key as an ordinary one. Its export record holds
+the key as it was stored, and a reader that uses serde_json's `Value` has
+to do the same to read it.
 
 A refusal lists at most 32 problems, the last of which counts the rest, and
 each is cut to a bounded length. An answer does not grow with what it

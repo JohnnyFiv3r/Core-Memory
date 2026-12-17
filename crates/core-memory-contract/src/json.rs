@@ -10,8 +10,8 @@
 //! stop at some depth, `serde_json` at 128, and a value that was accepted
 //! is later read back from inside the records that carry it.
 //!
-//! The key [`RESERVED_KEY`] is refused too, and objects stored holding it
-//! before it was refused are read with it as an ordinary key
+//! The key [`RESERVED_KEY`] is refused too, at any depth, and objects stored
+//! holding it before it was refused are read with it as an ordinary key
 //! ([`plain_object`]).
 
 use std::collections::{BTreeMap, HashSet};
@@ -33,6 +33,14 @@ pub const MAX_DEPTH: usize = 64;
 /// jsonb writes an object's shorter keys first, so the key can come first
 /// on reading where it did not on writing.
 pub const RESERVED_KEY: &str = "$serde_json::private::RawValue";
+
+/// Refuses [`RESERVED_KEY`] as a key, wherever it stands.
+pub fn refuse_reserved_key<E: de::Error>(key: &str) -> Result<(), E> {
+    if key == RESERVED_KEY {
+        return Err(E::custom(format!("reserved key `{RESERVED_KEY}`")));
+    }
+    Ok(())
+}
 
 /// Reads a JSON object of values with every key as an ordinary key,
 /// [`RESERVED_KEY`] included, where `serde_json::Value` would take it for
@@ -260,6 +268,7 @@ impl<'de> Visitor<'de> for Strict {
         let within = self.within()?;
         let mut seen = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
+            refuse_reserved_key(&key)?;
             if seen.contains(&key) {
                 return Err(de::Error::custom(format!("duplicate key `{key}`")));
             }
@@ -298,6 +307,29 @@ mod tests {
         assert_eq!(plain["y"]["a"], 1);
         // What serde_json's own reader does with the same text.
         assert!(serde_json::from_str::<serde_json::Value>(&doc).is_err());
+    }
+
+    #[test]
+    fn the_reserved_key_is_refused_wherever_it_stands() {
+        let k = RESERVED_KEY;
+        for doc in [
+            format!(r#"{{"{k}":1}}"#),
+            format!(r#"{{"a":1,"{k}":1}}"#),
+            format!(r#"[{{"a":[{{"b":1,"{k}":"x"}}]}}]"#),
+        ] {
+            for integers in [Integers::Any, Integers::Exact] {
+                let err = check(&doc, integers).unwrap_err();
+                assert!(err.to_string().contains("reserved key"), "{doc}: {err}");
+            }
+        }
+        // A value built in code holds it as a plain key.
+        let mut inner = serde_json::Map::new();
+        inner.insert("a".to_string(), serde_json::json!(1));
+        inner.insert(k.to_string(), serde_json::json!("x"));
+        let value = serde_json::json!([{ "b": inner }]);
+        let err = check_value_inside(&value, Integers::Exact, 0).unwrap_err();
+        assert!(err.to_string().contains("reserved key"), "{err}");
+        assert!(check(&format!(r#"{{"a":"{k}","{k}x":1}}"#), Integers::Exact).is_ok());
     }
 
     #[test]
