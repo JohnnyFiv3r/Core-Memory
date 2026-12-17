@@ -803,9 +803,10 @@ permitted, no receipt is written, and the work is set aside.
    cached. `0` is therefore always a count a provider gave. The totals of a
    run follow the same rule over all its replies. An embedding has no such
    count: its round adds to the totals' tokens and leaves their cache
-   counts as they are. None of this is stored: a receipt holds a call's
-   input and output tokens, and the cache counts are printed and kept
-   nowhere. [The guide](guide.md#what-a-round-prints) says which field of
+   counts as they are. None of this is stored: a call's receipt
+   (`outbound_calls`) holds the tokens reserved for it, its result
+   (`outbound_results`) the input and output tokens the provider
+   reported, and the cache counts are printed and kept nowhere. [The guide](guide.md#what-a-round-prints) says which field of
    each provider's reply a count is read from.
 
    A judge's read says as well where its list of memories can be cut so

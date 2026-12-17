@@ -530,8 +530,12 @@ in it.
 
 So the share of a round's input that came from the cache is
 `cache_read_tokens / input_tokens`, and only when `cache_read_tokens` is a
-number. `null` says the share cannot be told from this line, not that the
-cache went unused.
+number and `input_tokens` is more than zero. `null` says the share cannot
+be told from this line, not that the cache went unused. Nor can it be told
+where `input_tokens` is short: a reply that left its input count out is
+zero in that sum, so a share above 100%, or an input of zero beside a
+cache count, says the input count is short, not that the cache was used
+more than the input sent.
 
 When `read run` has done what was due it logs the run's totals on standard
 error, as `{"read":{…},"queued":{…}}`. Their two cache counts follow the

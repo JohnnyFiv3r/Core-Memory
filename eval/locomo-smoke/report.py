@@ -53,9 +53,10 @@ class CacheCount:
         if count is not None:
             self.known += count
             self.said += 1
-        elif round_.get("input_tokens"):
-            # Its replies used tokens and did not all say. A round that
-            # made no call, or got no reply, leaves nothing out.
+        elif round_.get("input_tokens") or round_.get("output_tokens"):
+            # A reply came and did not all say. A round that made no call,
+            # or got no reply, leaves nothing out. A reply may leave its
+            # input count out too, so its output says there was one.
             self.unsaid += 1
 
     def shown(self):
