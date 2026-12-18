@@ -781,10 +781,11 @@ message does, and the judge says how each of those relates to it. A short
 answer such as "Not yet, he says Thursday" is read beside the question it
 answers, even where the reader took the question for small talk.
 
-The saving is the calls that are not made: one for each such message where
-messages are read as they arrive, and less where many are read in one
-call, since the message is still shown there. Expect it to be about the
-share of your messages that state nothing.
+The saving is the calls that are not made. Where messages are judged as
+they arrive, that is one call for each such message, so about the share of
+your messages that state nothing. Where many are read in one call, as when
+a store is read in one go, it is close to nothing: the same calls are
+made, and the message is still shown in them.
 
 What is passed over is only what a reader positively typed that way:
 
