@@ -856,16 +856,15 @@ pub struct JudgePermitRequest<'a> {
     pub nominated: Option<NominatedRead>,
     pub new: &'a [BeadId],
     pub window: WindowOf<'a>,
-    /// Types the judge passes over. A chunk's bead whose latest read gave
-    /// it one of these is never chosen by time: not for a
-    /// [`WindowOf::Near`], and not among the beads that follow a check's
-    /// source. With a [`WindowOf::Near`], a new bead of such a type is not
-    /// shown either, and is named in the answer as
-    /// [`Withheld::PassedOver`].
+    /// Types the judge passes over. With a [`WindowOf::Near`], a new bead
+    /// of a chunk whose latest read gave it one of these is not read as a
+    /// new bead. It is named in the answer as [`Withheld::PassedOver`],
+    /// and is shown in the window beside the beads that are read.
     ///
-    /// Nothing else is passed over: a bead named by the caller, by its
-    /// source, by a held arrow or by an open dispute is shown whatever its
-    /// type, and so is one no reader gave a type.
+    /// Only what a bead relates to among those before it goes unasked. A
+    /// bead of such a type that a later bead was read before is read as
+    /// any other. No bead is left out of a window for its type, and one no
+    /// reader gave a type is never passed over.
     pub pass_over: &'a [String],
     pub destination: &'a str,
     pub reader: &'a ReaderRef,
@@ -907,6 +906,7 @@ pub enum Withheld {
     NothingToShow,
     /// A reader gave it a type the judge passes over. Nothing is wrong
     /// with it: it was asked for as a new bead and is not read as one.
+    /// Where the read is permitted, it is shown in the window.
     PassedOver,
 }
 

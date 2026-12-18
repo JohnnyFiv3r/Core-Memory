@@ -1370,17 +1370,39 @@ beads were handed to another, stores and settles nothing for them when its
 reply comes at last.
 
 **What it passes over.** A config may name types of the vocabulary that the
-judge is not to read (`pass_over_types`), such as one for greetings and
-thanks. The mark is the type a reader gave the chunk: the latest row of
+judge is not to read as new (`pass_over_types`), such as one for greetings
+and thanks. The mark is the type a reader gave the chunk: the latest row of
 `chunk_reads` for it. Nothing more is stored, and nothing is dropped. A
 chunk's bead whose latest read gave one of those types is not read as a new
 bead: the permit withholds it and says why, its work is done, and no call
-is made and no receipt written for it. Where every new bead of a read is
-such a one, no call is made at all. Nor is it chosen by time for a later
-window, or among the beads that followed a check's statement, so it takes
-no place there that a statement could have had. It is stored, searched and
-recalled as any other bead. No verdict names it: its pairs were never
-shown, and a pair that was never shown is never a no.
+is made for it. Where every new bead of a read is such a one, no call is
+made at all and no receipt is written.
+
+One question goes unasked that way: what the bead relates to among the
+beads before it. Everything else is as for any bead. It is stored, searched
+and recalled. It is chosen by time for the windows of the beads read after
+it, and for what followed a check's statement, and takes verdicts with
+them. A read that passes a bead over shows it in its own window, beside the
+new beads it was claimed with: no read of its own will show it to them. So
+a short answer is read beside the question it answers, whatever a reader
+made of the question. Leaving such a bead out of windows as well would
+save little, since small talk is short, and could lose a reading: a reader
+may take a question for small talk, and its answer may be a few words that
+say nothing alone. The saving is the call that is not made. The pairs with
+earlier beads were never shown, and a pair that was never shown is never a
+no.
+
+A bead is passed over only where nothing that follows it was read first. A
+bead is queued as it arrives and is left out of windows until its own turn
+has come. So where a judge read a bead of a later time as new before this
+one's turn came, as where this one arrived late or its reader was slow,
+that read did not show this one, and no read to come would show the two
+together. Then this one is read as any other, and what is passed over is
+not a matter of which worker was quicker. A later bead that was passed over
+itself is no such read: what it relates to among the beads before it was
+not asked, and this bead is one of those. What follows is looked for as a
+window is: by time, among beads that may be shown, no further than
+`window_ms`, and among no more beads than a window is found among.
 
 Only a type a reader gave passes a bead over. A chunk no reader has read is
 read by the judge, as is one that waited `max_wait_for_reads_ms` and was
@@ -1388,22 +1410,23 @@ judged without a type, one whose latest read abstained, and every tool
 call. A reader is told to give a type only where the chunk itself states
 what the type's definition describes, and that abstaining is a correct
 answer, so a message it is unsure of has no type and is read. The latest
-read decides: a chunk a changed reader reads again is passed over, or no
-longer, by what that read said, from then on. What was judged of it before
-stays.
+read decides, when the bead's turn comes and when `read queue` is run. A
+bead that was read as new stays read, whatever a later reader makes of its
+chunk.
 
-A bead that is shown for another reason than its time is shown whatever
-its type: one the new bead's source names, the beads of an open dispute,
-the beads of a repair, the beads a check's arrows are about and what its
-first read showed between them, and the two of a pair an operator named.
-So a reply still brings the message it answers before the judge, whatever
-a reader made of that message.
+A repair, a check and the read of a pair an operator named pass nothing
+over: a repair shows the beads of its first call again, a check the
+statement its arrows run from, and a pair is its two beads.
 
 `read queue` leaves such a bead as it is while the list names its type: the
 judge would pass it over again. Once the type is out of the list, or a
 changed reader has given the chunk another type or none, `read queue`
-queues it. The list is no part of the judge a reading is recorded as made
-by, so changing it has nothing read again by itself.
+queues it, and its read is of the beads it was never read with: those
+before it. The list is no part of the judge a reading is recorded as made
+by, so changing it has nothing read again by itself. `read queue` does not
+look for what was read first. A bead of such a type that was stored while
+no judge was configured, and is of an earlier time than beads a judge had
+read by then, is left as the others are, and was not read beside those.
 
 The engine has no such type of its own and decides none. The vocabulary
 is the host's and so is the list, which is empty unless a config fills it;
@@ -1421,9 +1444,7 @@ bead that would pass either its length or the bytes. Those two are the only
 limits on how long ago a bead chosen by time was written: a memory written
 months before is shown when nothing lies between. `window_ms` sets a limit
 in time as well, before and after, for a host that wants one. It holds the
-beads chosen by time, not those of open disputes or of named events. A bead
-of a type the judge passes over (above) is not among those chosen by time,
-and the window reaches past it to the next.
+beads chosen by time, not those of open disputes or of named events.
 
 The window had such a limit, of seven days, until engine version 2.6. A
 stream busy enough to fill the window within seven days never met it. A
@@ -1762,9 +1783,8 @@ explained, or quietly contradicted by someone who goes on as if nothing
 had changed. So a check waits, a day by default (`check_after_ms`), and is
 shown, beside the beads the arrows are about and those between, up to
 twenty-four beads that follow the statement in time
-(`max_check_later_beads`), nearest first, leaving out those of a type the
-judge passes over. `window_ms` limits what a first read is shown and not
-these. A check is rare, so it can be shown a good
+(`max_check_later_beads`), nearest first. `window_ms` limits what a first
+read is shown and not these. A check is rare, so it can be shown a good
 deal. They are shown for an arrow a read of the judge's own held, and for
 no other: a statement that waits only with arrows of pairs an operator
 named is shown none (see

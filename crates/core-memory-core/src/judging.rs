@@ -181,10 +181,10 @@ pub struct JudgeReport {
     pub window_beads: u32,
     /// New beads whose judgment was stored.
     pub judged: u32,
-    /// New beads that were not read because a reader gave them a type the
-    /// judge passes over (`judge.pass_over_types`). Their work is done:
-    /// they are stored and recalled as before, and no call was made for
-    /// them.
+    /// New beads that were not read as new because a reader gave them a
+    /// type the judge passes over (`judge.pass_over_types`). Their work is
+    /// done. Where the round made a call, they are among the beads shown
+    /// beside the ones it read.
     pub passed_over: u32,
     pub verdicts: u32,
     /// Relationships written, apart from those that end currency and

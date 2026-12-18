@@ -502,8 +502,8 @@ not read because of their type (see
 not. Two of its codes are no fault, and say only that no call was owed:
 `nothing_to_compare`, for a memory with no other to be read beside, and
 `passed_over`, for a round whose new memories were all of a type the judge
-passes over. Where a round had one of each, it says `nothing_to_compare`,
-and `passed_over` counts the other.
+passes over. A round that passed some of its memories over and read the
+others has no `problem`, and `passed_over` counts the ones it passed over.
 
 `cache_read_tokens` and `cache_write_tokens` are the part of `input_tokens`
 that the provider read from its prompt cache, and the part it wrote there.
@@ -703,7 +703,7 @@ binding = "small"
 # second_read = true         # check a replacement or a contradiction before it is written
 # check_after_ms = 86400000  # how long that check waits, so it can be shown what was said meanwhile
 # max_check_later_beads = 24 # most memories that followed the statement that a check is shown
-# pass_over_types = []       # types of the vocabulary the judge does not read; see below
+# pass_over_types = []       # types of the vocabulary the judge does not read as new; see below
 ```
 
 The list is filled in this order: the memories of open disputes, up to
@@ -772,10 +772,19 @@ pass_over_types = ["social"]
 
 A message whose latest read gave it one of those types is marked by that
 type and by nothing else. It is stored, searched and recalled exactly as
-before. The judge is not asked about it, it is not shown beside later
-messages, and a check is not shown it among what followed a statement. No
-call is made for it, so a round of nothing but such messages costs
-nothing.
+before. One question is not asked: what that message relates to among the
+messages before it. So no call is made for it, and a round of nothing but
+such messages costs nothing.
+
+It still stands beside the messages that come after it, as any stored
+message does, and the judge says how each of those relates to it. A short
+answer such as "Not yet, he says Thursday" is read beside the question it
+answers, even where the reader took the question for small talk.
+
+The saving is the calls that are not made: one for each such message where
+messages are read as they arrive, and less where many are read in one
+call, since the message is still shown there. Expect it to be about the
+share of your messages that state nothing.
 
 What is passed over is only what a reader positively typed that way:
 
@@ -786,9 +795,11 @@ What is passed over is only what a reader positively typed that way:
   narrowly, as above, and what the reader is unsure of stays with the
   judge.
 - A tool call is always read.
-- A message its source names is shown whatever its type: a reply brings
-  the message it answers before the judge. So are the memories of an open
-  dispute, and the two of a [pair you name](#having-the-judge-read-a-pair-you-name).
+- A message that arrives late, when messages of a later time have been
+  read already, is read as any other whatever its type: its own read is
+  the only one that shows it beside them.
+- The two of a [pair you name](#having-the-judge-read-a-pair-you-name) are
+  read whatever their types.
 
 Each key must be a type of the `[vocabulary]`: one that is not would pass
 nothing over, and `core-memory check` refuses it. The engine has no such
@@ -797,11 +808,13 @@ passed over.
 
 A reader can be wrong, and a message it typed `social` may have decided
 something. It is not lost: recall finds it by its words or its meaning as
-it finds any other. What it has not got is relationships, since no judge
-read it. To have such messages read after all, take the type out of the
-list and run `core-memory read queue <scope>`: it queues what no judge has
-read. While the list names a type, `read queue` leaves the messages of
-that type alone.
+it finds any other, and what was said after it was read beside it. What it
+has not got is its relationships to what came before it. To have those
+read after all, take the type out of the list and run
+`core-memory read queue <scope>`: it queues what no judge has read as new,
+and the judge then reads each such message beside the ones it was never
+read with. While the list names a type, `read queue` leaves the messages
+of that type alone.
 
 A judge's read is the longest call the engine makes: a model that reasons
 writes most of its reply before any of it is an answer. Where measured, on
@@ -2402,11 +2415,13 @@ Two beads may take several arrows, and each is a row. Count comparisons by
 A pair that has no row was not stored as compared, and the query cannot
 say more than that. Any of these leaves no row: the store had no judge
 when the bead arrived; the bead had no other near it and was settled
-without a call, which leaves no record; a reader gave it a type the judge
-[passes over](#messages-the-judge-need-not-read), which leaves no record
-either, though `type_key` in the first query above says which type it has;
-its read is still queued or has failed, which the next query shows; or the
-bead was compared with one the role may not read. A role held to some scopes sees a comparison only when
+without a call, which leaves no record; a reader gave the later of the two
+a type the judge [passes over](#messages-the-judge-need-not-read), so it
+was not read beside what came before it, which leaves no record either,
+though `type_key` in the first query above says which type it has; its
+read is still queued or has failed, which the next query shows; or the
+bead was compared with one the role may not read. A role held to some
+scopes sees a comparison only when
 it may read both beads, so for it a missing row is always "not known",
 never "not compared".
 
