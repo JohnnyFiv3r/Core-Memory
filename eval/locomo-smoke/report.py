@@ -27,6 +27,46 @@ SAMPLES = 6
 TEXT = 200
 
 
+# The counts of a round's line that a provider may leave out.
+CACHE_COUNTS = ("cache_read_tokens", "cache_write_tokens")
+
+
+def cache_count(round_, field):
+    """A round's count of input tokens read from or written to the
+    provider's cache, or None where the round's replies did not all give
+    it. The engine prints that as null: it is not known, which is not zero."""
+    count = round_.get(field)
+    return count if isinstance(count, int) and not isinstance(count, bool) else None
+
+
+class CacheCount:
+    """One cache count over the rounds of a binding: the sum of what the
+    rounds gave, and how many rounds that used tokens gave none."""
+
+    def __init__(self):
+        self.known = 0
+        self.said = 0
+        self.unsaid = 0
+
+    def add(self, round_, field):
+        count = cache_count(round_, field)
+        if count is not None:
+            self.known += count
+            self.said += 1
+        elif round_.get("input_tokens") or round_.get("output_tokens"):
+            # A reply came and did not all say. A round that made no call,
+            # or got no reply, leaves nothing out. A reply may leave its
+            # input count out too, so its output says there was one.
+            self.unsaid += 1
+
+    def shown(self):
+        """The count for the report: the sum, marked where some rounds did
+        not say theirs, and `?` alone where none did."""
+        if not self.unsaid:
+            return f"{self.known:,}"
+        return f"{self.known:,}?" if self.said else "?"
+
+
 def lines(path):
     """The JSON objects of a JSON Lines file, skipping anything else."""
     try:
@@ -111,6 +151,9 @@ def report(out, why):
     spent = {reader: collections.Counter()}
     if judge:
         spent[judge] = collections.Counter()
+    # What each binding's provider read from and wrote to its cache, as far
+    # as it said.
+    cached = {binding: {field: CacheCount() for field in CACHE_COUNTS} for binding in spent}
     problems = collections.Counter()
     faults = collections.Counter()
     for round_ in lines(out / "rounds.jsonl"):
@@ -118,15 +161,10 @@ def report(out, why):
             if kind in round_ and binding in spent:
                 said_ = round_[kind]
                 spent[binding]["rounds"] += 1
-                for field in (
-                    "calls",
-                    "input_tokens",
-                    "output_tokens",
-                    "cache_read_tokens",
-                    "cache_write_tokens",
-                    "quotes_dropped",
-                ):
+                for field in ("calls", "input_tokens", "output_tokens", "quotes_dropped"):
                     spent[binding][field] += said_.get(field, 0)
+                for field in CACHE_COUNTS:
+                    cached[binding][field].add(said_, field)
                 if said_.get("problem"):
                     problems[f"{binding}: {said_['problem']}"] += 1
                 for fault in said_.get("reply_faults", []):
@@ -202,19 +240,27 @@ def report(out, why):
     for binding, counted in spent.items():
         model = models.get(binding, "?")
         price_in, price_out = PRICES.get(model, (0.0, 0.0))
-        read, written = counted["cache_read_tokens"], counted["cache_write_tokens"]
-        plain = counted["input_tokens"] - read - written
+        # What the provider said. Input it said nothing of is priced in full.
+        read, written = (cached[binding][field] for field in CACHE_COUNTS)
+        plain = counted["input_tokens"] - read.known - written.known
         cost = (
-            (plain + read * CACHE_READ.get(model, 0.1) + written * CACHE_WRITE) * price_in
+            (plain + read.known * CACHE_READ.get(model, 0.1) + written.known * CACHE_WRITE)
+            * price_in
             + counted["output_tokens"] * price_out
         ) / 1e6
         total += cost
         w.append(
             f"| {binding} | {model} | {counted['rounds']} | {counted['calls']} | "
-            f"{counted['input_tokens']:,} | {read:,} / {written:,} | "
+            f"{counted['input_tokens']:,} | {read.shown()} / {written.shown()} | "
             f"{counted['output_tokens']:,} | ${cost:.2f} |"
         )
     w.append(f"\nTotal: **${total:.2f}**, from the token counts the API reported.\n")
+    if any(count.unsaid for counts in cached.values() for count in counts.values()):
+        w.append(
+            "A cache count with a `?` is not the whole of it: the provider did not give it "
+            "for every reply, so input is priced in full that it may have read from or "
+            "written to its cache. `?` alone: it gave none.\n"
+        )
     if problems:
         w.append("Rounds that reported a problem:")
         w.extend(f"- {p}: {n}" for p, n in problems.most_common())

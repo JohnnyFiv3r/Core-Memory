@@ -1316,7 +1316,10 @@ fn completion(request: &Value) -> Value {
                 },
                 "finish_reason": "stop",
             }],
-            "usage": {"prompt_tokens": 900, "completion_tokens": 70},
+            // As a judge the stand-in says it read none of the prompt from
+            // a cache. As a reader it says nothing of one.
+            "usage": {"prompt_tokens": 900, "completion_tokens": 70,
+                      "prompt_tokens_details": {"cached_tokens": 0}},
         });
     }
     let shown: Value =
@@ -1902,6 +1905,128 @@ fn queue_of<'a>(lines: &'a [Value], work: &str) -> &'a Value {
         .iter()
         .find(|line| line["work"] == work)
         .unwrap_or_else(|| panic!("no line for {work}: {lines:?}"))
+}
+
+/// The totals among what `read run` logged.
+fn totals(ran: &Output) -> Value {
+    stderr(ran)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|line| line.get("queued").is_some())
+        .map(|line| line["read"].clone())
+        .unwrap_or_else(|| panic!("no totals: {}", stderr(ran)))
+}
+
+#[test]
+fn a_cache_count_is_printed_only_where_the_provider_gave_one() {
+    // The stand-in says nothing of a cache when it reads chunks, and that
+    // it read none of the prompt from one when it judges. Like every
+    // server of its API, it never says what it wrote to one.
+    let model = StandIn::start();
+    let q = Quickstart::ready();
+    q.configure(&model.config_with_judge(""));
+    q.ok(&["ingest", "--input", "events.jsonl"]);
+
+    // Without consent no call is made, so no provider said anything: the
+    // counts are not known, beside token counts of zero.
+    let put_off = q.run(&["read", "run"]);
+    assert!(put_off.status.success(), "{}", stderr(&put_off));
+    let rounds = lines(&put_off);
+    assert!(!rounds.is_empty() && model.requests().is_empty());
+    for round in &rounds {
+        let read = &round["read"];
+        assert_eq!(
+            (&read["calls"], &read["input_tokens"]),
+            (&json!(0), &json!(0)),
+            "{round}"
+        );
+        assert_eq!(read.get("cache_read_tokens"), Some(&Value::Null), "{round}");
+        assert_eq!(
+            read.get("cache_write_tokens"),
+            Some(&Value::Null),
+            "{round}"
+        );
+    }
+    let nothing = totals(&put_off);
+    assert_eq!(
+        nothing.get("cache_read_tokens"),
+        Some(&Value::Null),
+        "{nothing}"
+    );
+
+    q.ok(&["scope", "allow", "acme", "--binding", "local"]);
+    q.db.connect()
+        .batch_execute("UPDATE core_memory.work SET not_before = now() - interval '1 second'")
+        .unwrap();
+    let ran = q.run(&["read", "run"]);
+    assert!(ran.status.success(), "{}", stderr(&ran));
+    let rounds = lines(&ran);
+    let reads: Vec<&Value> = rounds.iter().filter_map(|line| line.get("read")).collect();
+    let judgments = judged(&rounds);
+    assert!(!reads.is_empty() && !judgments.is_empty(), "{rounds:?}");
+    // A reply that left the count out did not say zero: the round's tokens
+    // are counted and what it read from a cache is not known.
+    for read in &reads {
+        assert!(
+            read["input_tokens"].as_u64().is_some_and(|n| n > 0),
+            "{read}"
+        );
+        assert_eq!(read.get("cache_read_tokens"), Some(&Value::Null), "{read}");
+        assert_eq!(read.get("cache_write_tokens"), Some(&Value::Null), "{read}");
+    }
+    // A reply that said none is a count of zero.
+    for judgment in &judgments {
+        assert_eq!(judgment["cache_read_tokens"], json!(0), "{judgment}");
+        assert_eq!(
+            judgment.get("cache_write_tokens"),
+            Some(&Value::Null),
+            "{judgment}"
+        );
+    }
+    // The run's tokens are those of every reply, so a sum of what the
+    // judge's replies read would not be the run's.
+    let mixed = totals(&ran);
+    assert!(
+        mixed["input_tokens"].as_u64().is_some_and(|n| n > 0),
+        "{mixed}"
+    );
+    assert_eq!(
+        mixed.get("cache_read_tokens"),
+        Some(&Value::Null),
+        "{mixed}"
+    );
+    assert_eq!(
+        mixed.get("cache_write_tokens"),
+        Some(&Value::Null),
+        "{mixed}"
+    );
+
+    // A run in which every reply gave the count: a judge alone.
+    let q = Quickstart::ready();
+    q.configure(&format!(
+        "\n[judge]\nbinding = \"local\"\ndebounce_ms = 0\n{}",
+        model.binding()
+    ));
+    q.ok(&["ingest", "--input", "events.jsonl"]);
+    q.ok(&["scope", "allow", "acme", "--binding", "local"]);
+    let ran = q.run(&["read", "run"]);
+    assert!(ran.status.success(), "{}", stderr(&ran));
+    let rounds = lines(&ran);
+    let judgments = judged(&rounds);
+    assert!(
+        !judgments.is_empty() && judgments.len() == rounds.len(),
+        "{rounds:?}"
+    );
+    assert!(
+        judgments
+            .iter()
+            .all(|judgment| judgment["cache_read_tokens"] == json!(0)),
+        "{rounds:?}"
+    );
+    let all = totals(&ran);
+    assert!(all["calls"].as_u64().is_some_and(|n| n > 0), "{all}");
+    assert_eq!(all["cache_read_tokens"], json!(0), "{all}");
+    assert_eq!(all.get("cache_write_tokens"), Some(&Value::Null), "{all}");
 }
 
 #[test]

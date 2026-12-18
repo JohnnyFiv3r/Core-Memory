@@ -9,12 +9,17 @@
 //! holds no other back. Chunks get as many lanes as `reader.workers` says.
 //! The store hands each queued item to one lane at a time. What is logged
 //! about a round is counts and codes, never text.
+//!
+//! A count a provider may leave out, as it may what a call read from its
+//! prompt cache, is printed as `null` unless every reply counted gave it:
+//! `0` is a count the provider gave, and `null` is not known.
 
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use core_memory_core::model::Reported;
 use core_memory_core::{
     CompiledJudge, EmbedReport, EmbedRound, EmbedTransport, Engine, EngineError, JudgeReport,
     JudgeRound, ModelTransport, ReadReport, ReadRound, StoreError,
@@ -105,13 +110,18 @@ pub struct Totals {
     pub calls: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
+    /// Of the input tokens of the readers' and the judge's calls, those
+    /// read from and written to a provider's prompt cache. Each is known
+    /// only if every reply of those calls gave it. An embedding has no such
+    /// count: its round neither adds to these nor makes them unknown.
+    pub cache_read_tokens: Reported,
+    pub cache_write_tokens: Reported,
 }
 
 impl Totals {
     fn add(&mut self, round: &Round) {
         self.rounds += 1;
+        let none = Reported::NoReply;
         let (calls, input_tokens, output_tokens, cache_read, cache_write) = match round {
             Round::Read(report) => {
                 self.chunks += u64::from(report.chunks);
@@ -138,14 +148,32 @@ impl Totals {
             }
             Round::Embedded(report) => {
                 self.embedded += u64::from(report.stored);
-                (report.calls, report.input_tokens, 0, 0, 0)
+                (report.calls, report.input_tokens, 0, none, none)
             }
         };
         self.calls += u64::from(calls);
         self.input_tokens = self.input_tokens.saturating_add(input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(output_tokens);
-        self.cache_read_tokens = self.cache_read_tokens.saturating_add(cache_read);
-        self.cache_write_tokens = self.cache_write_tokens.saturating_add(cache_write);
+        self.cache_read_tokens.add(cache_read);
+        self.cache_write_tokens.add(cache_write);
+    }
+
+    /// A run's totals as a log line.
+    pub fn describe(&self) -> serde_json::Value {
+        json!({
+            "rounds": self.rounds,
+            "chunks": self.chunks,
+            "tool_calls": self.tool_calls,
+            "stored": self.stored,
+            "judged": self.judged,
+            "verdicts": self.verdicts,
+            "embedded": self.embedded,
+            "calls": self.calls,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cache_read_tokens": self.cache_read_tokens.known(),
+            "cache_write_tokens": self.cache_write_tokens.known(),
+        })
     }
 }
 
@@ -159,7 +187,8 @@ impl Round {
     }
 }
 
-/// One round as a log line.
+/// One round as a log line. A cache count is `null` unless every reply
+/// the round counted gave it.
 pub fn describe(round: &Round) -> serde_json::Value {
     match round {
         Round::Read(report) => json!({"read": {
@@ -171,8 +200,8 @@ pub fn describe(round: &Round) -> serde_json::Value {
             "calls": report.calls,
             "input_tokens": report.input_tokens,
             "output_tokens": report.output_tokens,
-            "cache_read_tokens": report.cache_read_tokens,
-            "cache_write_tokens": report.cache_write_tokens,
+            "cache_read_tokens": report.cache_read_tokens.known(),
+            "cache_write_tokens": report.cache_write_tokens.known(),
             "problem": report.problem,
             "reply_faults": report.reply_faults.iter().map(|fault| fault.as_str()).collect::<Vec<_>>(),
             "quotes_dropped": report.quotes_dropped,
@@ -210,8 +239,8 @@ pub fn describe_judged(report: &JudgeReport) -> serde_json::Value {
             "calls": report.calls,
             "input_tokens": report.input_tokens,
             "output_tokens": report.output_tokens,
-            "cache_read_tokens": report.cache_read_tokens,
-            "cache_write_tokens": report.cache_write_tokens,
+            "cache_read_tokens": report.cache_read_tokens.known(),
+            "cache_write_tokens": report.cache_write_tokens.known(),
             "problem": report.problem,
             "reply_faults": report.reply_faults.iter().map(|fault| fault.as_str()).collect::<Vec<_>>(),
     }})
@@ -647,6 +676,152 @@ mod tests {
     /// A round of nothing in particular.
     fn a_round() -> Round {
         Round::Read(ReadReport::default())
+    }
+
+    /// A round of reading whose one call was answered, with what its reply
+    /// said of the cache.
+    fn a_read(cache_read: Reported, cache_write: Reported) -> Round {
+        Round::Read(ReadReport {
+            calls: 1,
+            input_tokens: 400,
+            output_tokens: 60,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: cache_write,
+            ..ReadReport::default()
+        })
+    }
+
+    /// The same of a judge's read.
+    fn a_judgment(cache_read: Reported, cache_write: Reported) -> Round {
+        Round::Judged(JudgeReport {
+            calls: 1,
+            input_tokens: 900,
+            output_tokens: 70,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: cache_write,
+            ..JudgeReport::default()
+        })
+    }
+
+    #[test]
+    fn a_rounds_line_gives_a_cache_count_the_provider_gave_and_null_for_one_it_did_not() {
+        for (round, kind) in [
+            (a_read as fn(Reported, Reported) -> Round, "read"),
+            (a_judgment, "judged"),
+        ] {
+            // What the provider counted, a zero included: it said none.
+            let line = describe(&round(Reported::ByAll(64), Reported::ByAll(0)));
+            assert_eq!(line[kind]["cache_read_tokens"], json!(64), "{line}");
+            assert_eq!(line[kind]["cache_write_tokens"], json!(0), "{line}");
+            let line = describe(&round(Reported::ByAll(0), Reported::ByAll(5)));
+            assert_eq!(line[kind]["cache_read_tokens"], json!(0), "{line}");
+            assert!(line.to_string().contains(r#""cache_read_tokens":0,"#));
+
+            // A reply that left the count out: not known, which is null and
+            // never zero. The key is still there.
+            let line = describe(&round(Reported::NotByAll, Reported::NotByAll));
+            for count in ["cache_read_tokens", "cache_write_tokens"] {
+                assert_eq!(line[kind].get(count), Some(&json!(null)), "{line}");
+            }
+            assert!(line.to_string().contains(r#""cache_read_tokens":null,"#));
+            assert!(line.to_string().contains(r#""cache_write_tokens":null,"#));
+
+            // Each count by itself: a provider that says what it read and
+            // never what it wrote.
+            let line = describe(&round(Reported::ByAll(0), Reported::NotByAll));
+            assert_eq!(line[kind]["cache_read_tokens"], json!(0), "{line}");
+            assert_eq!(line[kind]["cache_write_tokens"], json!(null), "{line}");
+
+            // The other counts are numbers as before.
+            assert!(line[kind]["input_tokens"].is_u64(), "{line}");
+            assert!(line[kind]["output_tokens"].is_u64(), "{line}");
+        }
+
+        // A round that made no call, or whose call got no reply, was told
+        // nothing: null, beside token counts of zero.
+        let line = describe(&a_round());
+        assert_eq!(line["read"]["input_tokens"], json!(0));
+        assert_eq!(line["read"]["cache_read_tokens"], json!(null), "{line}");
+        assert_eq!(line["read"]["cache_write_tokens"], json!(null), "{line}");
+        let line = describe(&Round::Judged(JudgeReport::default()));
+        assert_eq!(line["judged"]["cache_read_tokens"], json!(null), "{line}");
+
+        // An embedding has no such count, and its line has no such key.
+        let line = describe(&Round::Embedded(EmbedReport::default()));
+        assert!(
+            line["embedded"].get("cache_read_tokens").is_none(),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_runs_totals_give_a_cache_count_only_if_every_reply_gave_it() {
+        let totals = |rounds: &[Round]| {
+            let mut totals = Totals::default();
+            for round in rounds {
+                totals.add(round);
+            }
+            totals.describe()
+        };
+        let embedded = || {
+            Round::Embedded(EmbedReport {
+                calls: 1,
+                input_tokens: 7,
+                ..EmbedReport::default()
+            })
+        };
+        use Reported::{ByAll, NoReply, NotByAll};
+
+        // Nothing was read, so nothing is known.
+        let line = totals(&[]);
+        assert_eq!(line["cache_read_tokens"], json!(null), "{line}");
+        assert_eq!(
+            (&line["calls"], &line["input_tokens"]),
+            (&json!(0), &json!(0))
+        );
+
+        // Every reply gave its count: their sum, zeros and all.
+        let line = totals(&[
+            a_read(ByAll(0), ByAll(300)),
+            a_read(ByAll(300), ByAll(0)),
+            a_judgment(ByAll(20), ByAll(0)),
+        ]);
+        assert_eq!(line["cache_read_tokens"], json!(320), "{line}");
+        assert_eq!(line["cache_write_tokens"], json!(300), "{line}");
+        assert_eq!(line["input_tokens"], json!(1_700), "{line}");
+        let line = totals(&[a_read(ByAll(0), ByAll(0))]);
+        assert_eq!(line["cache_read_tokens"], json!(0), "{line}");
+        assert!(line.to_string().contains(r#""cache_read_tokens":0,"#));
+
+        // A reader whose provider says and a judge whose provider does not:
+        // the sum would count some of the calls beside tokens of them all.
+        let line = totals(&[a_read(ByAll(300), ByAll(0)), a_judgment(NotByAll, NotByAll)]);
+        assert_eq!(line["cache_read_tokens"], json!(null), "{line}");
+        assert_eq!(line["cache_write_tokens"], json!(null), "{line}");
+        assert!(line.to_string().contains(r#""cache_read_tokens":null,"#));
+        // Each count by itself.
+        let line = totals(&[a_read(ByAll(300), NotByAll), a_judgment(ByAll(0), ByAll(9))]);
+        assert_eq!(line["cache_read_tokens"], json!(300), "{line}");
+        assert_eq!(line["cache_write_tokens"], json!(null), "{line}");
+
+        // A round with no reply, as one that was refused its permit or
+        // whose call failed, takes nothing from what the others said.
+        let line = totals(&[
+            a_round(),
+            a_read(ByAll(300), ByAll(0)),
+            a_read(NoReply, NoReply),
+        ]);
+        assert_eq!(line["cache_read_tokens"], json!(300), "{line}");
+        assert_eq!(line["rounds"], json!(3), "{line}");
+
+        // Nor does an embedding, which has no such count: its tokens are
+        // counted and the cache counts are the readers' and the judge's.
+        let line = totals(&[embedded(), a_read(ByAll(300), ByAll(0)), embedded()]);
+        assert_eq!(line["cache_read_tokens"], json!(300), "{line}");
+        assert_eq!(line["input_tokens"], json!(414), "{line}");
+        let line = totals(&[embedded()]);
+        assert_eq!(line["cache_read_tokens"], json!(null), "{line}");
+        assert_eq!(line["calls"], json!(1), "{line}");
     }
 
     /// Drains `lanes` as [`Reader::drain`] does, each a function that

@@ -295,13 +295,62 @@ pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     /// Of `input_tokens`, those the provider read from its prompt cache,
-    /// at a fraction of the price.
+    /// at a fraction of the price. `None` where the reply did not say,
+    /// which is not a reply that said none: `Some(0)` is a count the
+    /// provider gave.
     #[serde(default)]
-    pub cache_read_tokens: u64,
+    pub cache_read_tokens: Option<u64>,
     /// Of `input_tokens`, those the provider wrote to its prompt cache, at
-    /// a little more than the price.
+    /// a little more than the price. `None` where the reply did not say.
     #[serde(default)]
-    pub cache_write_tokens: u64,
+    pub cache_write_tokens: Option<u64>,
+}
+
+/// A count that a reply may leave out, summed over the replies of a round
+/// or of a run.
+///
+/// The sum is a number only while every reply counted gave one. A sum of
+/// what some replies gave would stand beside counts of every reply's
+/// tokens and read as a smaller share of them than there was, so once a
+/// reply leaves the count out there is no sum, and what the others gave is
+/// not kept. No reply is not a sum of nothing either: a provider that was
+/// never heard from said nothing of its cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Reported {
+    /// No reply has been counted.
+    #[default]
+    NoReply,
+    /// Every reply counted gave the count: their sum. A provider's own
+    /// count is a number from outside, so the sum stops at the largest it
+    /// can hold.
+    ByAll(u64),
+    /// A reply that was counted left the count out.
+    NotByAll,
+}
+
+impl Reported {
+    /// Counts one reply: the count it gave, or that it gave none.
+    pub fn count(&mut self, said: Option<u64>) {
+        self.add(said.map_or(Self::NotByAll, Self::ByAll));
+    }
+
+    /// Counts the replies `other` counted as well.
+    pub fn add(&mut self, other: Self) {
+        *self = match (*self, other) {
+            (Self::NoReply, counted) | (counted, Self::NoReply) => counted,
+            (Self::ByAll(sum), Self::ByAll(more)) => Self::ByAll(sum.saturating_add(more)),
+            (Self::NotByAll, _) | (_, Self::NotByAll) => Self::NotByAll,
+        };
+    }
+
+    /// The sum, if every reply counted gave the count and at least one was
+    /// counted. `None` is not known, never zero.
+    pub fn known(self) -> Option<u64> {
+        match self {
+            Self::ByAll(sum) => Some(sum),
+            Self::NoReply | Self::NotByAll => None,
+        }
+    }
 }
 
 /// Longest problem about a reply, in bytes, that is sent back to a model.
@@ -604,6 +653,98 @@ mod tests {
             let e = b.validate().unwrap_err().to_string();
             assert!(e.contains("already sets"), "{reserved}: {e}");
         }
+    }
+
+    #[test]
+    fn a_count_no_reply_gave_is_not_known_and_one_of_zero_is_zero() {
+        let said = |counts: &[Option<u64>]| {
+            let mut sum = Reported::default();
+            for count in counts {
+                sum.count(*count);
+            }
+            sum
+        };
+        // No reply said anything, so nothing is known.
+        assert_eq!(said(&[]), Reported::NoReply);
+        assert_eq!(said(&[]).known(), None);
+        // A reply that said none read from the cache is a count of zero.
+        assert_eq!(said(&[Some(0)]).known(), Some(0));
+        assert_eq!(said(&[Some(0), Some(0)]).known(), Some(0));
+        assert_eq!(said(&[Some(20), Some(0), Some(5)]).known(), Some(25));
+        // A reply that left the count out is not one that said zero.
+        assert_eq!(said(&[None]).known(), None);
+        // Once one reply leaves it out there is no sum, whichever came
+        // first and whatever comes after.
+        for mixed in [
+            &[Some(20), None][..],
+            &[None, Some(20)],
+            &[Some(20), None, Some(5)],
+            &[Some(0), None],
+        ] {
+            assert_eq!(said(mixed), Reported::NotByAll, "{mixed:?}");
+            assert_eq!(said(mixed).known(), None, "{mixed:?}");
+        }
+        // A provider's count is a number from outside.
+        assert_eq!(said(&[Some(u64::MAX), Some(1)]).known(), Some(u64::MAX));
+    }
+
+    #[test]
+    fn sums_of_rounds_add_as_their_replies_would() {
+        let add = |a: Reported, b: Reported| {
+            let (mut ab, mut ba) = (a, b);
+            ab.add(b);
+            ba.add(a);
+            // The order the rounds ended in changes nothing.
+            assert_eq!(ab, ba, "{a:?} {b:?}");
+            ab
+        };
+        use Reported::{ByAll, NoReply, NotByAll};
+        // A round with no reply takes nothing from a sum and adds nothing.
+        assert_eq!(add(NoReply, NoReply), NoReply);
+        assert_eq!(add(NoReply, ByAll(7)), ByAll(7));
+        assert_eq!(add(NoReply, NotByAll), NotByAll);
+        assert_eq!(add(ByAll(7), ByAll(0)), ByAll(7));
+        assert_eq!(add(ByAll(7), NotByAll), NotByAll);
+        assert_eq!(add(NotByAll, NotByAll), NotByAll);
+        assert_eq!(add(ByAll(u64::MAX), ByAll(u64::MAX)), ByAll(u64::MAX));
+    }
+
+    #[test]
+    fn usage_without_cache_counts_reads_as_not_said() {
+        // What a transport of another build, or a recorded reply, may give.
+        let usage: Usage =
+            serde_json::from_value(serde_json::json!({"input_tokens": 9, "output_tokens": 2}))
+                .unwrap();
+        assert_eq!(
+            (usage.cache_read_tokens, usage.cache_write_tokens),
+            (None, None)
+        );
+        assert_eq!(
+            usage,
+            Usage {
+                input_tokens: 9,
+                output_tokens: 2,
+                ..Usage::default()
+            }
+        );
+        let usage: Usage = serde_json::from_value(serde_json::json!({
+            "input_tokens": 9, "output_tokens": 2,
+            "cache_read_tokens": 0, "cache_write_tokens": null,
+        }))
+        .unwrap();
+        assert_eq!(
+            (usage.cache_read_tokens, usage.cache_write_tokens),
+            (Some(0), None)
+        );
+        // Written out, a count that was not said is null and one of zero
+        // is zero.
+        assert_eq!(
+            serde_json::to_value(usage).unwrap(),
+            serde_json::json!({
+                "input_tokens": 9, "output_tokens": 2,
+                "cache_read_tokens": 0, "cache_write_tokens": null,
+            })
+        );
     }
 
     #[test]

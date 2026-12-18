@@ -792,6 +792,23 @@ permitted, no receipt is written, and the work is set aside.
    `cache_write_tokens`), which are part of `input_tokens`. Caching changes
    nothing a model says, and is not part of a binding's revision.
 
+   A provider may leave such a count out, and a reply that does has not
+   said zero. `Usage` carries each as a count or as nothing, and an adapter
+   gives nothing unless the reply holds a count: OpenAI's API has none of
+   what a call wrote, so that one is never known there. A round's line
+   gives a count only if every reply it counted gave one, and `null`
+   otherwise, as it does for a round with no reply at all. A sum of what
+   some replies gave is not printed: it would stand beside `input_tokens`,
+   which counts every reply, and read as a smaller share of them than was
+   cached. `0` is therefore always a count a provider gave. The totals of a
+   run follow the same rule over all its replies. An embedding has no such
+   count: its round adds to the totals' tokens and leaves their cache
+   counts as they are. None of this is stored: a call's receipt
+   (`outbound_calls`) holds the tokens reserved for it, its result
+   (`outbound_results`) the input and output tokens the provider
+   reported, and the cache counts are printed and kept nowhere. [The guide](guide.md#what-a-round-prints) says which field of
+   each provider's reply a count is read from.
+
    A judge's read says as well where its list of memories can be cut so
    that the start of it is kept: after every fourth bead of the window, as
    far as the first new bead. The Anthropic adapter sends the list in

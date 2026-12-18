@@ -17,8 +17,8 @@ use core_memory_contract::{
 };
 use core_memory_core::judge::Fault;
 use core_memory_core::model::{
-    FnTransport, ModelRequest, ModelResponse, ModelTransport, ScriptedTransport, TransportError,
-    Usage,
+    FnTransport, ModelRequest, ModelResponse, ModelTransport, Reported, ScriptedTransport,
+    TransportError, Usage,
 };
 use core_memory_core::store::{
     Change, JudgeClaim, JudgePermit, JudgePermitRequest, JudgeWork, Purpose, Sending, Store,
@@ -345,6 +345,9 @@ fn new_beads_are_judged_against_the_beads_near_them_and_every_pair_gets_a_verdic
             calls: 1,
             input_tokens: 500,
             output_tokens: 40,
+            // The reply said nothing of a cache: not known, and not zero.
+            cache_read_tokens: Reported::NotByAll,
+            cache_write_tokens: Reported::NotByAll,
             ..JudgeReport::default()
         }
     );

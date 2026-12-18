@@ -469,6 +469,88 @@ Without it, a call to a server whose certificate is not trusted sends
 nothing: `core-memory read status` shows its work put off with the problem
 `endpoint_untrusted`, and no call of that kind is tried for ten minutes.
 
+### What a round prints
+
+`core-memory read run` prints one line on standard output for each round
+of work it does: `read` for a batch of chunks or one tool call, `judged`
+for a [judge's read](#judging-how-memories-relate), `embedded` for a batch
+of chunks [given vectors](#recalling-by-meaning). `core-memory serve`
+writes the same lines to its log, on standard error, and so does
+`read pair` for each read its judge makes. A line holds counts and codes,
+never text:
+
+```json
+{"read":{"scope":"acme","chunks":3,"tool_calls":0,"stored":3,"dropped":0,
+ "calls":1,"input_tokens":2140,"output_tokens":310,
+ "cache_read_tokens":1800,"cache_write_tokens":0,
+ "problem":null,"reply_faults":[],"quotes_dropped":0}}
+{"judged":{"workspace":"demo","new_beads":2,"judged":2,"verdicts":5,"…":"…",
+ "calls":1,"input_tokens":5210,"output_tokens":940,
+ "cache_read_tokens":null,"cache_write_tokens":null,
+ "problem":null,"reply_faults":[]}}
+```
+
+(Wrapped and shortened here.) `calls` is the model calls the round made.
+`input_tokens` and `output_tokens` are the provider's own counts, summed
+over the calls it answered: a call that failed is counted in `calls` and
+adds no tokens.
+
+`cache_read_tokens` and `cache_write_tokens` are the part of `input_tokens`
+that the provider read from its prompt cache, and the part it wrote there.
+Providers price both differently from other input. Each is a number or
+`null`, and the two do not mean the same:
+
+- **A number** is what the provider counted. `0` is a count: the provider
+  said that nothing was read from its cache, or written to it.
+- **`null`** is not known. The provider did not give the count, or the
+  round has no reply to take one from: it made no call, or its call failed.
+  It is never to be read as zero.
+
+A round that makes more than one call, as it does when a first reply is
+turned down and asked for again, gives a number only if every reply gave
+the count. If one left it out the round's count is `null`, and what the
+others gave is not printed. `input_tokens` counts the tokens of every
+reply, so a sum of what some of them read from the cache would stand
+beside it as a smaller share than there was.
+
+Where a count comes from, in the provider's reply:
+
+| Binding's `provider` | `cache_read_tokens` | `cache_write_tokens` |
+|---|---|---|
+| `anthropic` | `usage.cache_read_input_tokens` | `usage.cache_creation_input_tokens` |
+| `openai`, `openai-compatible` | `usage.prompt_tokens_details.cached_tokens` | always `null`: the API has no such count |
+| `openai-chatgpt` | `usage.input_tokens_details.cached_tokens` | always `null`: the API has no such count |
+
+A reply gives a count only where that field holds a whole number, zero or
+more. A field that is left out, or holds `null` or anything else, gives
+none. A server that speaks OpenAI's API need not give it, and the rounds
+of one that does not print `null`. `input_tokens` and `output_tokens` are
+not like this: a reply that leaves one of those out still counts as zero
+in it.
+
+So the share of a round's input that came from the cache is
+`cache_read_tokens / input_tokens`, and only when `cache_read_tokens` is a
+number and `input_tokens` is more than zero. `null` says the share cannot
+be told from this line, not that the cache went unused. Nor can it be told
+where `input_tokens` is short: a reply that left its input count out is
+zero in that sum, so a share above 100%, or an input of zero beside a
+cache count, says the input count is short, not that the cache was used
+more than the input sent.
+
+When `read run` has done what was due it logs the run's totals on standard
+error, as `{"read":{…},"queued":{…}}`. Their two cache counts follow the
+same rule over every reply of the run: one reply that left a count out
+makes that total `null`, so a reader and a judge on different providers
+often have totals of `null` and rounds that say more. An `embedded` line
+has no cache counts. Its calls add their tokens to the totals'
+`input_tokens`, add nothing to the cache counts and do not make them
+`null`, so the totals' cache counts are of the readers' and the judge's
+calls.
+
+Up to 2.10.0 both counts were always numbers, and a count that was not
+known was printed as `0`. If a program of yours reads these lines, see
+[Upgrading](#upgrading).
+
 ### Using your ChatGPT plan
 
 With a ChatGPT Plus or Pro account, the reader, the tool reader and the judge
@@ -2420,6 +2502,29 @@ so each runs on a 2.6.0 database as it is. 2.8.0 released migration 8 and
 before its engines start. 2.10.0 added none, so it runs on a 2.9.0 database
 as it is. A database created by a build from before 2.0.0 must be
 recreated, not migrated.
+
+After 2.10.0 the lines that `read run` prints, and that `serve` and
+`read pair` log, for [each round](#what-a-round-prints) changed what two of
+their counts may hold. `cache_read_tokens` and `cache_write_tokens` were
+always numbers, and a count the provider never gave was printed as `0`,
+which could not be told from a count of zero. Each is now a number or
+`null`:
+
+- `null` wherever the provider did not give the count for every reply of
+  the round, and for a round with no reply. A program that reads these
+  lines has to take `null` for either count, and must not add it up as
+  zero.
+- `0` only where the provider said zero.
+- `cache_write_tokens` is always `null` for a binding whose provider is
+  `openai`, `openai-compatible` or `openai-chatgpt`. Their API has no such
+  count, and the `0` printed before was not one it gave.
+- The totals that `read run` logs at its end hold the same two counts on
+  the same terms.
+
+The names of the fields, `input_tokens`, `output_tokens` and everything
+else in those lines are as they were. The counts are printed and never
+stored, so there is no migration, and nothing a host reads from the
+database or calls there has changed.
 
 Migration 9 adds what is needed to say
 [what became of a call](#what-became-of-a-call): the `call_resolutions`

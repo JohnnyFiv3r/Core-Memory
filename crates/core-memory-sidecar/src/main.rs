@@ -862,23 +862,7 @@ fn read(config_path: &Path, command: ReadCommand) -> Result<ExitCode, Stop> {
                     json!({"ready": counts.ready, "leased": counts.leased, "failed": counts.failed}),
                 );
             }
-            report::log(json!({
-                "read": {
-                    "rounds": totals.rounds,
-                    "chunks": totals.chunks,
-                    "tool_calls": totals.tool_calls,
-                    "stored": totals.stored,
-                    "judged": totals.judged,
-                    "verdicts": totals.verdicts,
-                    "embedded": totals.embedded,
-                    "calls": totals.calls,
-                    "input_tokens": totals.input_tokens,
-                    "output_tokens": totals.output_tokens,
-                    "cache_read_tokens": totals.cache_read_tokens,
-                    "cache_write_tokens": totals.cache_write_tokens,
-                },
-                "queued": left,
-            }));
+            report::log(json!({"read": totals.describe(), "queued": left}));
         }
         ReadCommand::Status => {
             let mut store = open_store(&loaded)?;
