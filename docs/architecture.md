@@ -1343,7 +1343,8 @@ after `debounce_ms`, so that what arrives together is judged together. A
 tool call's bead is queued when a model's record of the call is stored: a
 judge is shown that record and never the tool's own text. `core-memory
 read queue <scope>` queues the beads no judge has read, and with
-`--reread`, those that only another judge than the configured one has.
+`--reread`, those that only another judge than the configured one has. It
+leaves a bead the judge would pass over (below).
 
 **What one read takes.** One judge reads in a workspace at a time. A read
 takes the bead that has waited longest and the beads waiting with it whose
@@ -1367,6 +1368,71 @@ The work a read was handed out is held under a lease, and whatever settles
 or stores for it names that lease. A worker whose lease ran out, and whose
 beads were handed to another, stores and settles nothing for them when its
 reply comes at last.
+
+**What it passes over.** A config may name types of the vocabulary that the
+judge is not to read as new (`pass_over_types`), such as one for greetings
+and thanks. The mark is the type a reader gave the chunk: the latest row of
+`chunk_reads` for it. Nothing more is stored, and nothing is dropped. A
+chunk's bead whose latest read gave one of those types is not read as a new
+bead: the permit withholds it and says why, its work is done, and no call
+is made for it. Where every new bead of a read is such a one, no call is
+made at all and no receipt is written.
+
+One question goes unasked that way: what the bead relates to among the
+beads before it. Everything else is as for any bead. It is stored, searched
+and recalled. It is chosen by time for the windows of the beads read after
+it, and for what followed a check's statement, and takes verdicts with
+them. A read that passes a bead over shows it in its own window, beside the
+new beads it was claimed with: no read of its own will show it to them. So
+a short answer is read beside the question it answers, whatever a reader
+made of the question. Leaving such a bead out of windows as well would
+save little, since small talk is short, and could lose a reading: a reader
+may take a question for small talk, and its answer may be a few words that
+say nothing alone. The saving is the call that is not made. The pairs with
+earlier beads were never shown, and a pair that was never shown is never a
+no.
+
+A bead is passed over only where nothing that follows it was read first. A
+bead is queued as it arrives and is left out of windows until its own turn
+has come. So where a judge read a bead of a later time as new before this
+one's turn came, as where this one arrived late or its reader was slow,
+that read did not show this one, and no read to come would show the two
+together. Then this one is read as any other, and what is passed over is
+not a matter of which worker was quicker. A later bead that was passed over
+itself is no such read: what it relates to among the beads before it was
+not asked, and this bead is one of those. What follows is looked for as a
+window is: by time, among beads that may be shown, no further than
+`window_ms`, and among no more beads than a window is found among.
+
+Only a type a reader gave passes a bead over. A chunk no reader has read is
+read by the judge, as is one that waited `max_wait_for_reads_ms` and was
+judged without a type, one whose latest read abstained, and every tool
+call. A reader is told to give a type only where the chunk itself states
+what the type's definition describes, and that abstaining is a correct
+answer, so a message it is unsure of has no type and is read. The latest
+read decides, when the bead's turn comes and when `read queue` is run. A
+bead that was read as new stays read, whatever a later reader makes of its
+chunk.
+
+A repair, a check and the read of a pair an operator named pass nothing
+over: a repair shows the beads of its first call again, a check the
+statement its arrows run from, and a pair is its two beads.
+
+`read queue` leaves such a bead as it is while the list names its type: the
+judge would pass it over again. Once the type is out of the list, or a
+changed reader has given the chunk another type or none, `read queue`
+queues it, and its read is of the beads it was never read with: those
+before it. The list is no part of the judge a reading is recorded as made
+by, so changing it has nothing read again by itself. `read queue` does not
+look for what was read first. A bead of such a type that was stored while
+no judge was configured, and is of an earlier time than beads a judge had
+read by then, is left as the others are, and was not read beside those.
+
+The engine has no such type of its own and decides none. The vocabulary
+is the host's and so is the list, which is empty unless a config fills it;
+a key that is not a type of the vocabulary is refused when the config is
+read. With no reader configured no chunk has a type, and nothing is passed
+over.
 
 **What it is shown beside them.** The window is chosen inside the permit,
 under the workspace's lock, by time and by what the sources name: the live

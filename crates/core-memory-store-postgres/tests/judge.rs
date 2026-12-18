@@ -4061,6 +4061,7 @@ fn permit_request<'a>(
             max_bytes: 10_000,
             conflict_beads: 0,
         },
+        pass_over: &[],
         destination: DESTINATION,
         reader,
         attempt: 1,
@@ -4131,7 +4132,7 @@ fn judging_waits_for_a_migration_holding_nothing_else() {
     assert_eq!(finished.unwrap().verdicts, 0);
     let now = w.clock.now();
     let queued = behind_a_migration(db, "queue_judgments", || {
-        store.queue_judgments("acme", None, now)
+        store.queue_judgments("acme", None, &[], now)
     });
     assert_eq!(
         queued.unwrap(),
@@ -4530,26 +4531,39 @@ fn beads_stored_before_there_was_a_judge_are_queued_when_asked() {
         tool_calls: 0,
         embeddings: 0,
     };
-    assert_eq!(w.store.queue_judgments("acme", None, now).unwrap(), queued);
+    assert_eq!(
+        w.store.queue_judgments("acme", None, &[], now).unwrap(),
+        queued
+    );
     let none = QueuedReads::Queued {
         chunks: 0,
         tool_calls: 0,
         embeddings: 0,
     };
-    assert_eq!(w.store.queue_judgments("acme", None, now).unwrap(), none);
+    assert_eq!(
+        w.store.queue_judgments("acme", None, &[], now).unwrap(),
+        none
+    );
     assert_eq!(handled(round(&mut w, &transport)).judged, 2);
     // What a judge has read is not queued again,
-    assert_eq!(w.store.queue_judgments("acme", None, now).unwrap(), none);
+    assert_eq!(
+        w.store.queue_judgments("acme", None, &[], now).unwrap(),
+        none
+    );
     // unless it is another judge that asks.
     let this = w.engine.judge().unwrap().reader_ref.clone();
     assert_eq!(
-        w.store.queue_judgments("acme", Some(&this), now).unwrap(),
+        w.store
+            .queue_judgments("acme", Some(&this), &[], now)
+            .unwrap(),
         none
     );
     let mut other = this.clone();
     other.binding_rev = core_memory_contract::Sha256Digest::of(b"another judge");
     assert_eq!(
-        w.store.queue_judgments("acme", Some(&other), now).unwrap(),
+        w.store
+            .queue_judgments("acme", Some(&other), &[], now)
+            .unwrap(),
         queued
     );
     // Nothing is queued for a scope that is not active.
@@ -4557,11 +4571,11 @@ fn beads_stored_before_there_was_a_judge_are_queued_when_asked() {
         .set_scope_state("acme", core_memory_core::store::ScopeState::Paused)
         .unwrap();
     assert_eq!(
-        w.store.queue_judgments("acme", None, now).unwrap(),
+        w.store.queue_judgments("acme", None, &[], now).unwrap(),
         QueuedReads::ScopeNotActive(Some(core_memory_core::store::ScopeState::Paused))
     );
     assert_eq!(
-        w.store.queue_judgments("nowhere", None, now).unwrap(),
+        w.store.queue_judgments("nowhere", None, &[], now).unwrap(),
         QueuedReads::ScopeNotActive(None)
     );
 }
@@ -4834,7 +4848,9 @@ fn what_another_judge_says_again_is_stored_once() {
     let judge = w.engine.judge().unwrap().reader_ref.clone();
     let now = w.clock.now();
     assert_eq!(
-        w.store.queue_judgments("acme", Some(&judge), now).unwrap(),
+        w.store
+            .queue_judgments("acme", Some(&judge), &[], now)
+            .unwrap(),
         QueuedReads::Queued {
             chunks: 4,
             tool_calls: 0,
@@ -4897,7 +4913,9 @@ fn what_another_judge_says_again_is_stored_once() {
     // queued for it again.
     assert_eq!(round(&mut w, &transport), JudgeRound::Idle);
     assert_eq!(
-        w.store.queue_judgments("acme", Some(&judge), now).unwrap(),
+        w.store
+            .queue_judgments("acme", Some(&judge), &[], now)
+            .unwrap(),
         QueuedReads::Queued {
             chunks: 0,
             tool_calls: 0,
@@ -5616,7 +5634,7 @@ fn beads_queued_after_later_ones_were_read_beside_them_are_not_read_with_them_ag
     // The two are then queued. They are read with each other, and not
     // again with the third: this judge has read both of those pairs.
     let now = w.clock.now();
-    w.store.queue_judgments("acme", None, now).unwrap();
+    w.store.queue_judgments("acme", None, &[], now).unwrap();
     let report = handled(round(&mut w, &transport));
     assert_eq!(
         (report.new_beads, report.window_beads, report.verdicts),
@@ -5637,7 +5655,10 @@ fn beads_queued_after_later_ones_were_read_beside_them_are_not_read_with_them_ag
     let other_config = judge_config("second_read = false", "").replace("stand-in-1", "stand-in-2");
     w.engine = common::engine_with(&other_config, &w.clock);
     let this = w.engine.judge().unwrap().reader_ref.clone();
-    let queued = w.store.queue_judgments("acme", Some(&this), now).unwrap();
+    let queued = w
+        .store
+        .queue_judgments("acme", Some(&this), &[], now)
+        .unwrap();
     assert_eq!(
         queued,
         QueuedReads::Queued {
@@ -6241,7 +6262,7 @@ fn a_bead_read_beside_a_named_one_is_still_owed_its_own_read() {
     // it. Asked to queue what no judge has read, both are queued.
     assert_eq!(
         w.store
-            .queue_judgments("acme", None, w.clock.now())
+            .queue_judgments("acme", None, &[], w.clock.now())
             .unwrap(),
         QueuedReads::Queued {
             chunks: 2,
@@ -9601,4 +9622,728 @@ fn version_9_adds_call_resolutions_and_changes_nothing_else_a_host_sees() {
         .unwrap()
         .get(0);
     assert_eq!(answer, "no_request_id");
+}
+
+/// A judge that passes over what a reader types `social`, the reader that
+/// gives the types, and a vocabulary that has the type.
+fn passing_over_config(judge: &str) -> String {
+    let second_read = if judge.contains("second_read") {
+        ""
+    } else {
+        "second_read = false\n"
+    };
+    format!(
+        "{}\n[reader]\nbinding = \"careful\"\n",
+        judge_config(
+            &format!("{second_read}pass_over_types = [\"social\"]\n{judge}"),
+            ""
+        )
+    )
+    .replace(
+        "types = [\n",
+        "types = [\n  { key = \"social\", rev = 1 },\n",
+    )
+}
+
+fn passing_over(judge: &str) -> World {
+    let w = World::with_config(&passing_over_config(judge));
+    allow(&w, "acme");
+    w
+}
+
+/// A reader that types a thanks or a greeting `social`, has no type for
+/// "Hm.", and types anything else a decision.
+fn reads_small_talk(request: &ModelRequest) -> Result<ModelResponse, TransportError> {
+    let user: Value = serde_json::from_str(request.user.lines().next().unwrap()).unwrap();
+    let items: Vec<Value> = user["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chunk| {
+            let text = chunk["text"].as_str().unwrap_or_default();
+            if text.starts_with("Thanks") || text.starts_with("Good morning") {
+                json!({"chunk": chunk["chunk"], "type": "social"})
+            } else if text == "Hm." {
+                json!({"chunk": chunk["chunk"], "abstain": "no_fit"})
+            } else {
+                json!({"chunk": chunk["chunk"], "type": "decision"})
+            }
+        })
+        .collect();
+    answer(json!({"items": items}))
+}
+
+/// Reads every chunk that waits for the reader.
+fn read_all(w: &mut World) {
+    let reader = FnTransport(reads_small_talk);
+    while matches!(
+        w.engine.read_once(&mut w.store, &reader).unwrap(),
+        core_memory_core::ReadRound::Handled(_)
+    ) {}
+}
+
+const NOTHING_QUEUED: QueuedReads = QueuedReads::Queued {
+    chunks: 0,
+    tool_calls: 0,
+    embeddings: 0,
+};
+
+#[test]
+fn a_judge_passes_over_a_new_bead_of_a_type_it_is_told_to() {
+    let mut w = passing_over("");
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let judge = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    bead(&mut w, &said("1", 0, "We ship the importer on Thursday."));
+    bead(&mut w, &said("2", 1, "The export still takes three hours."));
+    read_all(&mut w);
+    assert_eq!(handled(round(&mut w, &judge)).judged, 2);
+
+    let thanks = bead(&mut w, &said("3", 2, "Thanks, that is great news!"));
+    bead(&mut w, &said("4", 3, "The importer slips to Friday."));
+    // A reader that has no type for a message gave it none: it is read.
+    bead(&mut w, &said("5", 4, "Hm."));
+    read_all(&mut w);
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT coalesce(r.type_key, r.abstained)
+               FROM core_memory.chunk_reads AS r
+               JOIN core_memory.beads AS b ON b.bead_id = r.chunk_id
+              ORDER BY b.time_at"
+        )
+        .concat(),
+        ["decision", "decision", "social", "decision", "no_fit"]
+    );
+
+    // One call, which asks about two of the three. The thanks is counted,
+    // nothing more is owed for it, and it is shown beside the two, with
+    // what was stored before them.
+    let report = handled(round(&mut w, &judge));
+    assert_eq!(
+        (
+            report.new_beads,
+            report.judged,
+            report.passed_over,
+            report.window_beads,
+            report.calls,
+            report.problem
+        ),
+        (3, 2, 1, 3, 1, None)
+    );
+    assert_eq!(
+        texts_shown(&requests.lock().unwrap()[1]),
+        (
+            vec![
+                "We ship the importer on Thursday.".to_string(),
+                "The export still takes three hours.".to_string(),
+                "Thanks, that is great news!".to_string()
+            ],
+            vec![
+                "The importer slips to Friday.".to_string(),
+                "Hm.".to_string()
+            ]
+        )
+    );
+    assert_eq!(round(&mut w, &judge), JudgeRound::Idle);
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.work WHERE kind = 'judge'"),
+        0
+    );
+    // The receipt names it, as it names every bead shown.
+    assert_eq!(
+        rows(
+            &w,
+            &format!(
+                "SELECT cardinality(bead_ids)::text, (bead_ids @> ARRAY['{}'::uuid])::text
+                   FROM core_memory.outbound_calls WHERE purpose = 'judge'
+                  ORDER BY seq DESC LIMIT 1",
+                thanks.0
+            )
+        ),
+        [row(&["5", "true"])]
+    );
+    // A verdict of it with each of the two that were read beside it, and
+    // none with the two before it: that was not asked.
+    let with_thanks = |w: &World| -> Vec<(String, String)> {
+        verdicts(w)
+            .into_iter()
+            .filter(|verdict| verdict[..2].iter().any(|text| text.starts_with("Thanks")))
+            .map(|verdict| (verdict[0].clone(), verdict[1].clone()))
+            .collect()
+    };
+    assert_eq!(verdicts(&w).len(), 8);
+    assert_eq!(
+        with_thanks(&w),
+        [
+            (
+                "Thanks, that is great news!".to_string(),
+                "The importer slips to Friday.".to_string()
+            ),
+            ("Thanks, that is great news!".to_string(), "Hm.".to_string())
+        ]
+    );
+
+    // It stands beside what is said later, as any stored bead does.
+    bead(&mut w, &said("6", 5, "Invites went out for Friday."));
+    read_all(&mut w);
+    let report = handled(round(&mut w, &judge));
+    assert_eq!(
+        (report.new_beads, report.window_beads, report.passed_over),
+        (1, 5, 0)
+    );
+    let (window, _) = texts_shown(&requests.lock().unwrap()[2]);
+    assert_eq!(window[2], "Thanks, that is great news!");
+    assert_eq!(with_thanks(&w).len(), 3);
+
+    // It is stored as it was sent, and recall finds it as before.
+    let answer = recalled(&mut w, "great news", 0, None);
+    assert_eq!(recalled_as(&answer)[0].0, "Thanks, that is great news!");
+
+    // Asked to queue what no judge has read as new, the store leaves it
+    // alone while the list names its type.
+    let now = w.clock.now();
+    let social = ["social".to_string()];
+    assert_eq!(
+        w.store.queue_judgments("acme", None, &social, now).unwrap(),
+        NOTHING_QUEUED
+    );
+
+    // A judge that is no longer told to pass it over is asked what was
+    // left unasked: it reads the thanks as new, beside the two it was
+    // never read with. It is the same judge: the list is no part of what
+    // a reading was made by.
+    let config = passing_over_config("").replace("pass_over_types = [\"social\"]\n", "");
+    let this = w.engine.judge().unwrap().reader_ref.clone();
+    w.engine = common::engine_with(&config, &w.clock);
+    assert_eq!(w.engine.judge().unwrap().reader_ref, this);
+    assert_eq!(
+        w.store.queue_judgments("acme", None, &[], now).unwrap(),
+        QueuedReads::Queued {
+            chunks: 1,
+            tool_calls: 0,
+            embeddings: 0,
+        }
+    );
+    let report = handled(round(&mut w, &judge));
+    assert_eq!(
+        (
+            report.new_beads,
+            report.window_beads,
+            report.judged,
+            report.passed_over
+        ),
+        (1, 2, 1, 0)
+    );
+    assert_eq!(
+        texts_shown(&requests.lock().unwrap()[3]),
+        (
+            vec![
+                "We ship the importer on Thursday.".to_string(),
+                "The export still takes three hours.".to_string()
+            ],
+            vec!["Thanks, that is great news!".to_string()]
+        )
+    );
+    assert_eq!(with_thanks(&w).len(), 5);
+}
+
+#[test]
+fn a_round_of_nothing_but_passed_over_beads_makes_no_call_and_writes_no_receipt() {
+    let mut w = passing_over("");
+    let transport = FnTransport(unasked);
+    bead(&mut w, &said("1", 0, "Thanks for sorting that out."));
+    bead(&mut w, &said("2", 1, "Good morning, all."));
+    read_all(&mut w);
+    let report = handled(round(&mut w, &transport));
+    assert_eq!(
+        (
+            report.new_beads,
+            report.judged,
+            report.passed_over,
+            report.calls,
+            report.problem
+        ),
+        (2, 0, 2, 0, Some("passed_over"))
+    );
+    assert_eq!(round(&mut w, &transport), JudgeRound::Idle);
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.outbound_calls WHERE purpose = 'judge'"),
+        0
+    );
+    let counts = w.store.work_counts(Purpose::Judge).unwrap();
+    assert_eq!((counts.ready, counts.leased, counts.failed), (0, 0, 0));
+
+    // The next statement is read beside the two: a bead that was passed
+    // over is another to read it with.
+    bead(&mut w, &said("3", 2, "We ship on Thursday."));
+    read_all(&mut w);
+    let report = handled(round(&mut w, &FnTransport(nothing)));
+    assert_eq!(
+        (
+            report.new_beads,
+            report.window_beads,
+            report.judged,
+            report.problem
+        ),
+        (1, 2, 1, None)
+    );
+    assert_eq!(
+        verdicts(&w)
+            .iter()
+            .map(|verdict| (
+                verdict[0].as_str(),
+                verdict[1].as_str(),
+                verdict[2].as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "Thanks for sorting that out.",
+                "We ship on Thursday.",
+                "none"
+            ),
+            ("Good morning, all.", "We ship on Thursday.", "none")
+        ]
+    );
+}
+
+#[test]
+fn a_bead_with_no_other_to_be_read_with_says_so_beside_one_that_was_passed_over() {
+    // A window with no room for the thanks.
+    let mut w = passing_over("max_window_bytes = 16");
+    bead(&mut w, &said("1", 0, "We ship on Thursday."));
+    bead(
+        &mut w,
+        &said("2", 1, "Thanks, that is noted and much appreciated."),
+    );
+    read_all(&mut w);
+    let report = handled(round(&mut w, &FnTransport(unasked)));
+    assert_eq!(
+        (
+            report.new_beads,
+            report.passed_over,
+            report.calls,
+            report.problem
+        ),
+        (2, 1, 0, Some("nothing_to_compare"))
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.outbound_calls WHERE purpose = 'judge'"),
+        0
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.work WHERE kind = 'judge'"),
+        0
+    );
+}
+
+#[test]
+fn what_is_passed_over_is_shown_beside_what_is_read_after_it() {
+    let mut w = passing_over("");
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let says = judge_saying(&[
+        ("Not yet", "landlord fixed the heating", "see"),
+        ("It was, in March", "is the boiler serviced", "see"),
+    ]);
+    let judge = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        says(request)
+    });
+    // A question a reader types `social`, and the short answer to it,
+    // which says nothing a reader could place without the question. The
+    // two arrive one at a time.
+    bead(
+        &mut w,
+        &said("1", 0, "Good morning, has the landlord fixed the heating?"),
+    );
+    read_all(&mut w);
+    let report = handled(round(&mut w, &judge));
+    assert_eq!(
+        (report.passed_over, report.calls, report.problem),
+        (1, 0, Some("passed_over"))
+    );
+    bead(&mut w, &said("2", 1, "Not yet. He says Thursday."));
+    read_all(&mut w);
+    let report = handled(round(&mut w, &judge));
+    assert_eq!(
+        (report.new_beads, report.window_beads, report.judged),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        texts_shown(&requests.lock().unwrap()[0]),
+        (
+            vec!["Good morning, has the landlord fixed the heating?".to_string()],
+            vec!["Not yet. He says Thursday.".to_string()]
+        )
+    );
+
+    // And two that arrive together, as where a store is read in one go:
+    // the question is passed over in the read that asks about its answer,
+    // and is shown in it.
+    bead(&mut w, &said("3", 2, "Thanks, and is the boiler serviced?"));
+    bead(&mut w, &said("4", 3, "It was, in March."));
+    read_all(&mut w);
+    let report = handled(round(&mut w, &judge));
+    assert_eq!(
+        (
+            report.new_beads,
+            report.judged,
+            report.passed_over,
+            report.window_beads,
+            report.calls
+        ),
+        (2, 1, 1, 3, 1)
+    );
+    assert_eq!(
+        texts_shown(&requests.lock().unwrap()[1]),
+        (
+            vec![
+                "Good morning, has the landlord fixed the heating?".to_string(),
+                "Not yet. He says Thursday.".to_string(),
+                "Thanks, and is the boiler serviced?".to_string()
+            ],
+            vec!["It was, in March.".to_string()]
+        )
+    );
+    assert_eq!(round(&mut w, &judge), JudgeRound::Idle);
+    let related: Vec<(String, String)> = verdicts(&w)
+        .into_iter()
+        .filter(|verdict| verdict[4] == "see")
+        .map(|verdict| (verdict[0].clone(), verdict[1].clone()))
+        .collect();
+    assert_eq!(
+        related,
+        [
+            (
+                "Good morning, has the landlord fixed the heating?".to_string(),
+                "Not yet. He says Thursday.".to_string()
+            ),
+            (
+                "Thanks, and is the boiler serviced?".to_string(),
+                "It was, in March.".to_string()
+            )
+        ]
+    );
+}
+
+#[test]
+fn a_bead_that_a_later_one_was_read_before_is_not_passed_over() {
+    let mut w = passing_over("");
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let judge = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    bead(&mut w, &said("2", 5, "We ship on Thursday."));
+    bead(&mut w, &said("3", 6, "The export takes three hours."));
+    read_all(&mut w);
+    assert_eq!(handled(round(&mut w, &judge)).judged, 2);
+
+    // A message of an earlier time arrives late. The two after it were
+    // read without it, and no read to come would show it beside them: its
+    // own does, whatever its type.
+    bead(&mut w, &said("1", 0, "Thanks, and is the importer ready?"));
+    read_all(&mut w);
+    let report = handled(round(&mut w, &judge));
+    assert_eq!(
+        (
+            report.new_beads,
+            report.judged,
+            report.passed_over,
+            report.window_beads,
+            report.calls
+        ),
+        (1, 1, 0, 2, 1)
+    );
+    assert_eq!(
+        texts_shown(&requests.lock().unwrap()[1]),
+        (
+            vec![
+                "We ship on Thursday.".to_string(),
+                "The export takes three hours.".to_string()
+            ],
+            vec!["Thanks, and is the importer ready?".to_string()]
+        )
+    );
+
+    // One that arrives in its turn has nothing after it, and is passed
+    // over. A bead that follows it and waits to be read is nothing read
+    // before it: that one's own read shows the two together.
+    bead(&mut w, &said("4", 7, "Thanks, all."));
+    bead(&mut w, &said("5", 8, "The importer is ready."));
+    read_all(&mut w);
+    let report = handled(round(&mut w, &judge));
+    assert_eq!(
+        (
+            report.new_beads,
+            report.judged,
+            report.passed_over,
+            report.window_beads
+        ),
+        (2, 1, 1, 4)
+    );
+    assert_eq!(requests.lock().unwrap().len(), 3);
+
+    // Nor is a later bead that was passed over itself. No read asked what
+    // that one relates to among the beads before it, and one that arrives
+    // late before it is one of those.
+    bead(&mut w, &said("7", 20, "Thanks again."));
+    read_all(&mut w);
+    assert_eq!(handled(round(&mut w, &judge)).problem, Some("passed_over"));
+    bead(&mut w, &said("6", 15, "Good morning, everyone."));
+    read_all(&mut w);
+    let report = handled(round(&mut w, &judge));
+    assert_eq!(
+        (
+            report.new_beads,
+            report.passed_over,
+            report.calls,
+            report.problem
+        ),
+        (1, 1, 0, Some("passed_over"))
+    );
+    assert_eq!(requests.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn only_the_type_a_reader_gave_last_passes_a_bead_over() {
+    let mut w = passing_over("max_wait_for_reads_ms = 60000");
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let judge = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        nothing(request)
+    });
+    // No reader reads these in time. A bead with no type is read, whatever
+    // a reader would have said of it.
+    bead(&mut w, &said("1", 0, "We ship the importer on Thursday."));
+    bead(&mut w, &said("2", 1, "Thanks, that is great news!"));
+    assert_eq!(round(&mut w, &judge), JudgeRound::Idle);
+    w.clock.advance_millis(60_000);
+    let report = handled(round(&mut w, &judge));
+    assert_eq!(
+        (report.new_beads, report.judged, report.passed_over),
+        (2, 2, 0)
+    );
+
+    // The reader comes to them afterwards, and to a third. That one has a
+    // type when its turn comes, and is passed over.
+    bead(&mut w, &said("3", 2, "Thanks for the update."));
+    read_all(&mut w);
+    let report = handled(round(&mut w, &judge));
+    assert_eq!(
+        (report.new_beads, report.passed_over, report.calls),
+        (1, 1, 0)
+    );
+    let now = w.clock.now();
+    let social = ["social".to_string()];
+    assert_eq!(
+        w.store.queue_judgments("acme", None, &social, now).unwrap(),
+        NOTHING_QUEUED
+    );
+
+    // A later reader has no type for it. The latest read is the one that
+    // counts: the store queues it, and the judge reads it as new.
+    let other = common::engine_with(
+        &passing_over_config("max_wait_for_reads_ms = 60000").replace("stand-in-1", "stand-in-2"),
+        &w.clock,
+    );
+    let changed = other.reader().unwrap().reader_ref.clone();
+    let vocabulary = other.vocabulary().unwrap().catalog().clone();
+    w.store
+        .queue_reads(
+            "acme",
+            core_memory_store_postgres::Reread {
+                chunks: Some((&changed, &vocabulary)),
+                tool_calls: None,
+                vectors: None,
+            },
+            now,
+        )
+        .unwrap();
+    let abstains = FnTransport(|request: &ModelRequest| {
+        let user: Value = serde_json::from_str(request.user.lines().next().unwrap()).unwrap();
+        let items: Vec<Value> = user["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|chunk| json!({"chunk": chunk["chunk"], "abstain": "no_fit"}))
+            .collect();
+        answer(json!({"items": items}))
+    });
+    while matches!(
+        other.read_once(&mut w.store, &abstains).unwrap(),
+        core_memory_core::ReadRound::Handled(_)
+    ) {}
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.chunk_reads WHERE abstained = 'no_fit'"),
+        3
+    );
+    assert_eq!(
+        w.store.queue_judgments("acme", None, &social, now).unwrap(),
+        QueuedReads::Queued {
+            chunks: 1,
+            tool_calls: 0,
+            embeddings: 0,
+        }
+    );
+    let report = handled(round(&mut w, &judge));
+    assert_eq!(
+        (
+            report.new_beads,
+            report.judged,
+            report.passed_over,
+            report.window_beads
+        ),
+        (1, 1, 0, 2)
+    );
+    assert_eq!(
+        texts_shown(requests.lock().unwrap().last().unwrap()),
+        (
+            vec![
+                "We ship the importer on Thursday.".to_string(),
+                "Thanks, that is great news!".to_string()
+            ],
+            vec!["Thanks for the update.".to_string()]
+        )
+    );
+}
+
+#[test]
+fn a_check_is_shown_what_followed_whatever_its_type() {
+    // An arrow's check is made an hour after the arrow is held, and is
+    // shown up to two memories that followed the statement.
+    let mut w =
+        passing_over("second_read = true\ncheck_after_ms = 3600000\nmax_check_later_beads = 2");
+    bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    bead(&mut w, &said("2", 9, "The launch moves to Friday."));
+    read_all(&mut w);
+    let requests: Mutex<Vec<ModelRequest>> = Mutex::new(Vec::new());
+    let says = judge_saying(&[("moves to Friday", "is on Thursday", "repl")]);
+    let transport = FnTransport(|request: &ModelRequest| {
+        requests.lock().unwrap().push(request.clone());
+        says(request)
+    });
+    assert_eq!(handled(round(&mut w, &transport)).held, 1);
+
+    // Of the three that follow, the nearest is a thanks. It is passed
+    // over as a new bead, and is a bead that followed as any other is.
+    for (id, minutes, text) in [
+        ("3", 12, "Thanks, that is good to know!"),
+        ("4", 15, "Invites for Friday went out."),
+        ("5", 20, "Catering is booked for Friday."),
+    ] {
+        bead(&mut w, &said(id, minutes, text));
+    }
+    read_all(&mut w);
+    let report = handled(round(&mut w, &transport));
+    assert_eq!(
+        (report.second_read, report.new_beads, report.passed_over),
+        (false, 3, 1)
+    );
+
+    w.clock.advance_millis(61 * 60_000);
+    let before = requests.lock().unwrap().len();
+    let report = handled(round(&mut w, &transport));
+    assert_eq!(
+        (report.second_read, report.window_beads, report.chains),
+        (true, 3, 1)
+    );
+    let (listed, new) = texts_shown(&requests.lock().unwrap()[before]);
+    assert_eq!(new, ["The launch moves to Friday."]);
+    assert_eq!(
+        listed,
+        [
+            "The launch is on Thursday.",
+            "Thanks, that is good to know!",
+            "Invites for Friday went out."
+        ]
+    );
+}
+
+#[test]
+fn a_permit_passes_over_only_in_a_read_of_what_is_near() {
+    let mut w = passing_over("");
+    let thanks = bead(&mut w, &said("1", 0, "Thanks for that!"));
+    let ship = bead(&mut w, &said("2", 1, "We ship on Thursday."));
+    read_all(&mut w);
+    let reader = w.engine.judge().unwrap().reader_ref.clone();
+    let social = ["social".to_string()];
+    let receipts = |w: &World| {
+        w.count("SELECT count(*) FROM core_memory.outbound_calls WHERE purpose = 'judge'")
+    };
+
+    // Asked for alone, the bead of that type is withheld and the permit
+    // says why. Nothing is sent and no receipt is written.
+    let asked = [thanks];
+    let mut request = permit_request(w.clock.now(), &reader, &asked, &some_cost);
+    request.pass_over = &social;
+    assert_eq!(
+        w.store.permit_judgment(&request).unwrap(),
+        JudgePermit::NothingToJudge(vec![(thanks, Withheld::PassedOver)])
+    );
+    assert_eq!(receipts(&w), 0);
+    // Asked for with another, it is withheld as a new bead and shown
+    // beside the one that is read.
+    let asked = [thanks, ship];
+    let mut request = permit_request(w.clock.now(), &reader, &asked, &some_cost);
+    request.pass_over = &social;
+    let JudgePermit::Granted {
+        shown, withheld, ..
+    } = w.store.permit_judgment(&request).unwrap()
+    else {
+        panic!("not permitted");
+    };
+    assert_eq!(
+        (
+            shown.window.iter().map(|b| b.bead_id).collect::<Vec<_>>(),
+            shown.new.iter().map(|b| b.bead_id).collect::<Vec<_>>(),
+            withheld
+        ),
+        (
+            vec![thanks],
+            vec![ship],
+            vec![(thanks, Withheld::PassedOver)]
+        )
+    );
+
+    // Beads a caller names are read whatever their type: the beads of a
+    // repair, and the two an operator named. Beside the new one,
+    let (asked, these) = ([ship], [thanks]);
+    let mut request = permit_request(w.clock.now(), &reader, &asked, &some_cost);
+    (request.window, request.pass_over) = (WindowOf::These(&these), &social);
+    let JudgePermit::Granted {
+        shown, withheld, ..
+    } = w.store.permit_judgment(&request).unwrap()
+    else {
+        panic!("not permitted");
+    };
+    assert_eq!(shown.window[0].bead_id, thanks);
+    assert!(withheld.is_empty());
+    // and as the new one.
+    let (asked, these) = ([thanks], [ship]);
+    let mut request = permit_request(w.clock.now(), &reader, &asked, &some_cost);
+    (request.window, request.pass_over) = (WindowOf::These(&these), &social);
+    let JudgePermit::Granted { shown, .. } = w.store.permit_judgment(&request).unwrap() else {
+        panic!("not permitted");
+    };
+    assert_eq!(shown.new[0].bead_id, thanks);
+
+    // With no type named, nothing is passed over.
+    let asked = [thanks, ship];
+    let request = permit_request(w.clock.now(), &reader, &asked, &some_cost);
+    let JudgePermit::Granted {
+        shown, withheld, ..
+    } = w.store.permit_judgment(&request).unwrap()
+    else {
+        panic!("not permitted");
+    };
+    assert_eq!(
+        shown.new.iter().map(|b| b.bead_id).collect::<Vec<_>>(),
+        [thanks, ship]
+    );
+    assert!(withheld.is_empty());
+    assert_eq!(receipts(&w), 4);
 }

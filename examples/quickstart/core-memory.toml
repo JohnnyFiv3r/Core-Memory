@@ -52,6 +52,14 @@ types = [
 # add window_ms, in milliseconds: 604800000 is seven days. It does not leave
 # out disputes or what a source names.
 #
+# Where a [reader] types your messages, the judge can pass over the types
+# that state nothing, such as one you define for greetings and thanks:
+# pass_over_types = ["social"], each a key of the [vocabulary] above. Such a
+# message is stored and recalled as before, and is shown beside what is
+# said after it. No judge's call is made to ask what it relates to among
+# what came before. One with no type is always read. See "Messages the
+# judge need not read" in docs/guide.md.
+#
 # To have recall find memories by what they mean as well as by their words,
 # add an embedder: a model that gives each chunk a vector. It speaks the
 # OpenAI-compatible /embeddings API, so it may be a hosted model or one on

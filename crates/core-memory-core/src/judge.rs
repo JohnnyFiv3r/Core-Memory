@@ -424,7 +424,22 @@ pub struct JudgeConfig {
     /// calls take, since a rejected reply is repaired once.
     #[serde(default = "default_lease_ms")]
     pub lease_ms: u64,
+    /// Types of the vocabulary that the judge passes over: a greeting or a
+    /// thanks, where the vocabulary has a type for one. A chunk whose
+    /// latest read gave it one of these is not read as a new memory: the
+    /// judge is not asked what it relates to among those before it. It is
+    /// shown beside the memories read after it, and is stored, searched
+    /// and recalled, as any other chunk.
+    ///
+    /// Only a type a reader gave passes a chunk over. One a reader
+    /// abstained on, or has not read, is judged as before. Empty, which is
+    /// the default, passes nothing over.
+    #[serde(default)]
+    pub pass_over_types: Vec<String>,
 }
+
+/// Most types a judge may be told to pass over.
+pub const MAX_PASS_OVER_TYPES: usize = 16;
 
 fn default_max_window_beads() -> u32 {
     48

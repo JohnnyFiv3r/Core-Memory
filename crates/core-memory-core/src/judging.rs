@@ -24,8 +24,9 @@ use crate::engine::Engine;
 use crate::error::{ConfigError, EngineError};
 use crate::ident::{is_identifier, is_request_id};
 use crate::judge::{
-    Checked, Fault, JudgeConfig, Judged, Names, RUBRIC_REV, Recording, Rejected, content_bytes,
-    judge_binding_rev, judgment, render, render_check, second_judgment, validate, validate_check,
+    Checked, Fault, JudgeConfig, Judged, MAX_PASS_OVER_TYPES, Names, RUBRIC_REV, Recording,
+    Rejected, content_bytes, judge_binding_rev, judgment, render, render_check, second_judgment,
+    validate, validate_check,
 };
 use crate::model::{BindingConfig, ModelRequest, ModelTransport, Reported, Usage};
 use crate::read::repair;
@@ -41,6 +42,10 @@ use crate::store::{
 /// has no limit in time: half of seven days, as it was while seven days was
 /// the window. Beads further apart are read in turn.
 const READ_TOGETHER_WITHIN_MS: u64 = 302_400_000;
+
+/// The code of a round, and of a bead's work, where a new bead was not read
+/// because of its type.
+const PASSED_OVER: &str = "passed_over";
 
 /// What part of `max_window_beads` a window may grow by while it keeps its
 /// start: a third. A window that slid by every new bead would open
@@ -120,6 +125,16 @@ impl CompiledJudge {
         if settings.max_attempts == 0 {
             return Err(ConfigError::new("judge.max_attempts must be 1 or more"));
         }
+        if settings.pass_over_types.len() > MAX_PASS_OVER_TYPES {
+            return Err(ConfigError::new(format!(
+                "judge.pass_over_types names more than {MAX_PASS_OVER_TYPES} types"
+            )));
+        }
+        for (place, key) in settings.pass_over_types.iter().enumerate() {
+            if settings.pass_over_types[..place].contains(key) {
+                return Err(ConfigError::new("judge.pass_over_types names a type twice"));
+            }
+        }
         let needed = binding
             .timeout_ms
             .saturating_mul(2)
@@ -166,6 +181,11 @@ pub struct JudgeReport {
     pub window_beads: u32,
     /// New beads whose judgment was stored.
     pub judged: u32,
+    /// New beads that were not read as new because a reader gave them a
+    /// type the judge passes over (`judge.pass_over_types`). Their work is
+    /// done. Where the round made a call, they are among the beads shown
+    /// beside the ones it read.
+    pub passed_over: u32,
     pub verdicts: u32,
     /// Relationships written, apart from those that end currency and
     /// those of groups.
@@ -382,7 +402,18 @@ fn withheld(reason: Withheld, now: Timestamp) -> (WorkNext, &'static str) {
         // A live bead with nothing to show stays that way until someone
         // looks.
         Withheld::NothingToShow => (WorkNext::Failed, "nothing_to_show"),
+        // Nothing is owed for it. It is asked for again only if its type
+        // or the judge's setting changes and an operator queues it.
+        Withheld::PassedOver => (WorkNext::Done, PASSED_OVER),
     }
+}
+
+/// How many of the new beads a permit would not show were passed over.
+fn passed_over(not_shown: &[(BeadId, Withheld)]) -> u32 {
+    not_shown
+        .iter()
+        .filter(|(_, reason)| *reason == Withheld::PassedOver)
+        .count() as u32
 }
 
 impl Engine {
@@ -682,6 +713,7 @@ impl Engine {
             nominated,
             new: &new,
             window,
+            pass_over: &settings.pass_over_types,
             destination: &judge.destination,
             reader: &judge.reader_ref,
             attempt: 1,
@@ -709,6 +741,7 @@ impl Engine {
         };
         trace.calls.push(call_id);
         report.window_beads = shown.window.len() as u32;
+        report.passed_over = passed_over(&not_shown);
         // New beads that may not be shown are settled with the first call.
         let mut aside: Vec<WorkUpdate> = not_shown
             .iter()
@@ -782,6 +815,7 @@ impl Engine {
             new: &shown_new,
             // The same beads again, and no others.
             window: WindowOf::These(&shown_window),
+            pass_over: &settings.pass_over_types,
             destination: &judge.destination,
             reader: &judge.reader_ref,
             attempt: 2,
@@ -985,6 +1019,10 @@ impl Engine {
             refused
         {
             trace.withheld.clone_from(not_shown);
+            // Before any call: a repair is asked for beads that were shown.
+            if !called {
+                report.passed_over = passed_over(not_shown);
+            }
         }
         let now = self.clock.now().truncated_to_micros();
         let backoff = now.plus_millis(reading.judge.settings.retry_backoff_ms);
@@ -1051,9 +1089,16 @@ impl Engine {
             JudgePermit::Unsendable => all(WorkNext::Failed, "nothing_to_show"),
             JudgePermit::Granted { .. } => Vec::new(),
         };
-        report.problem = settled
-            .iter()
-            .find(|(_, next, _)| *next == WorkNext::Done)
+        // Why no call was made. A bead that was passed over is counted on
+        // its own, so where another had no pair to read, that is the
+        // reason given.
+        let done = |passed: bool| {
+            settled.iter().find(|(_, next, problem)| {
+                *next == WorkNext::Done && (*problem == PASSED_OVER) == passed
+            })
+        };
+        report.problem = done(false)
+            .or(done(true))
             .or(settled.first())
             .map(|(_, _, problem)| *problem);
         // A nomination's permit names no bead when its work is no longer
@@ -1172,6 +1217,72 @@ max_output_tokens = 2000
         ))
         .map_err(|e| e.to_string())?;
         Engine::new(config, Arc::new(ManualClock::at_unix_millis(0))).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_judge_passes_over_only_types_of_the_vocabulary() {
+        const VOCABULARY: &str = r#"
+[vocabulary]
+id = "acme.types"
+types = [{ key = "decision", rev = 1 }, { key = "social", rev = 1 }]
+"#;
+        let with = |vocabulary: &str, types: &str| -> Result<Engine, String> {
+            let config: EngineConfig = toml::from_str(&format!(
+                r#"{vocabulary}
+[judge]
+binding = "careful"
+pass_over_types = {types}
+
+[[binding]]
+id = "careful"
+provider = "stand-in"
+endpoint = "https://judge.example.com/v1"
+model = "stand-in-1"
+max_output_tokens = 2000
+"#
+            ))
+            .map_err(|e| e.to_string())?;
+            Engine::new(config, Arc::new(ManualClock::at_unix_millis(0))).map_err(|e| e.to_string())
+        };
+        // Nothing is passed over unless a config says so.
+        let plain = engine(r#"binding = "careful""#, "").unwrap();
+        assert!(plain.judge().unwrap().settings.pass_over_types.is_empty());
+        let told = with(VOCABULARY, r#"["social"]"#).unwrap();
+        assert_eq!(told.judge().unwrap().settings.pass_over_types, ["social"]);
+        // The list says which beads are read. It is no part of the judge
+        // a reading is recorded as made by: nothing is read again because
+        // the list changed.
+        assert_eq!(
+            told.judge().unwrap().reader_ref,
+            plain.judge().unwrap().reader_ref
+        );
+
+        // A type that no reader can give would pass nothing over, and say
+        // nothing of it.
+        let refused = |vocabulary: &str, types: &str| with(vocabulary, types).unwrap_err();
+        assert!(refused(VOCABULARY, r#"["smalltalk"]"#).contains(
+            "judge.pass_over_types names `smalltalk`, which is not a type of the \
+                 [vocabulary]"
+        ));
+        assert!(
+            refused("", r#"["social"]"#).contains("judge.pass_over_types needs a [vocabulary]")
+        );
+        assert!(
+            refused(VOCABULARY, r#"["social", "social"]"#)
+                .contains("judge.pass_over_types names a type twice")
+        );
+        let many: Vec<String> = (0..17).map(|n| format!("\"t{n}\"")).collect();
+        assert!(
+            refused(VOCABULARY, &format!("[{}]", many.join(", ")))
+                .contains("judge.pass_over_types names more than 16 types")
+        );
+        // What could not be a type's key is not repeated.
+        let stray = refused(VOCABULARY, r#"["host=db password = hunter2"]"#);
+        assert!(
+            stray.contains("judge.pass_over_types names what is not a type"),
+            "{stray}"
+        );
+        assert!(!stray.contains("hunter2"), "{stray}");
     }
 
     #[test]

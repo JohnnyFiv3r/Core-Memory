@@ -470,6 +470,97 @@ fn unread_with(new: &str, rev: &str) -> String {
     )
 }
 
+/// A condition on a bead `b`: it is a chunk's, and the latest read of the
+/// chunk gave it one of the types in the text array `{types}`. A chunk no
+/// reader has read, one whose latest read abstained, and a tool call are
+/// none of these: only a type a reader gave passes a bead over.
+fn passed_over(types: &str) -> String {
+    format!(
+        "(b.kind = 'chunk' AND coalesce(
+             (SELECT r.type_key FROM core_memory.chunk_reads AS r
+               WHERE r.chunk_id = b.chunk_id ORDER BY r.seq DESC LIMIT 1)
+             = ANY ({types}::text[]), false))"
+    )
+}
+
+/// The same of a bead that was loaded: [`passed_over`] and this agree,
+/// since both go by the latest read of the chunk.
+fn typed_as(bead: &ShownBead, types: &[String]) -> bool {
+    matches!(bead.content, ShownContent::Text(_))
+        && bead
+            .type_key
+            .as_ref()
+            .is_some_and(|key| types.contains(key))
+}
+
+/// Whether a judge has read as new a bead that follows `bead` in time, and
+/// that a window of `bead` would show after it: one that may be shown and
+/// is not waiting to be judged again.
+///
+/// A bead is queued as it arrives and is shown beside others only once its
+/// own turn has come. So a later bead that was read as new while `bead`
+/// waited was not shown it. One that was passed over itself is no such
+/// read: what it relates to among the beads before it was not asked. Nor
+/// is the read of a pair an operator named, which shows its two beads.
+///
+/// What follows is looked for as a window is: by time, no further than a
+/// window's limit in time, and among no more beads than a window is found
+/// among.
+fn followed<C: GenericClient>(
+    tx: &mut C,
+    request: &JudgePermitRequest<'_>,
+    bead: &ShownBead,
+) -> Result<bool, StoreError> {
+    let WindowOf::Near {
+        within_ms,
+        max_beads,
+        ..
+    } = request.window
+    else {
+        return Ok(false);
+    };
+    let until = within_ms.map(|within_ms| moved(bead.time_at.0, within_ms, true));
+    let found = tx
+        .query_one(
+            "SELECT EXISTS (
+                 SELECT 1
+                   FROM (SELECT b.*
+                           FROM core_memory.beads AS b
+                          WHERE b.workspace_id = $1 AND (b.time_at, b.seq) > ($2, $3)
+                          ORDER BY b.time_at, b.seq
+                          LIMIT $4) AS b
+                   JOIN core_memory.scopes AS s ON s.scope = b.scope
+                  WHERE b.state = 'live' AND b.kind IN ('chunk', 'tool')
+                    AND b.time_at <= coalesce($5::timestamptz, 'infinity')
+                    AND s.state = 'active'
+                    AND EXISTS (
+                        SELECT 1 FROM core_memory.scope_destinations AS d
+                         WHERE d.scope = b.scope AND d.destination = $6
+                           AND d.state = 'granted')
+                    AND NOT EXISTS (
+                        SELECT 1 FROM core_memory.work AS w
+                         WHERE w.kind = 'judge' AND w.item_id = b.bead_id)
+                    AND (b.kind = 'chunk' OR EXISTS (
+                        SELECT 1 FROM core_memory.tool_outcomes AS o
+                         WHERE o.event_id = b.event_id))
+                    AND EXISTS (
+                        SELECT 1 FROM core_memory.judge_reads AS r
+                          JOIN core_memory.outbound_calls AS o ON o.call_id = r.call_id
+                         WHERE r.new_beads @> ARRAY[b.bead_id] AND r.read_no = 1
+                           AND o.purpose <> 'pair_read'))",
+            &[
+                &request.workspace,
+                &bead.time_at.0,
+                &i64::try_from(bead.seq).unwrap_or(i64::MAX),
+                &at_most(max_beads.saturating_mul(SCAN_PER_SHOWN)),
+                &until,
+                &request.destination,
+            ],
+        )
+        .map_err(backend)?;
+    Ok(found.get(0))
+}
+
 /// The beads of a held arrow's first read that lie between the arrow's
 /// source and the beads it would end, in the order of their times. Chosen
 /// by time alone, among the beads that read showed: its window and the
@@ -604,7 +695,8 @@ pub(crate) const STANDING_AFTER: &str = "SELECT pg_catalog.count(*)
 
 /// The beads near the new ones that a judge may be shown, most wanted
 /// first: the beads of open disputes, then the beads of the events the new
-/// beads' sources name, then by distance in time.
+/// beads' sources name, then `beside`, the beads this read was asked for
+/// and passes over, then by distance in time.
 ///
 /// With them, how many of them the window reaches for: it goes on past
 /// `max_beads` while it has taken fewer than this, so that it opens where
@@ -614,6 +706,7 @@ fn near<C: GenericClient>(
     request: &JudgePermitRequest<'_>,
     new: &[ShownBead],
     asked: &[Uuid],
+    beside: &[Uuid],
 ) -> Result<(Vec<Uuid>, usize), StoreError> {
     let WindowOf::Near {
         within_ms,
@@ -782,6 +875,15 @@ fn near<C: GenericClient>(
                     }
                 }
             }
+        }
+    }
+
+    // The beads this read passes over. They were claimed with the new
+    // ones as near them in time, and no read of their own will show them
+    // beside these: this one does.
+    for id in beside {
+        if !wanted.contains(id) {
+            wanted.push(*id);
         }
     }
 
@@ -1297,9 +1399,33 @@ impl PostgresStore {
             }
         }
         let mut loaded = load_beads(&mut tx, request.workspace, request.destination, &asked)?;
+        // A read of the beads near the new ones passes over the new beads
+        // of the types it is told to. Nothing else does: a repair shows
+        // the beads of its first call again, a check the statement its
+        // arrows run from, and a pair is the two beads an operator named.
+        //
+        // Passing a bead over leaves one thing unasked: how it relates to
+        // what came before it. What comes after it is read beside it, as
+        // beside any stored bead. So a bead that a later one was read
+        // before is not passed over: its own read is the only one that
+        // shows the two together.
+        let passes_over =
+            request.purpose == Purpose::Judge && matches!(request.window, WindowOf::Near { .. });
         let (mut new, mut withheld) = (Vec::new(), Vec::new());
+        let mut beside: Vec<Uuid> = Vec::new();
         for id in &asked {
             match loaded.remove(id) {
+                Some(Loaded {
+                    withheld: None,
+                    shown: Some(bead),
+                    ..
+                }) if passes_over
+                    && typed_as(&bead, request.pass_over)
+                    && !followed(&mut tx, request, &bead)? =>
+                {
+                    withheld.push((BeadId(*id), Withheld::PassedOver));
+                    beside.push(*id);
+                }
                 Some(Loaded {
                     withheld: None,
                     shown: Some(bead),
@@ -1360,7 +1486,7 @@ impl PostgresStore {
                 max_bytes,
                 ..
             } => {
-                let (wanted, reach) = near(&mut tx, request, &new, &asked)?;
+                let (wanted, reach) = near(&mut tx, request, &new, &asked, &beside)?;
                 (wanted, Some((max_beads as usize, reach, max_bytes)), 0)
             }
         };
@@ -1391,8 +1517,9 @@ impl PostgresStore {
             let (pending, bead) = bead;
             if let Some((max_beads, reach, max_bytes)) = limits {
                 // A bead that waits to be judged meets these when its own
-                // turn comes.
-                if pending {
+                // turn comes. One this read passes over has no turn to
+                // come, and is shown now.
+                if pending && !beside.contains(id) {
                     continue;
                 }
                 // A window that keeps its start goes on past `max_beads`
@@ -1566,13 +1693,18 @@ impl PostgresStore {
     /// call's bead is queued only once a model has written about the call.
     /// A bead read beside one other that an operator named has not had its
     /// own read, and is queued.
+    ///
+    /// A chunk's bead whose latest read gave it one of the types in
+    /// `pass_over` is left as it is: the judge would pass it over again.
+    /// It is queued once its type, or the list, no longer says so.
     pub fn queue_judgments(
         &mut self,
         scope: &str,
         again: Option<&ReaderRef>,
+        pass_over: &[String],
         at: Timestamp,
     ) -> Result<QueuedReads, StoreError> {
-        let queued = self.write_queue_judgments(scope, again, at);
+        let queued = self.write_queue_judgments(scope, again, pass_over, at);
         self.settled(queued)
     }
 
@@ -1580,6 +1712,7 @@ impl PostgresStore {
         &mut self,
         scope: &str,
         again: Option<&ReaderRef>,
+        pass_over: &[String],
         at: Timestamp,
     ) -> Result<QueuedReads, StoreError> {
         let mut tx = write_transaction(self.client()?)?;
@@ -1595,25 +1728,30 @@ impl PostgresStore {
         let this_judge = again.map(|judge| judge.binding_rev.as_bytes().as_slice());
         let rows = tx
             .query(
-                "INSERT INTO core_memory.work
-                     (kind, item_id, event_id, workspace_id, scope, state, not_before,
-                      enqueued_at)
-                 SELECT 'judge', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready', $2, $2
-                   FROM core_memory.beads AS b
-                  WHERE b.scope = $1 AND b.state = 'live' AND b.kind IN ('chunk', 'tool')
-                    AND (b.kind = 'chunk' OR EXISTS (
-                        SELECT 1 FROM core_memory.tool_outcomes AS o
-                         WHERE o.event_id = b.event_id))
-                    AND NOT EXISTS (
-                        SELECT 1 FROM core_memory.judge_reads AS r
-                          JOIN core_memory.outbound_calls AS o ON o.call_id = r.call_id
-                         WHERE r.new_beads @> ARRAY[b.bead_id] AND r.read_no = 1
-                           AND o.purpose <> 'pair_read'
-                           AND ($3::bytea IS NULL OR r.binding_rev = $3))
-                 ON CONFLICT (kind, item_id) DO NOTHING
-                 RETURNING (SELECT x.kind FROM core_memory.beads AS x
-                             WHERE x.bead_id = item_id)",
-                &[&scope, &at.0, &this_judge],
+                &format!(
+                    "INSERT INTO core_memory.work
+                         (kind, item_id, event_id, workspace_id, scope, state, not_before,
+                          enqueued_at)
+                     SELECT 'judge', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready',
+                            $2, $2
+                       FROM core_memory.beads AS b
+                      WHERE b.scope = $1 AND b.state = 'live' AND b.kind IN ('chunk', 'tool')
+                        AND (b.kind = 'chunk' OR EXISTS (
+                            SELECT 1 FROM core_memory.tool_outcomes AS o
+                             WHERE o.event_id = b.event_id))
+                        AND NOT {passed_over}
+                        AND NOT EXISTS (
+                            SELECT 1 FROM core_memory.judge_reads AS r
+                              JOIN core_memory.outbound_calls AS o ON o.call_id = r.call_id
+                             WHERE r.new_beads @> ARRAY[b.bead_id] AND r.read_no = 1
+                               AND o.purpose <> 'pair_read'
+                               AND ($3::bytea IS NULL OR r.binding_rev = $3))
+                     ON CONFLICT (kind, item_id) DO NOTHING
+                     RETURNING (SELECT x.kind FROM core_memory.beads AS x
+                                 WHERE x.bead_id = item_id)",
+                    passed_over = passed_over("$4")
+                ),
+                &[&scope, &at.0, &this_judge, &pass_over],
             )
             .map_err(backend)?;
         tx.commit().map_err(backend)?;

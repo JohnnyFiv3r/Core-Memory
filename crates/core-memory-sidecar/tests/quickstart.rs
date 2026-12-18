@@ -2738,6 +2738,112 @@ fn the_command_sends_a_named_pair_and_no_other_memory_in_its_read_or_its_check()
 }
 
 #[test]
+fn a_judge_passes_over_the_types_its_config_names_and_the_queue_leaves_them() {
+    let model = StandIn::start();
+    let q = Quickstart::ready();
+    // A type no reader can give would pass nothing over, and is refused.
+    q.configure(&model.config_with_judge("pass_over_types = [\"smalltalk\"]"));
+    let refused = q.run(&["check"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr(&refused).contains("judge.pass_over_types names `smalltalk`"),
+        "{}",
+        stderr(&refused)
+    );
+
+    // The stand-in reader gives every chunk a type of the vocabulary, and
+    // this judge is told to pass over each of them.
+    const EVERY_TYPE: &str = r#"["action", "decision", "outcome"]"#;
+    let config = q.dir.path().join("core-memory.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace(r#"["smalltalk"]"#, EVERY_TYPE)).unwrap();
+    let checked = q.ok(&["check"]);
+    let judge = checked.iter().find_map(|line| line.get("judge")).unwrap();
+    assert_eq!(
+        judge["pass_over_types"],
+        json!(["action", "decision", "outcome"]),
+        "{judge}"
+    );
+    q.ok(&["scope", "allow", "acme", "--binding", "local"]);
+    q.ok(&["ingest", "--input", "events.jsonl"]);
+
+    // Every bead is settled without a call to the judge: the rounds say
+    // how many were passed over and why no call was made, and the run's
+    // totals count them.
+    let ran = q.run(&["read", "run"]);
+    assert!(ran.status.success(), "{}", stderr(&ran));
+    let rounds = lines(&ran);
+    let read = judged(&rounds);
+    assert!(!read.is_empty(), "{rounds:?}");
+    let chunks = sum(&read, "new_beads");
+    assert_eq!(
+        (
+            sum(&read, "passed_over"),
+            sum(&read, "judged"),
+            sum(&read, "calls")
+        ),
+        (chunks, 0, 0),
+        "{rounds:?}"
+    );
+    assert!(
+        read.iter().all(|round| round["problem"] == "passed_over"),
+        "{rounds:?}"
+    );
+    let all = totals(&ran);
+    assert_eq!(
+        (&all["passed_over"], &all["judged"]),
+        (&json!(chunks), &json!(0)),
+        "{all}"
+    );
+    assert!(
+        model.requests().iter().all(|request| {
+            request["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|system| !system.starts_with("You judge"))
+                && !request["messages"][1]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("\"memories\"")
+        }),
+        "a judge was called"
+    );
+    let status = q.ok(&["read", "status"]);
+    let queue = queue_of(&status, "judge");
+    assert_eq!(
+        (&queue["ready"], &queue["failed"]),
+        (&json!(0), &json!(0)),
+        "{status:?}"
+    );
+
+    // Asked to queue what no judge has read, the command leaves them: the
+    // judge would pass them over again. Nothing is owed and nothing runs.
+    assert_eq!(
+        queue_of(&q.ok(&["read", "queue", "acme"]), "judge")["queued"],
+        0
+    );
+    assert!(judged(&q.ok(&["read", "run"])).is_empty());
+
+    // With the list taken out they are queued, and read.
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replace(&format!("pass_over_types = {EVERY_TYPE}"), ""),
+    )
+    .unwrap();
+    assert_eq!(
+        queue_of(&q.ok(&["read", "queue", "acme"]), "judge")["queued"],
+        chunks
+    );
+    let rounds = q.ok(&["read", "run"]);
+    let read = judged(&rounds);
+    assert_eq!(
+        (sum(&read, "passed_over"), sum(&read, "judged")),
+        (0, chunks),
+        "{rounds:?}"
+    );
+}
+
+#[test]
 fn what_was_stored_before_a_judge_is_queued_for_it_when_asked() {
     let model = StandIn::start();
     let q = Quickstart::ready();
