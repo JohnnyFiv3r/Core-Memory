@@ -16,6 +16,7 @@ use crate::content::{AcceptedContent, accept_content, event_hash};
 use crate::embed::{CompiledEmbedder, EmbedderConfig};
 use crate::error::{ConfigError, EngineError, StoreError};
 use crate::facets::chunk_facets;
+use crate::ident::is_identifier;
 use crate::judge::JudgeConfig;
 use crate::judging::CompiledJudge;
 use crate::model::BindingConfig;
@@ -155,6 +156,29 @@ impl Engine {
             .judge
             .map(|settings| CompiledJudge::compile(settings, &config.bindings))
             .transpose()?;
+        // A type the judge passes over is one a reader may give. One that
+        // is not in the vocabulary would pass nothing over and say nothing.
+        if let Some(judge) = &judge {
+            for key in &judge.settings.pass_over_types {
+                let listed = vocab.as_ref().is_some_and(|vocab| vocab.get(key).is_some());
+                if !listed {
+                    return Err(ConfigError::new(match &vocab {
+                        // What is not an identifier is not a type's key,
+                        // and may be what was meant for another setting.
+                        // It is not repeated.
+                        Some(_) if is_identifier(key) => format!(
+                            "judge.pass_over_types names `{key}`, which is not a type of the \
+                             [vocabulary]"
+                        ),
+                        Some(_) => "judge.pass_over_types names what is not a type of the \
+                                    [vocabulary]"
+                            .to_string(),
+                        None => "judge.pass_over_types needs a [vocabulary]: the types it names"
+                            .to_string(),
+                    }));
+                }
+            }
+        }
         let embedder = config
             .embedder
             .map(|settings| CompiledEmbedder::compile(settings, &config.bindings))

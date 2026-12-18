@@ -256,6 +256,19 @@ operator's, never the engine's: no code here finds, ranks or proposes one.
   window of that number would show, and never passes its limit in bytes.
   Only its length is chosen this way: which beads are near is still time's
   to say.
+- A judge may be told types of the vocabulary to pass over
+  (`pass_over_types`). A chunk's bead whose latest read gave one of them is
+  not read as a new bead, is not chosen by time for a window, and is not
+  among the beads that followed a check's statement. Nothing else changes:
+  the bead is stored, searched and recalled as ever, and no verdict is
+  written of it. Its pairs were never shown, which is never a no. Only a
+  type a reader gave passes a bead over: a chunk with no type, one whose
+  latest read abstained, and a tool call are read. What is shown for
+  another reason than its time is shown whatever its type: a bead its
+  source names, the beads of an open dispute, of a repair and of a check's
+  arrows, what a check's first read showed between them, and a pair an
+  operator named. The list is empty unless a config fills it. No code here
+  decides a type or has one of its own to pass over.
 - A group is one memory, and `same-memory` joins: beads joined by it,
   directly or through one another, are one group, with the group any of
   them already belongs to. Two groups already recorded are never made one.

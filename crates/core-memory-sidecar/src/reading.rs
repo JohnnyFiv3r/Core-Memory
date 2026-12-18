@@ -104,6 +104,8 @@ pub struct Totals {
     pub stored: u64,
     /// New beads whose judgment was stored.
     pub judged: u64,
+    /// New beads the judge passed over for their type.
+    pub passed_over: u64,
     pub verdicts: u64,
     /// Chunks whose vector was stored.
     pub embedded: u64,
@@ -137,6 +139,7 @@ impl Totals {
             }
             Round::Judged(report) => {
                 self.judged += u64::from(report.judged);
+                self.passed_over += u64::from(report.passed_over);
                 self.verdicts += u64::from(report.verdicts);
                 (
                     report.calls,
@@ -166,6 +169,7 @@ impl Totals {
             "tool_calls": self.tool_calls,
             "stored": self.stored,
             "judged": self.judged,
+            "passed_over": self.passed_over,
             "verdicts": self.verdicts,
             "embedded": self.embedded,
             "calls": self.calls,
@@ -227,6 +231,7 @@ pub fn describe_judged(report: &JudgeReport) -> serde_json::Value {
             "new_beads": report.new_beads,
             "window_beads": report.window_beads,
             "judged": report.judged,
+            "passed_over": report.passed_over,
             "verdicts": report.verdicts,
             "edges": report.edges,
             "chains": report.chains,
@@ -257,6 +262,7 @@ pub fn describe_judge(judge: &CompiledJudge) -> serde_json::Value {
         "max_new_beads": judge.settings.max_new_beads,
         "max_window_beads": judge.settings.max_window_beads,
         "max_window_bytes": judge.settings.max_window_bytes,
+        "pass_over_types": judge.settings.pass_over_types,
     })
 }
 
@@ -822,6 +828,47 @@ mod tests {
         let line = totals(&[embedded()]);
         assert_eq!(line["cache_read_tokens"], json!(null), "{line}");
         assert_eq!(line["calls"], json!(1), "{line}");
+    }
+
+    #[test]
+    fn a_round_says_how_many_beads_it_passed_over_and_a_run_counts_them() {
+        let passed = |passed_over: u32, calls: u32| {
+            Round::Judged(JudgeReport {
+                new_beads: 3,
+                judged: 3 - passed_over,
+                passed_over,
+                calls,
+                problem: (calls == 0).then_some("passed_over"),
+                ..JudgeReport::default()
+            })
+        };
+        // A round that read two and passed one over: a count beside what
+        // was judged, and no problem.
+        let line = describe(&passed(1, 1));
+        assert_eq!(
+            (&line["judged"]["judged"], &line["judged"]["passed_over"]),
+            (&json!(2), &json!(1)),
+            "{line}"
+        );
+        assert_eq!(line["judged"]["problem"], json!(null), "{line}");
+        // A round of nothing else made no call, and says why.
+        let line = describe(&passed(3, 0));
+        assert_eq!(line["judged"]["problem"], json!("passed_over"), "{line}");
+        assert_eq!(line["judged"]["calls"], json!(0), "{line}");
+        // The key is there when nothing was passed over.
+        let line = describe(&Round::Judged(JudgeReport::default()));
+        assert_eq!(line["judged"].get("passed_over"), Some(&json!(0)), "{line}");
+
+        let mut totals = Totals::default();
+        for round in [passed(1, 1), passed(3, 0), a_round()] {
+            totals.add(&round);
+        }
+        let line = totals.describe();
+        assert_eq!(
+            (&line["judged"], &line["passed_over"], &line["calls"]),
+            (&json!(2), &json!(4), &json!(1)),
+            "{line}"
+        );
     }
 
     /// Drains `lanes` as [`Reader::drain`] does, each a function that

@@ -856,6 +856,17 @@ pub struct JudgePermitRequest<'a> {
     pub nominated: Option<NominatedRead>,
     pub new: &'a [BeadId],
     pub window: WindowOf<'a>,
+    /// Types the judge passes over. A chunk's bead whose latest read gave
+    /// it one of these is never chosen by time: not for a
+    /// [`WindowOf::Near`], and not among the beads that follow a check's
+    /// source. With a [`WindowOf::Near`], a new bead of such a type is not
+    /// shown either, and is named in the answer as
+    /// [`Withheld::PassedOver`].
+    ///
+    /// Nothing else is passed over: a bead named by the caller, by its
+    /// source, by a held arrow or by an open dispute is shown whatever its
+    /// type, and so is one no reader gave a type.
+    pub pass_over: &'a [String],
     pub destination: &'a str,
     pub reader: &'a ReaderRef,
     pub attempt: u8,
@@ -894,6 +905,9 @@ pub enum Withheld {
     NoConsent,
     /// It was erased, or is a tool call no model has read yet.
     NothingToShow,
+    /// A reader gave it a type the judge passes over. Nothing is wrong
+    /// with it: it was asked for as a new bead and is not read as one.
+    PassedOver,
 }
 
 /// The answer to a [`JudgePermitRequest`]. Only `Granted` wrote a receipt,

@@ -484,8 +484,8 @@ never text:
  "calls":1,"input_tokens":2140,"output_tokens":310,
  "cache_read_tokens":1800,"cache_write_tokens":0,
  "problem":null,"reply_faults":[],"quotes_dropped":0}}
-{"judged":{"workspace":"demo","new_beads":2,"judged":2,"verdicts":5,"…":"…",
- "calls":1,"input_tokens":5210,"output_tokens":940,
+{"judged":{"workspace":"demo","new_beads":2,"judged":2,"passed_over":0,
+ "verdicts":5,"…":"…","calls":1,"input_tokens":5210,"output_tokens":940,
  "cache_read_tokens":null,"cache_write_tokens":null,
  "problem":null,"reply_faults":[]}}
 ```
@@ -494,6 +494,16 @@ never text:
 `input_tokens` and `output_tokens` are the provider's own counts, summed
 over the calls it answered: a call that failed is counted in `calls` and
 adds no tokens.
+
+On a `judged` line, `passed_over` counts the new memories the round did
+not read because of their type (see
+[Messages the judge need not read](#messages-the-judge-need-not-read)).
+`problem` says why a round's memories were not judged, where they were
+not. Two of its codes are no fault, and say only that no call was owed:
+`nothing_to_compare`, for a memory with no other to be read beside, and
+`passed_over`, for a round whose new memories were all of a type the judge
+passes over. Where a round had one of each, it says `nothing_to_compare`,
+and `passed_over` counts the other.
 
 `cache_read_tokens` and `cache_write_tokens` are the part of `input_tokens`
 that the provider read from its prompt cache, and the part it wrote there.
@@ -693,6 +703,7 @@ binding = "small"
 # second_read = true         # check a replacement or a contradiction before it is written
 # check_after_ms = 86400000  # how long that check waits, so it can be shown what was said meanwhile
 # max_check_later_beads = 24 # most memories that followed the statement that a check is shown
+# pass_over_types = []       # types of the vocabulary the judge does not read; see below
 ```
 
 The list is filled in this order: the memories of open disputes, up to
@@ -737,6 +748,60 @@ The judge needs each scope's consent to its destination, as a reader does,
 and `core-memory read run`, `read status`, `read queue` and `serve` work for
 it as they do for readers. A memory of a scope that has not allowed the
 judge is not shown to it, and the others are still judged.
+
+### Messages the judge need not read
+
+Much of a conversation states nothing: a greeting, a thanks, an
+acknowledgement. Each such message is still a new memory, and a judge's
+call is made to ask what it relates to. Where a [reader](#reading-with-a-model)
+types your messages, you can have the judge pass over the types that
+state nothing:
+
+```toml
+[vocabulary]
+id = "acme.types"
+types = [
+  { key = "decision", rev = 1, definition = "A choice someone made or committed to." },
+  { key = "social", rev = 1, definition = "A greeting, thanks, compliment, sympathy or check-in that tends a relationship and states nothing else. A message that also tells something takes the type of what it tells." },
+]
+
+[judge]
+binding = "small"
+pass_over_types = ["social"]
+```
+
+A message whose latest read gave it one of those types is marked by that
+type and by nothing else. It is stored, searched and recalled exactly as
+before. The judge is not asked about it, it is not shown beside later
+messages, and a check is not shown it among what followed a statement. No
+call is made for it, so a round of nothing but such messages costs
+nothing.
+
+What is passed over is only what a reader positively typed that way:
+
+- A message with no type is read: one no reader has read, one that waited
+  `max_wait_for_reads_ms` and was judged first, and one the reader
+  abstained on. A reader is told to give a type only where the message
+  states what the type's definition describes, so write the definition
+  narrowly, as above, and what the reader is unsure of stays with the
+  judge.
+- A tool call is always read.
+- A message its source names is shown whatever its type: a reply brings
+  the message it answers before the judge. So are the memories of an open
+  dispute, and the two of a [pair you name](#having-the-judge-read-a-pair-you-name).
+
+Each key must be a type of the `[vocabulary]`: one that is not would pass
+nothing over, and `core-memory check` refuses it. The engine has no such
+type of its own, so with an empty list, or with no reader, nothing is
+passed over.
+
+A reader can be wrong, and a message it typed `social` may have decided
+something. It is not lost: recall finds it by its words or its meaning as
+it finds any other. What it has not got is relationships, since no judge
+read it. To have such messages read after all, take the type out of the
+list and run `core-memory read queue <scope>`: it queues what no judge has
+read. While the list names a type, `read queue` leaves the messages of
+that type alone.
 
 A judge's read is the longest call the engine makes: a model that reasons
 writes most of its reply before any of it is an answer. Where measured, on
@@ -2337,9 +2402,11 @@ Two beads may take several arrows, and each is a row. Count comparisons by
 A pair that has no row was not stored as compared, and the query cannot
 say more than that. Any of these leaves no row: the store had no judge
 when the bead arrived; the bead had no other near it and was settled
-without a call, which leaves no record; its read is still queued or has
-failed, which the next query shows; or the bead was compared with one the
-role may not read. A role held to some scopes sees a comparison only when
+without a call, which leaves no record; a reader gave it a type the judge
+[passes over](#messages-the-judge-need-not-read), which leaves no record
+either, though `type_key` in the first query above says which type it has;
+its read is still queued or has failed, which the next query shows; or the
+bead was compared with one the role may not read. A role held to some scopes sees a comparison only when
 it may read both beads, so for it a missing row is always "not known",
 never "not compared".
 
@@ -2525,6 +2592,20 @@ The names of the fields, `input_tokens`, `output_tokens` and everything
 else in those lines are as they were. The counts are printed and never
 stored, so there is no migration, and nothing a host reads from the
 database or calls there has changed.
+
+The same lines also hold one more count after 2.10.0. A `judged` line and
+the totals `read run` logs have `passed_over`, a number, and a `judged`
+line's `problem` may be `passed_over`: see
+[Messages the judge need not read](#messages-the-judge-need-not-read). A
+program that expects an exact set of keys in these lines has to allow the
+new one. One that takes any `problem` for a failure has to take
+`passed_over` as it takes `nothing_to_compare`: no call was owed, and
+nothing waits. `core-memory check` prints the judge's `pass_over_types`.
+The setting is empty unless your config fills it, so an engine whose
+config is unchanged reads everything it read before, and `passed_over` is
+then always `0`. It needs a reader of chunks to give the types: with none,
+nothing can be passed over. Nothing is stored for it, so there is no
+migration here either.
 
 Migration 9 adds what is needed to say
 [what became of a call](#what-became-of-a-call): the `call_resolutions`

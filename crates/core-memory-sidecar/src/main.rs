@@ -974,10 +974,13 @@ fn read(config_path: &Path, command: ReadCommand) -> Result<ExitCode, Stop> {
             // Nothing else would ever take them, and a judge added later
             // should judge what its operator then asks it to. A tool
             // call's bead is queued once a model has said what the call
-            // did, which is what a judge is shown of it.
+            // did, which is what a judge is shown of it. A chunk of a type
+            // the judge passes over is left as it is.
             if let Some(judge) = judge {
                 let again = reread.then_some(&judge.reader_ref);
-                let (chunks, tool_calls, _) = queued(store.queue_judgments(&scope, again, now)?)?;
+                let pass_over = &judge.settings.pass_over_types;
+                let (chunks, tool_calls, _) =
+                    queued(store.queue_judgments(&scope, again, pass_over, now)?)?;
                 report::print(json!({
                     "scope": scope,
                     "work": Purpose::Judge.as_str(),

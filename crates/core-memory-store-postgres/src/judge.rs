@@ -470,6 +470,29 @@ fn unread_with(new: &str, rev: &str) -> String {
     )
 }
 
+/// A condition on a bead `b`: it is a chunk's, and the latest read of the
+/// chunk gave it one of the types in the text array `{types}`. A chunk no
+/// reader has read, one whose latest read abstained, and a tool call are
+/// none of these: only a type a reader gave passes a bead over.
+fn passed_over(types: &str) -> String {
+    format!(
+        "(b.kind = 'chunk' AND coalesce(
+             (SELECT r.type_key FROM core_memory.chunk_reads AS r
+               WHERE r.chunk_id = b.chunk_id ORDER BY r.seq DESC LIMIT 1)
+             = ANY ({types}::text[]), false))"
+    )
+}
+
+/// The same of a bead that was loaded: [`passed_over`] and this agree,
+/// since both go by the latest read of the chunk.
+fn typed_as(bead: &ShownBead, types: &[String]) -> bool {
+    matches!(bead.content, ShownContent::Text(_))
+        && bead
+            .type_key
+            .as_ref()
+            .is_some_and(|key| types.contains(key))
+}
+
 /// The beads of a held arrow's first read that lie between the arrow's
 /// source and the beads it would end, in the order of their times. Chosen
 /// by time alone, among the beads that read showed: its window and the
@@ -515,7 +538,8 @@ fn between<C: GenericClient>(
 
 /// The beads of the workspace that follow a check's source in time,
 /// nearest first, up to `most` of them: what was said after the statement
-/// whose arrows are checked. Only beads that may be shown, as by time.
+/// whose arrows are checked. Only beads that may be shown, as by time, and
+/// so none of a type the judge passes over.
 ///
 /// They are shown for an arrow a read of the judge's own held, and for no
 /// other. A pair an operator named is its two beads in every call made for
@@ -552,29 +576,36 @@ fn after<C: GenericClient>(
     // the index on a workspace's beads in the order of their times.
     let rows = tx
         .query(
-            "SELECT b.bead_id
-               FROM core_memory.beads AS b
-               JOIN core_memory.scopes AS s ON s.scope = b.scope
-              WHERE b.workspace_id = $1 AND b.state = 'live' AND b.kind IN ('chunk', 'tool')
-                AND (b.time_at, b.seq) > (
-                    SELECT n.time_at, n.seq FROM core_memory.beads AS n
-                     WHERE n.bead_id = ANY ($2)
-                     ORDER BY n.time_at DESC, n.seq DESC
-                     LIMIT 1)
-                AND s.state = 'active'
-                AND EXISTS (
-                    SELECT 1 FROM core_memory.scope_destinations AS d
-                     WHERE d.scope = b.scope AND d.destination = $3 AND d.state = 'granted')
-                AND (b.kind = 'chunk' OR EXISTS (
-                    SELECT 1 FROM core_memory.tool_outcomes AS o
-                     WHERE o.event_id = b.event_id))
-              ORDER BY b.time_at, b.seq
-              LIMIT $4",
+            &format!(
+                "SELECT b.bead_id
+                   FROM core_memory.beads AS b
+                   JOIN core_memory.scopes AS s ON s.scope = b.scope
+                  WHERE b.workspace_id = $1 AND b.state = 'live'
+                    AND b.kind IN ('chunk', 'tool')
+                    AND (b.time_at, b.seq) > (
+                        SELECT n.time_at, n.seq FROM core_memory.beads AS n
+                         WHERE n.bead_id = ANY ($2)
+                         ORDER BY n.time_at DESC, n.seq DESC
+                         LIMIT 1)
+                    AND s.state = 'active'
+                    AND EXISTS (
+                        SELECT 1 FROM core_memory.scope_destinations AS d
+                         WHERE d.scope = b.scope AND d.destination = $3
+                           AND d.state = 'granted')
+                    AND (b.kind = 'chunk' OR EXISTS (
+                        SELECT 1 FROM core_memory.tool_outcomes AS o
+                         WHERE o.event_id = b.event_id))
+                    AND NOT {passed_over}
+                  ORDER BY b.time_at, b.seq
+                  LIMIT $4",
+                passed_over = passed_over("$5")
+            ),
             &[
                 &request.workspace,
                 &sources,
                 &request.destination,
                 &i64::from(most),
+                &request.pass_over,
             ],
         )
         .map_err(backend)?;
@@ -787,7 +818,9 @@ fn near<C: GenericClient>(
 
     // The beads between the new ones, then those before and after them,
     // nearest first. Chosen by time alone, among beads that may be shown
-    // and are not waiting to be judged themselves.
+    // and are not waiting to be judged themselves. A bead of a type the
+    // judge passes over is not among them: it is left out as one that may
+    // not be shown is, and the window reaches past it.
     //
     // A stretch with no limit in time could be read to the end of the
     // workspace, where the beads nearest in time may not be shown: those of
@@ -827,9 +860,11 @@ fn near<C: GenericClient>(
                         AND (b.kind = 'chunk' OR EXISTS (
                             SELECT 1 FROM core_memory.tool_outcomes AS o
                              WHERE o.event_id = b.event_id))
+                        AND NOT {passed_over}
                         AND {unread}
                       ORDER BY {order}
                       LIMIT $6",
+                    passed_over = passed_over("$10"),
                     unread = unread_with("$7", "$8")
                 ),
                 &[
@@ -842,6 +877,7 @@ fn near<C: GenericClient>(
                     &new_ids,
                     &rev,
                     &scan,
+                    &request.pass_over,
                 ],
             )
             .map_err(backend)?;
@@ -1297,9 +1333,22 @@ impl PostgresStore {
             }
         }
         let mut loaded = load_beads(&mut tx, request.workspace, request.destination, &asked)?;
+        // A read of the beads near the new ones passes over the new beads
+        // of the types it is told to. Nothing else does: a repair shows
+        // the beads of its first call again, a check the statement its
+        // arrows run from, and a pair is the two beads an operator named.
+        let passes_over =
+            request.purpose == Purpose::Judge && matches!(request.window, WindowOf::Near { .. });
         let (mut new, mut withheld) = (Vec::new(), Vec::new());
         for id in &asked {
             match loaded.remove(id) {
+                Some(Loaded {
+                    withheld: None,
+                    shown: Some(bead),
+                    ..
+                }) if passes_over && typed_as(&bead, request.pass_over) => {
+                    withheld.push((BeadId(*id), Withheld::PassedOver));
+                }
                 Some(Loaded {
                     withheld: None,
                     shown: Some(bead),
@@ -1566,13 +1615,18 @@ impl PostgresStore {
     /// call's bead is queued only once a model has written about the call.
     /// A bead read beside one other that an operator named has not had its
     /// own read, and is queued.
+    ///
+    /// A chunk's bead whose latest read gave it one of the types in
+    /// `pass_over` is left as it is: the judge would pass it over again.
+    /// It is queued once its type, or the list, no longer says so.
     pub fn queue_judgments(
         &mut self,
         scope: &str,
         again: Option<&ReaderRef>,
+        pass_over: &[String],
         at: Timestamp,
     ) -> Result<QueuedReads, StoreError> {
-        let queued = self.write_queue_judgments(scope, again, at);
+        let queued = self.write_queue_judgments(scope, again, pass_over, at);
         self.settled(queued)
     }
 
@@ -1580,6 +1634,7 @@ impl PostgresStore {
         &mut self,
         scope: &str,
         again: Option<&ReaderRef>,
+        pass_over: &[String],
         at: Timestamp,
     ) -> Result<QueuedReads, StoreError> {
         let mut tx = write_transaction(self.client()?)?;
@@ -1595,25 +1650,30 @@ impl PostgresStore {
         let this_judge = again.map(|judge| judge.binding_rev.as_bytes().as_slice());
         let rows = tx
             .query(
-                "INSERT INTO core_memory.work
-                     (kind, item_id, event_id, workspace_id, scope, state, not_before,
-                      enqueued_at)
-                 SELECT 'judge', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready', $2, $2
-                   FROM core_memory.beads AS b
-                  WHERE b.scope = $1 AND b.state = 'live' AND b.kind IN ('chunk', 'tool')
-                    AND (b.kind = 'chunk' OR EXISTS (
-                        SELECT 1 FROM core_memory.tool_outcomes AS o
-                         WHERE o.event_id = b.event_id))
-                    AND NOT EXISTS (
-                        SELECT 1 FROM core_memory.judge_reads AS r
-                          JOIN core_memory.outbound_calls AS o ON o.call_id = r.call_id
-                         WHERE r.new_beads @> ARRAY[b.bead_id] AND r.read_no = 1
-                           AND o.purpose <> 'pair_read'
-                           AND ($3::bytea IS NULL OR r.binding_rev = $3))
-                 ON CONFLICT (kind, item_id) DO NOTHING
-                 RETURNING (SELECT x.kind FROM core_memory.beads AS x
-                             WHERE x.bead_id = item_id)",
-                &[&scope, &at.0, &this_judge],
+                &format!(
+                    "INSERT INTO core_memory.work
+                         (kind, item_id, event_id, workspace_id, scope, state, not_before,
+                          enqueued_at)
+                     SELECT 'judge', b.bead_id, b.event_id, b.workspace_id, b.scope, 'ready',
+                            $2, $2
+                       FROM core_memory.beads AS b
+                      WHERE b.scope = $1 AND b.state = 'live' AND b.kind IN ('chunk', 'tool')
+                        AND (b.kind = 'chunk' OR EXISTS (
+                            SELECT 1 FROM core_memory.tool_outcomes AS o
+                             WHERE o.event_id = b.event_id))
+                        AND NOT {passed_over}
+                        AND NOT EXISTS (
+                            SELECT 1 FROM core_memory.judge_reads AS r
+                              JOIN core_memory.outbound_calls AS o ON o.call_id = r.call_id
+                             WHERE r.new_beads @> ARRAY[b.bead_id] AND r.read_no = 1
+                               AND o.purpose <> 'pair_read'
+                               AND ($3::bytea IS NULL OR r.binding_rev = $3))
+                     ON CONFLICT (kind, item_id) DO NOTHING
+                     RETURNING (SELECT x.kind FROM core_memory.beads AS x
+                                 WHERE x.bead_id = item_id)",
+                    passed_over = passed_over("$4")
+                ),
+                &[&scope, &at.0, &this_judge, &pass_over],
             )
             .map_err(backend)?;
         tx.commit().map_err(backend)?;
