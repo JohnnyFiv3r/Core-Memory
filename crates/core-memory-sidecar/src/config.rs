@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use core_memory_contract::Sha256Digest;
-use core_memory_core::EmbedderConfig;
 use core_memory_core::judge::JudgeConfig;
 use core_memory_core::read::ReaderConfig;
 use core_memory_core::tool::ToolReaderConfig;
 use core_memory_core::{
     BindingConfig, EngineConfig, Limits, ScopeGrants, SourceProfile, Vocabulary, is_identifier,
 };
+use core_memory_core::{EmbedderConfig, MatcherConfig};
 use core_memory_store_postgres::{
     ConnectConfig, DEFAULT_SEARCH_TIMEOUT, MAX_CONNECT_TIMEOUT, MAX_STATEMENT_TIMEOUT,
 };
@@ -47,6 +47,11 @@ pub struct SidecarConfig {
     /// embedded.
     #[serde(default)]
     pub embedder: Option<EmbedderConfig>,
+    /// Has a model answer a caller's yes-or-no question of statements, as
+    /// `sem_match` in a `select` and `POST /v1/match` ask one. Without it
+    /// such a question is refused.
+    #[serde(default)]
+    pub matcher: Option<MatcherConfig>,
     /// The models the engine may call.
     #[serde(default, rename = "binding")]
     pub bindings: Vec<BindingConfig>,
@@ -518,6 +523,7 @@ impl Loaded {
             tool_reader: self.config.tool_reader.clone(),
             judge: self.config.judge.clone(),
             embedder: self.config.embedder.clone(),
+            matcher: self.config.matcher.clone(),
             bindings: self.config.bindings.clone(),
         }
     }

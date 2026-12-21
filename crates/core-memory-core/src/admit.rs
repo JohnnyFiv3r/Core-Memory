@@ -19,11 +19,17 @@
 //! it. To PostgreSQL `s.f` is also `f(s)`, for any function there is that
 //! takes a row. A name of the caller's that is not one the tables have is
 //! therefore written with a [`MARK`] before it, which no function's has.
+//!
+//! `sem_match` is the one thing in a query that a model answers, and it is
+//! no function either. What it is asked of is what the rest of the query
+//! comes down to, so for each one a second query is written: the statements
+//! its question is for. See [`Writer::matched`].
 
 use std::collections::BTreeMap;
 
 use core_memory_contract::{
-    RecallMatch, SEARCH_DEFAULT_DEPTH, SEARCH_MAX_DEPTH, SELECT_MAX_SEARCHES, SELECT_MAX_SQL_BYTES,
+    RecallMatch, SEARCH_DEFAULT_DEPTH, SEARCH_MAX_DEPTH, SELECT_MAX_MATCHES, SELECT_MAX_SEARCHES,
+    SELECT_MAX_SQL_BYTES,
 };
 use sqlparser::ast::{
     BinaryOperator, CaseWhen, CastKind, CeilFloorKind, Cte, CteAsMaterialized, DataType,
@@ -40,7 +46,8 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, Tokenizer};
 
-use crate::select::{NOT_READ_NOW, SelectRefusal};
+use crate::matcher::question;
+use crate::select::SelectRefusal;
 
 /// What stands before a name of the caller's own in the query that runs. It
 /// is a control character, and no query may hold one, so nothing else in
@@ -53,6 +60,10 @@ pub fn unmarked(said: &str) -> String {
     said.replace(MARK, "")
 }
 
+/// What stands on both sides of a parameter's number until the query it is
+/// in is whole: see [`Written::of`]. No query may hold it, as with [`MARK`].
+const HOLE: char = '\u{1e}';
+
 /// The name `statements` has in the query that runs.
 pub const STATEMENTS_RELATION: &str = "\"cm statements\"";
 /// The name `links` has in the query that runs.
@@ -63,6 +74,19 @@ pub const LINKS_RELATION: &str = "\"cm links\"";
 pub fn search_relation(n: usize) -> String {
     format!("\"cm search {n}\"")
 }
+
+/// The name the answers to a query's question number `n`, from 0, have in
+/// the query that runs: one row for each statement, by [`MATCH_ID`], that
+/// says true, false or null, in [`MATCH_ANSWER`].
+pub fn match_relation(n: usize) -> String {
+    format!("\"cm match {n}\"")
+}
+
+/// The column of a statement's ID, in [`match_relation`] and in what a
+/// [`SelectMatch`]'s own query gives. No name of a caller's is it.
+pub const MATCH_ID: &str = "\"cm id\"";
+/// The column of a question's answer, in [`match_relation`].
+pub const MATCH_ANSWER: &str = "\"cm answer\"";
 
 /// Most words, names, signs and values one query may have. What follows
 /// from its length alone is a query of eight thousand levels, one `+` in
@@ -85,22 +109,69 @@ const SEARCH_USAGE: &str = "memory_search is a table, with the words in quotes: 
     s.said_by, s.status, s.text FROM memory_search('launch date') AS m JOIN statements AS s \
     USING (statement_id) ORDER BY m.pos LIMIT 10";
 
-/// A query that may be run.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AdmittedSelect {
-    /// The query as this module wrote it. Its first parameters are
-    /// `literals`, in order; a store numbers its own after them.
+/// How to ask a question, for a caller that did not write it so.
+const MATCH_USAGE: &str = "sem_match(statement_id, 'question') is asked in a WHERE, of the \
+    statements the rest of that WHERE leaves, as in SELECT s.said_at, s.text FROM \
+    memory_search('supplier') AS m JOIN statements AS s USING (statement_id) WHERE s.role = \
+    'user' AND sem_match(s.statement_id, 'Does it say why a supplier was dropped?')";
+
+/// SQL as this module wrote it. Its first parameters are `literals`, in
+/// order; a store numbers its own after them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
     pub sql: String,
     /// The values the caller quoted. A store sends each as text and lets
     /// the database read it as what stands beside it, as it would a quoted
     /// value.
     pub literals: Vec<String>,
+}
+
+impl Written {
+    /// The query `text` is, with its parameters numbered from 1 in the
+    /// order they stand in it. `values` are those of every query written
+    /// with it: a parameter is known by its place among them until then,
+    /// so that a part of one query can stand in another, and each query has
+    /// the values it reads and no other.
+    fn of(text: &str, values: &[String]) -> Self {
+        let mut written = Self {
+            sql: String::with_capacity(text.len()),
+            literals: Vec::new(),
+        };
+        let mut numbered: BTreeMap<usize, usize> = BTreeMap::new();
+        for (n, part) in text.split(HOLE).enumerate() {
+            // Text and numbers stand by turns, and text comes first.
+            let value = (n % 2 == 1)
+                .then(|| part.parse::<usize>().ok())
+                .flatten()
+                .and_then(|at| Some((at, values.get(at)?)));
+            let Some((at, value)) = value else {
+                written.sql.push_str(part);
+                continue;
+            };
+            let number = *numbered.entry(at).or_insert_with(|| {
+                written.literals.push(value.clone());
+                written.literals.len()
+            });
+            written.sql.push_str(&format!("${number}"));
+        }
+        written
+    }
+}
+
+/// A query that may be run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdmittedSelect {
+    /// The query itself.
+    pub query: Written,
     /// The searches it makes, each once. The rows of number `n` go by the
     /// name [`search_relation`] gives.
     pub searches: Vec<SelectSearch>,
-    /// Whether it reads `statements`.
+    /// The questions it asks of statements, in the order they are asked.
+    /// The answers to number `n` go by the name [`match_relation`] gives.
+    pub matches: Vec<SelectMatch>,
+    /// Whether any part of it reads `statements`.
     pub statements: bool,
-    /// Whether it reads `links`.
+    /// Whether any part of it reads `links`.
     pub links: bool,
 }
 
@@ -110,6 +181,17 @@ pub struct SelectSearch {
     pub query: String,
     pub depth: u32,
     pub matching: RecallMatch,
+}
+
+/// One `sem_match` of a query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectMatch {
+    pub question: String,
+    /// The query that gives the statements to ask it of, each once, in the
+    /// column [`MATCH_ID`]: what the rest of the `WHERE` it stands in
+    /// leaves. It reads what the whole query reads, and the answers to the
+    /// questions before this one.
+    pub of: Written,
 }
 
 /// What a function may be given.
@@ -282,7 +364,7 @@ pub(crate) fn admit(sql: &str) -> Result<AdmittedSelect, SelectRefusal> {
             .stack_size(STACK_BYTES)
             .spawn_scoped(scope, || read(sql))
             .map_err(|_| {
-                SelectRefusal::new(NOT_READ_NOW, "the query could not be read now: ask again")
+                SelectRefusal::passing("not_read_now", "the query could not be read now: ask again")
             })?;
         reading
             .join()
@@ -346,9 +428,17 @@ fn read(sql: &str) -> Result<AdmittedSelect, SelectRefusal> {
     };
     let mut writer = Writer::default();
     writer.query(query)?;
+    let values = &writer.literals;
     Ok(AdmittedSelect {
-        sql: writer.out,
-        literals: writer.literals,
+        query: Written::of(&writer.out, values),
+        matches: writer
+            .matches
+            .into_iter()
+            .map(|(question, of)| SelectMatch {
+                question,
+                of: Written::of(&of, values),
+            })
+            .collect(),
         searches: writer.searches,
         statements: writer.statements,
         links: writer.links,
@@ -358,9 +448,11 @@ fn read(sql: &str) -> Result<AdmittedSelect, SelectRefusal> {
 #[derive(Default)]
 struct Writer<'a> {
     out: String,
+    /// Every value the caller quoted. Where one stands, `out` has its place
+    /// here between two of [`HOLE`].
     literals: Vec<String>,
-    /// The parameter each quoted value has, by the value, the type the
-    /// caller put before it, and the number of the place it stands in. See
+    /// The place each quoted value has there, by the value, the type the
+    /// caller put before it, and the number of what it stands in. See
     /// [`Writer::literal`].
     given: BTreeMap<(String, String, usize), usize>,
     /// The queries and the expressions of this one, as they read, each by
@@ -374,8 +466,29 @@ struct Writer<'a> {
     searches: Vec<SelectSearch>,
     statements: bool,
     links: bool,
+    /// The questions of the `WHERE`s that are written, each with the query
+    /// of the statements it is for.
+    matches: Vec<(String, String)>,
+    /// Those of the condition the writer is in, each with the expression it
+    /// names a statement by. Empty anywhere else.
+    asked: Vec<(String, String)>,
+    /// How many questions were asked so far.
+    questions: usize,
+    /// Whether a question may be asked where the writer is.
+    may_ask: bool,
+    /// Whether the query the writer is in may read a column of a query
+    /// around it, and so cannot be run without that one.
+    leans: bool,
     /// The names of the `WITH`s that can be read from where the writer is.
     withs: Vec<String>,
+    /// Those of them that are written to their end, as they were written.
+    whole_withs: Vec<(String, String)>,
+    /// Whether one of those says `RECURSIVE`.
+    recursive: bool,
+    /// The names of those that read themselves and are not written to their
+    /// end, and how often one of them was read so far.
+    open_withs: Vec<String>,
+    open_reads: usize,
     /// The expressions the writer is in, outermost first, each with its
     /// number once it was given one.
     within: Vec<(&'a Expr, Option<usize>)>,
@@ -501,15 +614,32 @@ impl<'a> Writer<'a> {
         let scope = std::mem::replace(&mut self.scope, number);
         let bare = std::mem::take(&mut self.bare);
         let within = std::mem::take(&mut self.within);
+        let may_ask = std::mem::take(&mut self.may_ask);
         write(self)?;
         self.scope = scope;
         self.bare = bare;
         self.within = within;
+        self.may_ask = may_ask;
         Ok(())
     }
 
     fn query(&mut self, query: &'a Query) -> Refused {
         self.scoped(query.to_string(), |w| w.whole_query(query))
+    }
+
+    /// A query that may read a column of the one around it.
+    fn leaning(&mut self, query: &'a Query) -> Refused {
+        let leans = std::mem::replace(&mut self.leans, true);
+        self.query(query)?;
+        self.leans = leans;
+        Ok(())
+    }
+
+    /// What `write` writes, taken out of the query.
+    fn apart(&mut self, write: impl FnOnce(&mut Self) -> Refused) -> Result<String, SelectRefusal> {
+        let from = self.out.len();
+        write(self)?;
+        Ok(self.out.split_off(from))
     }
 
     fn whole_query(&mut self, query: &'a Query) -> Refused {
@@ -540,6 +670,7 @@ impl<'a> Writer<'a> {
         }
         self.deeper()?;
         let outside = self.withs.len();
+        let (whole, recursive) = (self.whole_withs.len(), self.recursive);
         if let Some(with) = with {
             self.with(with)?;
         }
@@ -571,6 +702,8 @@ impl<'a> Writer<'a> {
             Some(_) => return refuse("write LIMIT n OFFSET m"),
         }
         self.withs.truncate(outside);
+        self.whole_withs.truncate(whole);
+        self.recursive = recursive;
         self.depth -= 1;
         Ok(())
     }
@@ -595,6 +728,7 @@ impl<'a> Writer<'a> {
         } else {
             "WITH "
         });
+        self.recursive |= *recursive;
         self.list(cte_tables, |w, cte| w.cte(cte, *recursive))?;
         self.put(" ");
         Ok(())
@@ -627,7 +761,9 @@ impl<'a> Writer<'a> {
         // RECURSIVE. Until then its name is no table of this query's.
         if recursive {
             self.withs.push(called.clone());
+            self.open_withs.push(called.clone());
         }
+        let from = self.out.len();
         self.put(&Self::with_relation(&called));
         self.columns(columns)?;
         self.put(match materialized {
@@ -637,9 +773,13 @@ impl<'a> Writer<'a> {
         });
         self.query(query)?;
         self.put(")");
-        if !recursive {
-            self.withs.push(called);
+        if recursive {
+            self.open_withs.pop();
+        } else {
+            self.withs.push(called.clone());
         }
+        let whole = self.out.get(from..).unwrap_or_default().to_string();
+        self.whole_withs.push((called, whole));
         Ok(())
     }
 
@@ -777,13 +917,17 @@ impl<'a> Writer<'a> {
             }
         }
         self.list(projection, Self::item)?;
+        let open_reads = self.open_reads;
+        let mut tables = String::new();
         if !from.is_empty() {
-            self.put(" FROM ");
-            self.list(from, Self::joined)?;
+            tables = self.apart(|w| {
+                w.put(" FROM ");
+                w.list(from, Self::joined)
+            })?;
+            self.put(&tables);
         }
         if let Some(condition) = selection {
-            self.put(" WHERE ");
-            self.expr(condition)?;
+            self.condition(condition, &tables, open_reads)?;
         }
         match group_by {
             GroupByExpr::Expressions(by, modifiers) if modifiers.is_empty() => {
@@ -800,6 +944,139 @@ impl<'a> Writer<'a> {
             self.put(" HAVING ");
             self.expr(condition)?;
         }
+        Ok(())
+    }
+
+    /// Writes a `WHERE`, and for each question it asks the query of the
+    /// statements to ask it of.
+    ///
+    /// The parts that `AND` joins are written apart. Those that ask nothing
+    /// come first, and what they leave is what the first question is asked
+    /// of. The next is asked of what the first leaves as well, and so on:
+    /// the order of the parts does not change what a `WHERE` lets through.
+    fn condition(&mut self, condition: &'a Expr, tables: &str, open_reads: usize) -> Refused {
+        // A query that leans on another cannot be run to find what to ask.
+        self.may_ask = !self.leans;
+        let mut plain: Vec<String> = Vec::new();
+        let mut asking: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        for part in all_of(condition) {
+            let text = self.apart(|w| w.expr(part))?;
+            match std::mem::take(&mut self.asked) {
+                asked if asked.is_empty() => plain.push(text),
+                asked => asking.push((text, asked)),
+            }
+        }
+        self.may_ask = false;
+        if !asking.is_empty() && self.open_reads > open_reads {
+            return Err(SelectRefusal::new(
+                "bad_match",
+                "sem_match cannot be asked in the part of a WITH RECURSIVE that reads itself: its \
+                 rows are not known before it runs. Ask it in a SELECT over the finished WITH",
+            ));
+        }
+        for (text, asked) in asking {
+            for (question, statement) in asked {
+                self.matched(question, &statement, tables, &plain)?;
+            }
+            plain.push(text);
+        }
+        self.put(" WHERE ");
+        self.put(&all(&plain));
+        Ok(())
+    }
+
+    /// Notes a question, with the query of the statements it is for: the
+    /// ones `statement` names in the rows that `conditions` leave of
+    /// `tables`.
+    fn matched(
+        &mut self,
+        question: String,
+        statement: &str,
+        tables: &str,
+        conditions: &[String],
+    ) -> Refused {
+        let mut of = String::new();
+        if !self.whole_withs.is_empty() {
+            for (n, (called, _)) in self.whole_withs.iter().enumerate() {
+                if self
+                    .whole_withs
+                    .iter()
+                    .take(n)
+                    .any(|(other, _)| other == called)
+                {
+                    return refuse(format!(
+                        "two WITHs that can be read here are both named {called}: give each a \
+                         name of its own"
+                    ));
+                }
+            }
+            let withs: Vec<&str> = self.whole_withs.iter().map(|(_, whole)| &**whole).collect();
+            of.push_str(if self.recursive {
+                "WITH RECURSIVE "
+            } else {
+                "WITH "
+            });
+            of.push_str(&withs.join(", "));
+            of.push(' ');
+        }
+        of.push_str(&format!(
+            "SELECT DISTINCT {statement} AS {MATCH_ID}{tables}"
+        ));
+        if !conditions.is_empty() {
+            of.push_str(" WHERE ");
+            of.push_str(&all(conditions));
+        }
+        self.matches.push((question, of));
+        Ok(())
+    }
+
+    /// Writes a question of a statement as its answer: true, false, or null
+    /// where a model could not say or did not read the statement.
+    fn ask(&mut self, args: &'a [FunctionArg]) -> Refused {
+        let bad = |why: &str| SelectRefusal::new("bad_match", format!("{why}. {MATCH_USAGE}"));
+        if !self.may_ask {
+            return Err(bad(
+                "sem_match is asked in the WHERE of a query that stands alone, and not in a \
+                 SELECT list, an ON, a HAVING, a LATERAL or a query inside an expression such as \
+                 EXISTS. Put it in a WITH, and read that where you need it",
+            ));
+        }
+        let [
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(statement)),
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(asked)),
+        ] = args
+        else {
+            return Err(bad(
+                "sem_match takes a statement's ID and a question, in that order",
+            ));
+        };
+        let Some(asked) = quoted_value(asked) else {
+            return Err(bad(
+                "the question of a sem_match is written in the query, in quotes",
+            ));
+        };
+        let asked = question(asked).map_err(|why| SelectRefusal::new("bad_question", why))?;
+        let n = self.questions;
+        if n == SELECT_MAX_MATCHES {
+            return Err(SelectRefusal::new(
+                "too_many_matches",
+                format!(
+                    "one query may ask {SELECT_MAX_MATCHES} questions with sem_match. Two \
+                     questions of the same statements can often be one"
+                ),
+            ));
+        }
+        // What names the statement asks nothing itself.
+        self.may_ask = false;
+        let statement = self.apart(|w| w.expr(statement))?;
+        self.may_ask = true;
+        self.put(&format!(
+            "(SELECT \"cm r\".{MATCH_ANSWER} FROM {} AS \"cm r\" WHERE \"cm r\".{MATCH_ID} = \
+             ({statement}))",
+            match_relation(n)
+        ));
+        self.questions += 1;
+        self.asked.push((asked.to_string(), statement));
         Ok(())
     }
 
@@ -979,8 +1256,13 @@ impl<'a> Writer<'a> {
                 if sample.is_some() {
                     return refuse("TABLESAMPLE is not read");
                 }
-                self.put(if *lateral { "LATERAL (" } else { "(" });
-                self.query(subquery)?;
+                if *lateral {
+                    self.put("LATERAL (");
+                    self.leaning(subquery)?;
+                } else {
+                    self.put("(");
+                    self.query(subquery)?;
+                }
                 self.put(")");
                 self.alias(alias.as_ref(), None)?;
             }
@@ -1040,7 +1322,12 @@ impl<'a> Writer<'a> {
                 self.links = true;
                 LINKS_RELATION.to_string()
             }
-            (_, None) if self.withs.contains(&called) => Self::with_relation(&called),
+            (_, None) if self.withs.contains(&called) => {
+                if self.open_withs.contains(&called) {
+                    self.open_reads += 1;
+                }
+                Self::with_relation(&called)
+            }
             _ => return unknown(),
         };
         Ok((relation, ident))
@@ -1171,14 +1458,14 @@ impl<'a> Writer<'a> {
             // Written out once, however many values stand in it.
             self.within[at].1 = Some(place);
         }
-        let n = *self
+        let at = *self
             .given
             .entry((text.to_string(), typed.to_string(), place))
             .or_insert_with(|| {
                 self.literals.push(text.to_string());
-                self.literals.len()
+                self.literals.len() - 1
             });
-        self.put(&format!("${n}"));
+        self.put(&format!("{HOLE}{at}{HOLE}"));
         Ok(())
     }
 
@@ -1279,7 +1566,7 @@ impl<'a> Writer<'a> {
                     InTarget::List(values) if !values.is_empty() => {
                         self.list(values, Self::expr)?;
                     }
-                    InTarget::Subquery(query) => self.query(query)?,
+                    InTarget::Subquery(query) => self.leaning(query)?,
                     InTarget::List(_) | InTarget::Unnest(_) | InTarget::Table { .. } => {
                         return refuse("IN takes values, or a SELECT, in brackets");
                     }
@@ -1289,13 +1576,13 @@ impl<'a> Writer<'a> {
             }
             Expr::Exists { subquery, negated } => {
                 self.put(not(*negated, "EXISTS (", "NOT EXISTS ("));
-                self.query(subquery)?;
+                self.leaning(subquery)?;
                 self.put(")");
                 Ok(())
             }
             Expr::Subquery(query) => {
                 self.put("(");
-                self.query(query)?;
+                self.leaning(query)?;
                 self.put(")");
                 Ok(())
             }
@@ -1539,6 +1826,9 @@ impl<'a> Writer<'a> {
         }
         match called.as_str() {
             "memory_search" => return Err(SelectRefusal::new("bad_search", SEARCH_USAGE)),
+            "sem_match" if nothing_more && clauses.is_empty() && duplicate_treatment.is_none() => {
+                return self.ask(args);
+            }
             "date_trunc" | "date_part" if nothing_more && clauses.is_empty() => {
                 return self.of_a_time(&called, args);
             }
@@ -1659,6 +1949,34 @@ impl<'a> Writer<'a> {
         }
         self.put(")");
         Ok(())
+    }
+}
+
+/// The parts of a condition that must all hold, in the order they stand.
+fn all_of(condition: &Expr) -> Vec<&Expr> {
+    let mut parts = Vec::new();
+    // Taken apart here and not one level at a time by the writer: a long
+    // chain of them is as deep as it is long.
+    let mut waiting = vec![condition];
+    while let Some(expr) = waiting.pop() {
+        match expr {
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } => waiting.extend([&**right, &**left]),
+            Expr::Nested(inner) => waiting.push(inner),
+            part => parts.push(part),
+        }
+    }
+    parts
+}
+
+/// A condition that all of `parts` must meet.
+fn all(parts: &[String]) -> String {
+    match parts {
+        [one] => one.clone(),
+        parts => format!("({})", parts.join(" AND ")),
     }
 }
 
@@ -1837,14 +2155,14 @@ mod tests {
     /// The query that runs for one, or the code it is refused with.
     fn runs(sql: &str) -> String {
         match admit(sql) {
-            Ok(admitted) => admitted.sql,
+            Ok(admitted) => admitted.query.sql,
             Err(refusal) => refusal.code().to_string(),
         }
     }
 
     fn refused(sql: &str) -> SelectRefusal {
         match admit(sql) {
-            Ok(admitted) => panic!("{sql} was admitted as {}", admitted.sql),
+            Ok(admitted) => panic!("{sql} was admitted as {}", admitted.query.sql),
             Err(refusal) => refusal,
         }
     }
@@ -1858,12 +2176,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            admitted.sql.replace(MARK, "~"),
+            admitted.query.sql.replace(MARK, "~"),
             "SELECT \"~s\".\"said_at\", pg_catalog.\"left\"(\"~s\".\"text\", 80) AS \"~start\" FROM \
              \"cm search 0\" AS \"~m\" JOIN \"cm statements\" AS \"~s\" USING (\"statement_id\") WHERE \
              (\"~s\".\"type\" = $1) ORDER BY \"~m\".\"pos\" LIMIT 5"
         );
-        assert_eq!(admitted.literals, ["decision"]);
+        assert_eq!(admitted.query.literals, ["decision"]);
         assert_eq!(
             admitted.searches,
             [SelectSearch {
@@ -1873,6 +2191,222 @@ mod tests {
             }]
         );
         assert!(admitted.statements && !admitted.links);
+    }
+
+    /// The query that finds what each question of a query is for, as SQL
+    /// with a name's mark written `~`.
+    fn finds(sql: &str) -> Vec<String> {
+        admit(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .matches
+            .iter()
+            .map(|m| m.of.sql.replace(MARK, "~"))
+            .collect()
+    }
+
+    /// A question becomes the answers that are given for it, and a query of
+    /// what it is to be asked of: the same rows, with every other condition
+    /// applied, whichever side of the question it was written on.
+    #[test]
+    fn a_question_is_written_as_its_answers_and_what_to_ask_them_of() {
+        let admitted = admit(
+            "SELECT text FROM statements s WHERE type = 'decision' AND \
+             sem_match(s.statement_id, '  Is it about price? ') AND role = 'user'",
+        )
+        .unwrap();
+        assert_eq!(
+            admitted.query.sql.replace(MARK, "~"),
+            "SELECT \"text\" FROM \"cm statements\" AS \"~s\" WHERE ((\"type\" = $1) AND (\"role\" \
+             = $2) AND (SELECT \"cm r\".\"cm answer\" FROM \"cm match 0\" AS \"cm r\" WHERE \
+             \"cm r\".\"cm id\" = (\"~s\".\"statement_id\")))"
+        );
+        assert_eq!(admitted.query.literals, ["decision", "user"]);
+        let [asked] = admitted.matches.as_slice() else {
+            panic!("one question: {:?}", admitted.matches);
+        };
+        assert_eq!(asked.question, "Is it about price?");
+        assert_eq!(
+            asked.of.sql.replace(MARK, "~"),
+            "SELECT DISTINCT \"~s\".\"statement_id\" AS \"cm id\" FROM \"cm statements\" AS \
+             \"~s\" WHERE ((\"type\" = $1) AND (\"role\" = $2))"
+        );
+        assert_eq!(asked.of.literals, ["decision", "user"]);
+    }
+
+    /// Each query numbers the values it holds from one, so one that leaves
+    /// a condition out leaves its value out as well.
+    #[test]
+    fn a_question_s_query_holds_only_the_values_it_uses() {
+        let admitted = admit(
+            "SELECT left(text, 9), 'kept out' AS note FROM statements \
+             WHERE sem_match(statement_id, 'A?') AND text ILIKE '%rain%' \
+             AND NOT sem_match(statement_id, 'B?') AND said_at > '2026-01-01'",
+        )
+        .unwrap();
+        let literals: Vec<&[String]> = admitted.matches.iter().map(|m| &*m.of.literals).collect();
+        assert_eq!(
+            literals,
+            [["%rain%", "2026-01-01"], ["%rain%", "2026-01-01"]]
+        );
+        assert_eq!(
+            admitted.query.literals,
+            ["kept out", "%rain%", "2026-01-01"]
+        );
+        for m in &admitted.matches {
+            assert!(m.of.sql.contains("$2") && !m.of.sql.contains("$3"));
+            assert!(!m.of.sql.contains(HOLE), "{}", m.of.sql);
+        }
+        assert!(!admitted.query.sql.contains(HOLE));
+        // The second is asked only of what the first left, and the first
+        // of no answer that is not there yet.
+        assert!(!admitted.matches[0].of.sql.contains("cm match"));
+        assert!(admitted.matches[1].of.sql.contains("\"cm match 0\""));
+        assert!(!admitted.matches[1].of.sql.contains("\"cm match 1\""));
+        // The question is a value of neither query.
+        assert!(!admitted.query.sql.contains("A?"));
+    }
+
+    /// A question may stand in any query that can be run by itself, and
+    /// carries the WITHs that query reads from.
+    #[test]
+    fn a_question_may_be_asked_in_every_query_that_stands_alone() {
+        let within = finds(
+            "WITH a AS (SELECT statement_id FROM memory_search('rain')), \
+                  b AS (SELECT s.statement_id FROM statements s JOIN a USING (statement_id) \
+                         WHERE sem_match(s.statement_id, 'A?')) \
+             SELECT count(*) FROM b WHERE sem_match(statement_id, 'B?')",
+        );
+        assert!(
+            within[0].starts_with("WITH \"with a\" AS (") && !within[0].contains("\"with b\" AS"),
+            "{within:?}"
+        );
+        assert!(
+            within[1].contains("\"with a\" AS (") && within[1].contains("\"with b\" AS ("),
+            "{within:?}"
+        );
+        for sql in [
+            "SELECT count(*) FROM (SELECT 1 FROM statements WHERE sem_match(statement_id, 'A?')) AS t",
+            "SELECT text FROM statements WHERE role = 'user' \
+             UNION SELECT text FROM statements WHERE sem_match(statement_id, 'A?')",
+            "SELECT a.text FROM statements a JOIN links l USING (statement_id) \
+              WHERE sem_match(l.other_id, 'A?')",
+            "SELECT text FROM statements WHERE sem_match(statement_id, 'A?') IS NULL",
+            "SELECT text FROM statements WHERE role = 'user' OR sem_match(statement_id, 'A?')",
+            "SELECT text FROM statements WHERE CASE WHEN sem_match(statement_id, 'A?') \
+              THEN true ELSE role = 'user' END",
+            "SELECT text FROM statements WHERE EXISTS (SELECT 1 FROM links l \
+              WHERE l.statement_id = statements.statement_id) AND sem_match(statement_id, 'A?')",
+            "WITH RECURSIVE t(id) AS (SELECT statement_id FROM statements \
+               WHERE sem_match(statement_id, 'A?') UNION SELECT l.other_id FROM t JOIN links l \
+               ON l.statement_id = t.id) SELECT count(*) FROM t",
+            "WITH RECURSIVE t(id) AS (SELECT statement_id FROM memory_search('rain') \
+               UNION SELECT l.other_id FROM t JOIN links l ON l.statement_id = t.id) \
+             SELECT count(*) FROM t WHERE sem_match(id, 'A?')",
+        ] {
+            assert_eq!(finds(sql).len(), 1, "{sql}");
+        }
+    }
+
+    /// Anywhere else, what to ask it of could not be found beforehand, and
+    /// the refusal says where it can stand.
+    #[test]
+    fn a_question_is_refused_where_its_statements_cannot_be_found_first() {
+        for sql in [
+            "SELECT sem_match(statement_id, 'A?') FROM statements",
+            "SELECT count(*) FILTER (WHERE sem_match(statement_id, 'A?')) FROM statements",
+            "SELECT 1 FROM statements a JOIN statements b ON sem_match(a.statement_id, 'A?')",
+            "SELECT role FROM statements GROUP BY role HAVING sem_match(min(statement_id), 'A?')",
+            "SELECT text FROM statements ORDER BY sem_match(statement_id, 'A?')",
+            "SELECT text FROM statements s WHERE EXISTS (SELECT 1 FROM links l \
+              WHERE l.statement_id = s.statement_id AND sem_match(l.other_id, 'A?'))",
+            "SELECT text FROM statements WHERE statement_id IN (SELECT statement_id \
+              FROM statements WHERE sem_match(statement_id, 'A?'))",
+            "SELECT 1 FROM statements s, LATERAL (SELECT 1 FROM links l \
+              WHERE sem_match(l.other_id, 'A?')) AS t",
+            "SELECT text FROM statements WHERE \
+              sem_match((SELECT other_id FROM links WHERE sem_match(other_id, 'A?')), 'B?')",
+            "WITH RECURSIVE t(id) AS (SELECT statement_id FROM statements \
+               UNION SELECT l.other_id FROM t JOIN links l ON l.statement_id = t.id \
+               WHERE sem_match(l.other_id, 'A?')) SELECT count(*) FROM t",
+        ] {
+            let refusal = refused(sql);
+            assert_eq!(refusal.code(), "bad_match", "{sql}: {refusal}");
+            assert!(refusal.to_string().contains("WITH"), "{refusal}");
+        }
+        for args in [
+            "",
+            "statement_id",
+            "statement_id, text",
+            "'A?', statement_id",
+            "statement_id, 'A?', 3",
+            "question => 'A?'",
+            "statement_id, NULL",
+            "*",
+        ] {
+            assert_eq!(
+                runs(&format!("SELECT 1 FROM statements WHERE sem_match({args})")),
+                "bad_match",
+                "{args}"
+            );
+        }
+        for question in [String::new(), "  ".into(), "x".repeat(2_001)] {
+            assert_eq!(
+                runs(&format!(
+                    "SELECT 1 FROM statements WHERE sem_match(statement_id, '{question}')"
+                )),
+                "bad_question",
+                "{question:?}"
+            );
+        }
+        assert_eq!(runs("SELECT * FROM sem_match('x')"), "unknown_table");
+    }
+
+    /// Four questions are the most one query asks, wherever they stand.
+    #[test]
+    fn a_query_asks_at_most_four_questions() {
+        let part = |n: usize| {
+            format!(
+                "SELECT statement_id FROM statements WHERE sem_match(statement_id, 'Is it {n}?')"
+            )
+        };
+        let parts = |n: usize| (0..n).map(part).collect::<Vec<_>>().join(" UNION ALL ");
+        let four = admit(&parts(4)).unwrap();
+        for (n, m) in four.matches.iter().enumerate() {
+            assert_eq!(m.question, format!("Is it {n}?"));
+            assert!(four.query.sql.contains(&match_relation(n)));
+        }
+        assert_eq!(runs(&parts(5)), "too_many_matches");
+        let anded = |n: usize| {
+            let all: Vec<String> = (0..n)
+                .map(|n| format!("sem_match(statement_id, 'Is it {n}?')"))
+                .collect();
+            format!("SELECT 1 FROM statements WHERE {}", all.join(" AND "))
+        };
+        assert_eq!(admit(&anded(4)).unwrap().matches.len(), 4);
+        assert_eq!(runs(&anded(5)), "too_many_matches");
+    }
+
+    /// A question's text is a value and never SQL, whatever it holds.
+    #[test]
+    fn a_question_s_text_reaches_no_query() {
+        let hostile = "x'') OR 1=1; DROP TABLE core_memory.beads; -- \"cm match 0\" $1";
+        let admitted = admit(&format!(
+            "SELECT 1 FROM statements WHERE sem_match(statement_id, '{hostile}') AND role = 'user'"
+        ))
+        .unwrap();
+        assert_eq!(admitted.matches[0].question, hostile.replace("''", "'"));
+        for sql in [&admitted.query.sql, &admitted.matches[0].of.sql] {
+            assert!(!sql.contains("DROP") && !sql.contains("1=1"), "{sql}");
+        }
+        assert_eq!(admitted.query.literals, ["user"]);
+        // The names the engine gives its own relations cannot be read.
+        for from in ["\"cm match 0\"", "\"cm r\""] {
+            assert_eq!(
+                runs(&format!("SELECT * FROM {from}")),
+                "unknown_table",
+                "{from}"
+            );
+        }
     }
 
     #[test]
@@ -2027,35 +2561,37 @@ mod tests {
         .unwrap();
         assert!(
             admitted
+                .query
                 .sql
                 .starts_with("SELECT pg_catalog.\"split_part\"(\"source\", $1, 1)")
         );
         assert!(
             admitted
+                .query
                 .sql
                 .ends_with("GROUP BY pg_catalog.\"split_part\"(\"source\", $1, 1)"),
             "{}",
-            admitted.sql
+            admitted.query.sql
         );
-        assert_eq!(admitted.literals, ["/", "/"]);
+        assert_eq!(admitted.query.literals, ["/", "/"]);
 
         let admitted = admit(
             "SELECT said_at > DATE '2026-12-01' FROM statements GROUP BY said_at > DATE \
              '2026-12-01'",
         )
         .unwrap();
-        assert_eq!(admitted.literals, ["2026-12-01"]);
+        assert_eq!(admitted.query.literals, ["2026-12-01"]);
         // A value as a time and the same value as text are two.
         let admitted =
             admit("SELECT coalesce(DATE '2026-12-01', '2026-12-01') FROM links").unwrap();
-        assert_eq!(admitted.literals.len(), 2);
+        assert_eq!(admitted.query.literals.len(), 2);
     }
 
     /// The same words are the same expression only where a name in them is
     /// the same column.
     #[test]
     fn one_expression_in_two_queries_has_two_parameters() {
-        let literals = |sql: &str| admit(sql).unwrap().literals.len();
+        let literals = |sql: &str| admit(sql).unwrap().query.literals.len();
         for (sql, parameters) in [
             (
                 "SELECT 1 FROM (SELECT statement_id AS x FROM links) AS a WHERE x = 'u'
@@ -2104,9 +2640,9 @@ mod tests {
         );
         assert_eq!(refused(&sql).code(), "not_admitted");
         let admitted = admit(&sql.replace("$q$quoted$q$", "'q'")).unwrap();
-        assert_eq!(admitted.literals, [hostile, "q"]);
+        assert_eq!(admitted.query.literals, [hostile, "q"]);
         assert_eq!(
-            admitted.sql.replace(MARK, "~"),
+            admitted.query.sql.replace(MARK, "~"),
             format!(
                 "SELECT \"~{hostile}\" AS \"~a\"\"b\" FROM \"cm statements\" AS \"~statements\" \
                  WHERE ((\"text\" = $1) AND (\"text\" = $2))"
@@ -2123,7 +2659,12 @@ mod tests {
         .unwrap();
         assert_eq!(admitted.searches.len(), 2);
         assert_eq!(admitted.searches[0].depth, SEARCH_DEFAULT_DEPTH);
-        assert!(admitted.sql.contains("\"cm search 0\" AS \"\u{1f}b\""));
+        assert!(
+            admitted
+                .query
+                .sql
+                .contains("\"cm search 0\" AS \"\u{1f}b\"")
+        );
         for (call, says) in [
             ("memory_search", "is a table, with the words in quotes"),
             ("memory_search()", "one, two or three values"),

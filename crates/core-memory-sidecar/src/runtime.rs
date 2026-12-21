@@ -201,6 +201,19 @@ pub fn open_question_transport(
     .map(Some)
 }
 
+/// The transport that asks the matcher's questions for `engine`, if it has
+/// a matcher. Nothing is sent here.
+pub fn open_match_transport(
+    loaded: &Loaded,
+    engine: &Engine,
+) -> Result<Option<Box<dyn ModelTransport>>, Stop> {
+    let Some(matcher) = engine.matcher() else {
+        return Ok(None);
+    };
+    let roots = model_roots(loaded)?;
+    open_transport(loaded, &matcher.binding, roots.as_ref()).map(Some)
+}
+
 /// How long a request waits for a store connection before it is told to
 /// retry.
 pub const CHECKOUT_WAIT: Duration = Duration::from_secs(2);

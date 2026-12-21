@@ -102,6 +102,11 @@ impl Server {
     }
 
     fn with(store: &str, http: &str) -> Self {
+        Self::with_more(store, http, "")
+    }
+
+    /// A server whose configuration ends with `more`.
+    fn with_more(store: &str, http: &str, more: &str) -> Self {
         let db = TestDb::create();
         db.connect()
             .batch_execute(
@@ -111,7 +116,7 @@ impl Server {
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("core-memory.toml");
-        std::fs::write(&path, config(&db.url, store, http)).unwrap();
+        std::fs::write(&path, config(&db.url, store, http) + more).unwrap();
         let prepared = prepare(&Loaded::read(&path).unwrap()).unwrap();
         Self {
             rt: tokio::runtime::Builder::new_multi_thread()
@@ -896,6 +901,213 @@ fn a_callers_own_query_is_answered_on_a_recalls_terms() {
     assert_eq!(
         select(READER, "*/*", json!({"sql": deep})).status,
         StatusCode::BAD_REQUEST
+    );
+}
+
+/// A model on a port of its own that says yes of each statement that holds
+/// `because`, while `down` is false, and answers 503 otherwise.
+fn matching_model(down: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::net::SocketAddr {
+    use std::io::{BufRead, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; length];
+            if reader.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let listing: Value =
+                serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let answers: Vec<Value> = listing["statements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| {
+                    let yes = s["text"].as_str().unwrap().contains("because");
+                    json!({"id": s["id"], "answer": if yes { "yes" } else { "no" }})
+                })
+                .collect();
+            let (line, answer) = if down.load(std::sync::atomic::Ordering::SeqCst) {
+                ("503 Unavailable", json!({"error": {"message": "down"}}))
+            } else {
+                let content = json!({"answers": answers}).to_string();
+                (
+                    "200 OK",
+                    json!({
+                        "choices": [{"message": {"role": "assistant", "content": content},
+                                     "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 90, "completion_tokens": 9},
+                    }),
+                )
+            };
+            let answer = answer.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+        }
+    });
+    addr
+}
+
+#[test]
+fn a_question_is_asked_of_statements_on_a_recalls_terms() {
+    // With no model set up, a question is refused, and not as something a
+    // caller could write better or wait for.
+    let plain = Server::new();
+    let none = json!({
+        "question": "Does it give a reason?",
+        "statements": ["00000000-0000-4000-8000-000000000000"],
+    });
+    let reply = plain.call("POST", "/v1/match", Some(READER), Some(none.clone()));
+    assert_eq!(reply.outcome(), (StatusCode::CONFLICT, "no_matcher"));
+    assert!(!reply.headers.contains_key(header::RETRY_AFTER));
+
+    let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let addr = matching_model(down.clone());
+    let s = Server::with_more(
+        "",
+        "",
+        &format!(
+            "\n[matcher]\nbinding = \"asks\"\nmax_statements = 3\n\n[[binding]]\nid = \"asks\"\nprovider = \"openai-compatible\"\nendpoint = \"http://{addr}/v1\"\nmodel = \"m\"\nmax_output_tokens = 200\ntimeout_ms = 5000\n[binding.budget]\nmax_requests_per_day = 50\nmax_tokens_per_day = 1000000\n"
+        ),
+    );
+    let mut ids = Vec::new();
+    for (i, said) in [
+        "We dropped Acme because every order came late.",
+        "The hall is booked.",
+        "Lunch is at noon.",
+        "The lamps are new.",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let reply = s.post(WRITER, event(&i.to_string(), said));
+        assert_eq!(reply.status, StatusCode::OK);
+        ids.push(reply.body["chunk_ids"][0].clone());
+    }
+    let ask = |token: &str, body: Value| s.call("POST", "/v1/match", Some(token), Some(body));
+    let question = |statements: &[Value]| json!({"question": "Does it give a reason?", "statements": statements});
+    // Every statement gets an answer or a reason for none, whether or not
+    // one was read.
+    let reply = ask(READER, question(&ids[..2]));
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(
+        reply.body["statements"],
+        json!([
+            {"statement_id": ids[0], "unread": "not_allowed"},
+            {"statement_id": ids[1], "unread": "not_allowed"}
+        ])
+    );
+    let select = |sql: &str| {
+        s.call(
+            "POST",
+            "/v1/select",
+            Some(READER),
+            Some(json!({"sql": sql})),
+        )
+    };
+    let sql = "SELECT text FROM statements
+                WHERE sem_match(statement_id, 'Does it give a reason?') AND text <> 'The lamps are new.'";
+    // A query's rows would hide that, so it is refused instead.
+    assert_eq!(
+        select(sql).outcome(),
+        (StatusCode::CONFLICT, "match_not_allowed")
+    );
+
+    s.sql(&format!(
+        "SELECT core_memory.grant_destination('acme', '{addr}')"
+    ));
+    let reply = ask(READER, question(&[ids[1].clone(), ids[0].clone()]));
+    assert_eq!(
+        reply.body,
+        json!({
+            "statements": [
+                {"statement_id": ids[1], "answer": "no"},
+                {"statement_id": ids[0], "answer": "yes"}
+            ],
+            "tally": {"statements": 2, "yes": 1, "no": 1, "unsure": 0, "reused": 0, "calls": 1,
+                      "input_tokens": 90, "output_tokens": 9}
+        })
+    );
+    let reply = select(sql);
+    assert_eq!(
+        reply.body["rows"],
+        json!([["We dropped Acme because every order came late."]])
+    );
+    assert_eq!(reply.body["matches"][0]["reused"], 2);
+
+    // A model that is down for the moment is worth asking again.
+    down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let reply =
+        select("SELECT 1 FROM statements WHERE sem_match(statement_id, 'Is it new?') LIMIT 1");
+    assert_eq!(
+        reply.outcome(),
+        (StatusCode::BAD_REQUEST, "too_many_statements")
+    );
+    let reply = select(
+        "SELECT 1 FROM statements WHERE sem_match(statement_id, 'Is it new?') AND text ILIKE '%new%'",
+    );
+    assert_eq!(
+        reply.outcome(),
+        (StatusCode::SERVICE_UNAVAILABLE, "match_unavailable")
+    );
+    assert_eq!(reply.headers[header::RETRY_AFTER], "2");
+
+    for (token, body, outcome) in [
+        (
+            WRITER,
+            question(&ids[..1]),
+            (StatusCode::FORBIDDEN, "recall_not_granted"),
+        ),
+        (
+            READER,
+            json!({"question": "A?", "statements": ids[..1], "scopes": ["elsewhere"]}),
+            (StatusCode::FORBIDDEN, "scope_not_granted"),
+        ),
+        (
+            READER,
+            json!({"question": " ", "statements": ids[..1]}),
+            (StatusCode::BAD_REQUEST, "bad_question"),
+        ),
+        (
+            READER,
+            question(&[]),
+            (StatusCode::BAD_REQUEST, "bad_statements"),
+        ),
+        (
+            READER,
+            question(&ids),
+            (StatusCode::BAD_REQUEST, "too_many_statements"),
+        ),
+        (
+            READER,
+            json!({"question": "A?", "statements": ["x"]}),
+            (StatusCode::BAD_REQUEST, "malformed"),
+        ),
+    ] {
+        let reply = ask(token, body);
+        assert_eq!(reply.outcome(), outcome, "{}", reply.body);
+    }
+    assert_eq!(
+        s.call("POST", "/v1/match", None, Some(none)).status,
+        StatusCode::UNAUTHORIZED
     );
 }
 

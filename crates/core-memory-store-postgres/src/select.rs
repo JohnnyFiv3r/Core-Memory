@@ -13,9 +13,17 @@
 
 use std::error::Error;
 
-use core_memory_contract::{MatchedBy, SELECT_MAX_ROWS, SearchAnswer, SelectAnswer, SelectLeftOut};
-use core_memory_core::admit::{LINKS_RELATION, STATEMENTS_RELATION, search_relation, unmarked};
+use core_memory_contract::{
+    BeadId, MatchReply, MatchedBy, MatchedStatement, SELECT_MAX_ROWS, SearchAnswer, SelectAnswer,
+    SelectLeftOut,
+};
+use core_memory_core::admit::{
+    AdmittedSelect, LINKS_RELATION, MATCH_ANSWER, MATCH_ID, STATEMENTS_RELATION, Written,
+    match_relation, search_relation, unmarked,
+};
+use core_memory_core::store::MatchCandidates;
 use core_memory_core::{SelectError, SelectQuery, SelectRefusal, StoreError};
+use postgres::Transaction;
 use postgres::error::{DbError, SqlState};
 use postgres::types::{Format, IsNull, ToSql, Type, private::BytesMut, to_sql_checked};
 use uuid::Uuid;
@@ -179,91 +187,222 @@ fn by_name(by: MatchedBy) -> &'static str {
     }
 }
 
-impl PostgresStore {
-    pub(crate) fn read_select(
-        &mut self,
-        query: &SelectQuery,
-        found: &[SearchAnswer],
-    ) -> Result<SelectAnswer, SelectError> {
-        let limits = self.search_limits();
-        let admitted = &query.admitted;
-        if found.len() != admitted.searches.len() {
-            return Err(StoreError::Backend(
-                "a query was given the matches of another one's searches".into(),
-            )
-            .into());
+/// What a model answered to one question, for the statements it is about.
+struct Answers {
+    statements: Vec<Uuid>,
+    said: Vec<Option<bool>>,
+}
+
+/// The answers to a question, from two parameters of one length, the first
+/// of them numbered `first`. A statement a model could not say of, or did
+/// not read, has neither true nor false.
+fn answer_rows(first: usize) -> String {
+    format!(
+        "SELECT m.id AS {MATCH_ID}, m.said AS {MATCH_ANSWER}
+           FROM ROWS FROM (pg_catalog.unnest(${}::uuid[]), pg_catalog.unnest(${}::bool[]))
+                AS m (id, said)",
+        first,
+        first + 1
+    )
+}
+
+/// What a query reads, as the values that are sent with it.
+struct Reads {
+    scopes: Option<Vec<String>>,
+    searched: Vec<Columns>,
+    answered: Vec<Answers>,
+}
+
+impl Reads {
+    fn of(query: &SelectQuery, found: &[SearchAnswer], matched: &[Vec<MatchedStatement>]) -> Self {
+        Self {
+            scopes: named(&query.scopes),
+            searched: found
+                .iter()
+                .map(|answer| Columns {
+                    beads: answer.hits.iter().map(|hit| hit.bead_id.0).collect(),
+                    ranks: answer.hits.iter().map(|hit| hit.rank).collect(),
+                    by: answer.hits.iter().map(|hit| by_name(hit.by)).collect(),
+                    distances: answer.hits.iter().map(|hit| hit.distance).collect(),
+                })
+                .collect(),
+            answered: matched
+                .iter()
+                .map(|answers| Answers {
+                    statements: answers.iter().map(|a| a.statement_id.0).collect(),
+                    said: answers
+                        .iter()
+                        .map(|a| match a.answer {
+                            Some(MatchReply::Yes) => Some(true),
+                            Some(MatchReply::No) => Some(false),
+                            Some(MatchReply::Unsure) | None => None,
+                        })
+                        .collect(),
+                })
+                .collect(),
         }
+    }
 
-        let literals: Vec<Quoted<'_>> = admitted.literals.iter().map(|v| Quoted(v)).collect();
-        let scopes = named(&query.scopes);
-        let searched: Vec<Columns> = found
-            .iter()
-            .map(|answer| Columns {
-                beads: answer.hits.iter().map(|hit| hit.bead_id.0).collect(),
-                ranks: answer.hits.iter().map(|hit| hit.rank).collect(),
-                by: answer.hits.iter().map(|hit| by_name(hit.by)).collect(),
-                distances: answer.hits.iter().map(|hit| hit.distance).collect(),
-            })
-            .collect();
-
-        // The caller's values come first, as the query numbers them.
-        let mut params: Vec<&(dyn ToSql + Sync)> = Vec::new();
-        params.extend(literals.iter().map(|v| v as &(dyn ToSql + Sync)));
+    /// The `WITH` that defines every relation a query may name, with a
+    /// space after it. `params` holds the query's own values, which come
+    /// first as it numbers them, and is given those the relations read.
+    fn relations<'p>(
+        &'p self,
+        admitted: &AdmittedSelect,
+        params: &mut Vec<&'p (dyn ToSql + Sync)>,
+    ) -> String {
         let mut relations: Vec<String> = Vec::new();
+        let mut define = |name: &str, rows: String| {
+            relations.push(format!("{name} AS NOT MATERIALIZED ({rows})"));
+        };
         if admitted.statements || admitted.links {
-            params.push(&scopes);
+            params.push(&self.scopes);
             let at = params.len();
             if admitted.statements {
-                relations.push(format!(
-                    "{STATEMENTS_RELATION} AS NOT MATERIALIZED ({})",
-                    statements(at)
-                ));
+                define(STATEMENTS_RELATION, statements(at));
             }
             if admitted.links {
-                relations.push(format!(
-                    "{LINKS_RELATION} AS NOT MATERIALIZED ({})",
-                    links(at)
-                ));
+                define(LINKS_RELATION, links(at));
             }
         }
-        for (n, columns) in searched.iter().enumerate() {
-            let first = params.len() + 1;
+        for (n, columns) in self.searched.iter().enumerate() {
+            define(&search_relation(n), search_rows(params.len() + 1));
             params.extend([
                 &columns.beads as &(dyn ToSql + Sync),
                 &columns.ranks,
                 &columns.by,
                 &columns.distances,
             ]);
-            relations.push(format!(
-                "{} AS NOT MATERIALIZED ({})",
-                search_relation(n),
-                search_rows(first)
-            ));
         }
-        let with = if relations.is_empty() {
+        for (n, answers) in self.answered.iter().enumerate() {
+            define(&match_relation(n), answer_rows(params.len() + 1));
+            params.extend([&answers.statements as &(dyn ToSql + Sync), &answers.said]);
+        }
+        if relations.is_empty() {
             String::new()
         } else {
             format!("WITH {} ", relations.join(", "))
+        }
+    }
+}
+
+/// The values a caller quoted in a query, as they are sent with it.
+fn quoted(written: &Written) -> Vec<Quoted<'_>> {
+    written.literals.iter().map(|v| Quoted(v)).collect()
+}
+
+/// Sets what a caller's query runs under, and the time it may take.
+fn under_limits(tx: &mut Transaction<'_>, search_ms: u128) -> Result<(), StoreError> {
+    tx.batch_execute(
+        // Times are given in UTC, and a day is a day of UTC. Rows are read
+        // in the order the query gives them, which a plan split between
+        // processes would not keep through what is put around it.
+        "SELECT pg_catalog.set_config('TimeZone', 'UTC', true),
+                pg_catalog.set_config('IntervalStyle', 'postgres', true),
+                pg_catalog.set_config('max_parallel_workers_per_gather', '0', true)",
+    )
+    .map_err(backend)?;
+    limit_statements(tx, search_ms)
+}
+
+impl PostgresStore {
+    /// The statements a query's next question is for: the first `most` of
+    /// them by ID, and how many there are.
+    pub(crate) fn read_candidates(
+        &mut self,
+        query: &SelectQuery,
+        found: &[SearchAnswer],
+        matched: &[Vec<MatchedStatement>],
+        most: u32,
+    ) -> Result<MatchCandidates, SelectError> {
+        let limits = self.search_limits();
+        let admitted = &query.admitted;
+        let Some(asked) = admitted.matches.get(matched.len()) else {
+            return Err(another_querys("answers"));
         };
+        if found.len() != admitted.searches.len() {
+            return Err(another_querys("searches"));
+        }
+        let Written { sql, literals } = &asked.of;
+        let values = quoted(&asked.of);
+        let reads = Reads::of(query, found, matched);
+        let mut params: Vec<&(dyn ToSql + Sync)> =
+            values.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
+        let with = reads.relations(admitted, &mut params);
 
         let mut tx = read_transaction(self.client()?)?;
-        tx.batch_execute(
-            // Times are given in UTC, and a day is a day of UTC. Rows are
-            // read in the order the query gives them, which a plan split
-            // between processes would not keep through what is put around
-            // it below.
-            "SELECT pg_catalog.set_config('TimeZone', 'UTC', true),
-                    pg_catalog.set_config('IntervalStyle', 'postgres', true),
-                    pg_catalog.set_config('max_parallel_workers_per_gather', '0', true)",
-        )
-        .map_err(backend)?;
-        limit_statements(&mut tx, limits.search_ms)?;
+        under_limits(&mut tx, limits.search_ms)?;
+        let given = tx
+            .prepare(&format!("{with}SELECT * FROM ({sql}) AS q"))
+            .map_err(|e| refused(e, literals))?;
+        if given
+            .columns()
+            .iter()
+            .any(|column| *column.type_() != Type::UUID)
+        {
+            return Err(SelectRefusal::new(
+                "bad_match",
+                "the first value of sem_match is a statement's ID, as in \
+                 sem_match(s.statement_id, 'question'): the model is shown the statement as it \
+                 is stored",
+            )
+            .into());
+        }
+        let most = i64::from(most);
+        params.push(&most);
+        let rows = tx
+            .query(
+                &format!(
+                    "{with}SELECT q.{MATCH_ID}, pg_catalog.count(*) OVER ()
+                       FROM ({sql}) AS q
+                      WHERE q.{MATCH_ID} IS NOT NULL
+                      ORDER BY 1 LIMIT ${}::int8",
+                    params.len()
+                ),
+                &params,
+            )
+            .map_err(|e| refused(e, literals))?;
+        tx.commit().map_err(backend)?;
+        Ok(MatchCandidates {
+            statements: rows.iter().map(|row| BeadId(row.get(0))).collect(),
+            total: rows
+                .first()
+                .map_or(0, |row| u64::try_from(row.get::<_, i64>(1)).unwrap_or(0)),
+        })
+    }
+
+    pub(crate) fn read_select(
+        &mut self,
+        query: &SelectQuery,
+        found: &[SearchAnswer],
+        matched: &[Vec<MatchedStatement>],
+    ) -> Result<SelectAnswer, SelectError> {
+        let limits = self.search_limits();
+        let admitted = &query.admitted;
+        if found.len() != admitted.searches.len() {
+            return Err(another_querys("searches"));
+        }
+        if matched.len() != admitted.matches.len() {
+            return Err(another_querys("answers"));
+        }
+        let Written {
+            sql: asked_for,
+            literals,
+        } = &admitted.query;
+        let values = quoted(&admitted.query);
+        let reads = Reads::of(query, found, matched);
+        let mut params: Vec<&(dyn ToSql + Sync)> =
+            values.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
+        let with = reads.relations(admitted, &mut params);
+
+        let mut tx = read_transaction(self.client()?)?;
+        under_limits(&mut tx, limits.search_ms)?;
 
         // What the query gives is asked first, by its names alone. It stands
         // in a FROM, as it may start with a WITH of its own.
         let asked = tx
-            .prepare(&format!("{with}SELECT * FROM ({}) AS q", admitted.sql))
-            .map_err(|e| refused(e, &admitted.literals))?;
+            .prepare(&format!("{with}SELECT * FROM ({asked_for}) AS q"))
+            .map_err(|e| refused(e, literals))?;
         let columns: Vec<String> = asked
             .columns()
             .iter()
@@ -293,13 +432,10 @@ impl PostgresStore {
                             pg_catalog.sum(r.takes) OVER (ROWS UNBOUNDED PRECEDING) AS upto
                        FROM (SELECT a.line, pg_catalog.char_length(a.line)::int8 AS takes
                                FROM (SELECT pg_catalog.json_build_array({listed})::text AS line
-                                       FROM ({}) AS q ({listed})
-                                      LIMIT ${rows_at}::int8) AS a) AS r) AS m",
-            admitted.sql
+                                       FROM ({asked_for}) AS q ({listed})
+                                      LIMIT ${rows_at}::int8) AS a) AS r) AS m"
         );
-        let rows = tx
-            .query(&sql, &params)
-            .map_err(|e| refused(e, &admitted.literals))?;
+        let rows = tx.query(&sql, &params).map_err(|e| refused(e, literals))?;
         tx.commit().map_err(backend)?;
 
         let most_rows = SELECT_MAX_ROWS as usize;
@@ -341,8 +477,14 @@ impl PostgresStore {
             rows: given,
             left_out,
             searches: Vec::new(),
+            matches: Vec::new(),
         })
     }
+}
+
+/// A query was given what belongs to another: a mistake of the engine's.
+fn another_querys(what: &str) -> SelectError {
+    StoreError::Backend(format!("a query was given the {what} of another one")).into()
 }
 
 /// Most columns one query may give: PostgreSQL makes a row's array of no

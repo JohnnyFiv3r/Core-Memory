@@ -28,13 +28,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use core_memory_contract::schema::Contract;
 use core_memory_contract::{
-    AdmissionOutcome, BusyCause, FieldError, RecallRequest, RefusalReason, SearchRequest,
-    SelectRequest, Sha256Digest, SourceEvent,
+    AdmissionOutcome, BusyCause, FieldError, MatchRequest, RecallRequest, RefusalReason,
+    SearchRequest, SelectRequest, Sha256Digest, SourceEvent,
 };
 use core_memory_core::store::Store;
 use core_memory_core::{
-    AnswerForm, EmbedTransport, Engine, EngineError, RecallQuery, ScopeGrants, SearchQuery,
-    SelectError, SelectQuery, SelectRefusal, StoreError,
+    AnswerForm, EmbedTransport, Engine, EngineError, MatchQuery, ModelTransport, RecallQuery,
+    ScopeGrants, SearchQuery, SelectError, SelectQuery, SelectRefusal, StoreError,
 };
 use core_memory_store_postgres::{CheckoutError, PostgresPool, SCHEMA_VERSION};
 use schemars::JsonSchema;
@@ -48,7 +48,9 @@ use crate::config::{HttpConfig, Loaded, grants_from};
 use crate::openapi;
 use crate::reading::Reader;
 use crate::report::{self, Stop};
-use crate::runtime::{CHECKOUT_WAIT, build_engine, open_pool, open_question_transport};
+use crate::runtime::{
+    CHECKOUT_WAIT, build_engine, open_match_transport, open_pool, open_question_transport,
+};
 
 /// A configured caller.
 #[derive(Debug)]
@@ -73,6 +75,8 @@ pub struct AppState {
     pool: PostgresPool,
     /// Embeds recall queries, if the engine has an embedder.
     ask: Option<Box<dyn EmbedTransport>>,
+    /// Asks a caller's questions of statements, if the engine has a matcher.
+    matcher: Option<Box<dyn ModelTransport>>,
     tokens: Vec<Token>,
     max_batch: usize,
     max_body_bytes: usize,
@@ -283,6 +287,7 @@ pub fn prepare(loaded: &Loaded) -> Result<Prepared, Stop> {
     }
     let reader = Reader::open(loaded, Arc::clone(&engine))?;
     let ask = open_question_transport(loaded, &engine)?;
+    let matcher = open_match_transport(loaded, &engine)?;
     let tokens = http
         .tokens
         .iter()
@@ -297,6 +302,7 @@ pub fn prepare(loaded: &Loaded) -> Result<Prepared, Stop> {
         engine,
         pool,
         ask,
+        matcher,
         tokens,
         max_batch: http.max_batch_events,
         max_body_bytes: http.max_body_bytes,
@@ -321,6 +327,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/recall", post(post_recall))
         .route("/v1/search", post(post_search))
         .route("/v1/select", post(post_select))
+        .route("/v1/match", post(post_match))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             authenticate,
@@ -841,15 +848,39 @@ async fn asked<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// Why a request to recall, to search or to select is not answered.
-fn refused(refusal: impl Into<SelectRefusal>) -> Response {
+/// Why a request to recall, to search, to select or to match is not
+/// answered. One whose request is not at fault is logged by its code: it is
+/// for whoever runs the engine to know of.
+fn refused(state: &AppState, refusal: impl Into<SelectRefusal>) -> Response {
     let refusal = refusal.into();
     let status = if refusal.is_forbidden() {
         StatusCode::FORBIDDEN
+    } else if refusal.is_passing() {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else if refusal.is_standing() {
+        // Not the request's fault, and nothing a wait of seconds mends.
+        StatusCode::CONFLICT
     } else {
         StatusCode::BAD_REQUEST
     };
-    error(status, refusal.code(), refusal.to_string())
+    if refusal.is_passing() || refusal.is_standing() {
+        report::log(serde_json::json!({"not_answered": refusal.code()}));
+    }
+    let mut response = error(status, refusal.code(), refusal.to_string());
+    if refusal.is_passing() {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, retry_after(state.busy_retry_after_ms));
+    }
+    response
+}
+
+/// Logs what went wrong with calls to the matcher that an answer was given
+/// without, by code.
+fn log_problems(problems: &[&'static str]) {
+    if !problems.is_empty() {
+        report::log(serde_json::json!({"matcher": {"problems": problems}}));
+    }
 }
 
 /// Answers with one read of the store, sent as `send` writes it. The answer
@@ -918,7 +949,7 @@ async fn post_recall(State(state): State<Arc<AppState>>, request: Request) -> Re
     };
     let query = match RecallQuery::from_request(&asked, &may) {
         Ok(query) => query,
-        Err(refusal) => return refused(refusal),
+        Err(refusal) => return refused(&state, refusal),
     };
     answered(
         state,
@@ -949,7 +980,7 @@ async fn post_search(State(state): State<Arc<AppState>>, request: Request) -> Re
     };
     let query = match SearchQuery::from_request(&asked, &may) {
         Ok(query) => query,
-        Err(refusal) => return refused(refusal),
+        Err(refusal) => return refused(&state, refusal),
     };
     answered(
         state,
@@ -972,34 +1003,65 @@ async fn post_select(State(state): State<Arc<AppState>>, request: Request) -> Re
     };
     let query = match SelectQuery::from_request(&asked, &may) {
         Ok(query) => query,
-        Err(refusal) if refusal.is_passing() => {
-            report::log(serde_json::json!({"not_selected": refusal.code()}));
-            let mut response = error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                refusal.code(),
-                refusal.to_string(),
-            );
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, retry_after(state.busy_retry_after_ms));
-            return response;
-        }
-        Err(refusal) => return refused(refusal),
+        Err(refusal) => return refused(&state, refusal),
     };
+    let sending = Arc::clone(&state);
     answered(
         state,
-        move |st, store| match st.engine.select(store, st.ask.as_deref(), &query) {
-            Ok(answer) => Ok(form.fit_rows(answer, query.max_chars)),
-            Err(SelectError::Refused(refusal)) => Ok(Err(refusal)),
-            Err(SelectError::Store(e)) => Err(e),
+        move |st, store| {
+            let (ask, matcher) = (st.ask.as_deref(), st.matcher.as_deref());
+            match st.engine.select(store, ask, matcher, &query) {
+                Ok(selected) => {
+                    log_problems(&selected.problems);
+                    Ok(form.fit_rows(selected.answer, query.max_chars))
+                }
+                Err(SelectError::Refused(refusal)) => Ok(Err(refusal)),
+                Err(SelectError::Store(e)) => Err(e),
+            }
         },
         move |answer| match (answer, form) {
-            (Err(refusal), _) => refused(refusal),
+            (Err(refusal), _) => refused(&sending, refusal),
             (Ok(answer), AnswerForm::Json) => axum::Json(answer).into_response(),
             (Ok(answer), AnswerForm::Text) => match form.write_rows(&answer) {
                 Ok(text) => (text + "\n").into_response(),
                 Err(e) => internal(e),
             },
+        },
+    )
+    .await
+}
+
+/// Answers `POST /v1/match`: a yes-or-no question of statements the caller
+/// names, for a caller that finds them itself. Neither the question nor the
+/// answers are logged.
+async fn post_match(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let expected = "expected {\"question\": \"...\", \"statements\": [\"ID\", ...]} and, if \
+                    wanted, scopes, and nothing else";
+    let (asked, may) = match asked::<MatchRequest>(&state, request, expected).await {
+        Ok(asked) => asked,
+        Err(response) => return *response,
+    };
+    let query = match MatchQuery::from_request(&asked, &may) {
+        Ok(query) => query,
+        Err(refusal) => return refused(&state, refusal),
+    };
+    let sending = Arc::clone(&state);
+    answered(
+        state,
+        move |st, store| match st
+            .engine
+            .match_statements(store, st.matcher.as_deref(), &query)
+        {
+            Ok(matched) => {
+                log_problems(&matched.problems);
+                Ok(Ok(matched.answer))
+            }
+            Err(SelectError::Refused(refusal)) => Ok(Err(refusal)),
+            Err(SelectError::Store(e)) => Err(e),
+        },
+        move |answer| match answer {
+            Ok(answer) => axum::Json(answer).into_response(),
+            Err(refusal) => refused(&sending, refusal),
         },
     )
     .await

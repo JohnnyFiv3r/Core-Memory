@@ -259,6 +259,80 @@ fn select_runs_a_query_of_the_callers_own() {
     }
 }
 
+/// A question in a query is asked of a configured model, once the scope
+/// allows it, and a query that asks none needs neither its key nor a model.
+#[test]
+fn select_asks_a_model_a_question_of_statements() {
+    let model = StandIn::start();
+    let q = Quickstart::ready();
+    q.ok(&["ingest", "--input", "events.jsonl"]);
+    let sql = "SELECT s.source FROM statements AS s
+                WHERE s.kind = 'chunk' AND sem_match(s.statement_id, 'Is it about renewing?')";
+    let refused = |problem: &str| {
+        let output = q.run(&["select", sql]);
+        assert_eq!(output.status.code(), Some(1));
+        let said = stderr(&output);
+        assert!(said.contains(problem), "{said}");
+        said
+    };
+    refused("no model is set up");
+
+    let binding = |key: &str| {
+        format!(
+            "\n[matcher]\nbinding = \"local\"\n{}{key}[binding.budget]\nmax_requests_per_day = 50\nmax_tokens_per_day = 1000000\n",
+            model.binding()
+        )
+    };
+    let config = q.dir.path().join("core-memory.toml");
+    let plain = std::fs::read_to_string(&config).unwrap();
+    q.configure(&binding("api_key_env = \"CORE_MEMORY_TEST_NO_SUCH_KEY\"\n"));
+    refused("CORE_MEMORY_TEST_NO_SUCH_KEY");
+    q.ok(&["select", "SELECT count(*) FROM statements"]);
+    std::fs::write(&config, plain).unwrap();
+
+    q.configure(&binding(""));
+    let checked = q.ok(&["check"]);
+    let matcher = &checked
+        .iter()
+        .find(|line| line["matcher"].is_object())
+        .unwrap()["matcher"];
+    assert_eq!(
+        (&matcher["binding"], &matcher["max_statements"]),
+        (&json!("local"), &json!(200))
+    );
+    assert_eq!(matcher["destination"], model.addr.to_string());
+    refused("do not allow the matcher's model");
+    assert!(model.requests().is_empty(), "nothing was sent");
+
+    q.ok(&["scope", "allow", "acme", "--binding", "local"]);
+    let output = q.run(&["select", sql]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let answer = &lines(&output)[0];
+    assert_eq!(answer["rows"], json!([["salesforce/prod"]]));
+    let tally = &answer["matches"][0];
+    assert_eq!((&tally["yes"], &tally["calls"]), (&json!(1), &json!(1)));
+    assert_eq!(tally["input_tokens"], 400);
+    // What is logged is counts: not the question, and not a row.
+    let logged = stderr(&output);
+    assert!(logged.contains("\"matches\""), "{logged}");
+    assert!(
+        !logged.contains("renewing") && !logged.contains("salesforce"),
+        "{logged}"
+    );
+
+    let output = q.run(&["select", "--text", sql]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    let statements = tally["statements"].as_u64().unwrap();
+    assert!(
+        text.contains(&format!(
+            "\nMatch 1: asked of {statements} statements: 1 yes, {} no.\n",
+            statements - 1
+        )),
+        "{text}"
+    );
+    assert_eq!(model.requests().len(), 1, "asked again, it costs nothing");
+}
+
 #[test]
 fn recall_prints_the_text_that_holds_the_words() {
     let q = Quickstart::ready();
@@ -1391,6 +1465,31 @@ fn embeddings(inputs: &[Value]) -> Value {
     })
 }
 
+/// What the stand-in says as a matcher: yes of a statement that speaks of
+/// a renewal, and no of every other.
+fn matching(listing: &Value) -> Value {
+    let answers: Vec<Value> = listing["statements"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            let yes = s["text"].as_str().is_some_and(|t| t.contains("renewal"));
+            json!({"id": s["id"], "answer": if yes { "yes" } else { "no" }})
+        })
+        .collect();
+    json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": json!({"answers": answers}).to_string(),
+                "refusal": null,
+            },
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 400, "completion_tokens": 30},
+    })
+}
+
 fn completion(request: &Value) -> Value {
     if let Some(inputs) = request["input"].as_array() {
         return embeddings(inputs);
@@ -1406,6 +1505,9 @@ fn completion(request: &Value) -> Value {
             .unwrap_or_default(),
     )
     .unwrap_or(Value::Null);
+    if listing["question"].is_string() {
+        return matching(&listing);
+    }
     if listing["new"].is_array() {
         // A check is asked whether each memory still stands, in
         // instructions of its own, and answers in a shape of its own.

@@ -19,6 +19,7 @@ use crate::facets::chunk_facets;
 use crate::ident::is_identifier;
 use crate::judge::JudgeConfig;
 use crate::judging::CompiledJudge;
+use crate::matcher::{CompiledMatcher, MatcherConfig};
 use crate::model::BindingConfig;
 use crate::profile::{CompiledChunker, CompiledProfile, ProfileRegistry, SourceProfile};
 use crate::read::ReaderConfig;
@@ -58,6 +59,10 @@ pub struct EngineConfig {
     /// embedded and recall searches the words.
     #[serde(default)]
     pub embedder: Option<EmbedderConfig>,
+    /// Has a model answer a caller's yes-or-no question of statements.
+    /// Without it such a question is refused.
+    #[serde(default)]
+    pub matcher: Option<MatcherConfig>,
     /// The models the engine may call.
     #[serde(default, rename = "binding")]
     pub bindings: Vec<BindingConfig>,
@@ -116,6 +121,7 @@ pub struct Engine {
     pub(crate) tool_reader: Option<CompiledToolReader>,
     pub(crate) judge: Option<CompiledJudge>,
     pub(crate) embedder: Option<CompiledEmbedder>,
+    pub(crate) matcher: Option<CompiledMatcher>,
     pub(crate) clock: Arc<dyn Clock>,
 }
 
@@ -183,6 +189,10 @@ impl Engine {
             .embedder
             .map(|settings| CompiledEmbedder::compile(settings, &config.bindings))
             .transpose()?;
+        let matcher = config
+            .matcher
+            .map(|settings| CompiledMatcher::compile(settings, &config.bindings))
+            .transpose()?;
         Ok(Self {
             registry,
             vocab,
@@ -191,6 +201,7 @@ impl Engine {
             tool_reader,
             judge,
             embedder,
+            matcher,
             clock,
         })
     }

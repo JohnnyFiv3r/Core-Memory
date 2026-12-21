@@ -19,7 +19,7 @@ use core_memory_contract::{
 use core_memory_core::store::{Change, Nomination, Purpose, ScopeState, Store};
 use core_memory_core::{
     AnswerForm, Clock, Engine, EngineConfig, EngineError, RecallQuery, ScopeGrants, Search,
-    SearchQuery, SelectError, SelectQuery, StoreError, SystemClock,
+    SearchQuery, SelectError, SelectQuery, Selected, StoreError, SystemClock,
 };
 use core_memory_sidecar::call;
 use core_memory_sidecar::config::Loaded;
@@ -28,7 +28,7 @@ use core_memory_sidecar::pair::{self, Standing};
 use core_memory_sidecar::reading::{self, Reader};
 use core_memory_sidecar::report::{self, Stop};
 use core_memory_sidecar::runtime::{
-    Runtime, build_engine, check_binding, check_embed_binding, model_roots,
+    Runtime, build_engine, check_binding, check_embed_binding, model_roots, open_match_transport,
     open_question_transport, open_store, open_transport,
 };
 use core_memory_sidecar::{openapi, server};
@@ -300,8 +300,9 @@ enum Command {
     },
     /// Run a SELECT of your own over the stored statements, how a judge
     /// related them, and what a search finds: for lists, counts and spans
-    /// of time that a recall's words cannot ask. It can change nothing.
-    /// `--help` says what the tables hold, with queries that work.
+    /// of time that a recall's words cannot ask. It can change nothing that
+    /// is stored. With a [matcher] it can also have a model say which
+    /// statements answer a question. `--help` says what the tables hold, with queries that work.
     #[command(after_long_help = core_memory_core::SELECT_GUIDE)]
     Select {
         /// The query, or `-` to read it from standard input.
@@ -1585,10 +1586,12 @@ fn export(
     Ok(ExitCode::SUCCESS)
 }
 
-/// What a command that reads the store by a query runs with: the engine,
+/// What a command that reads the store by a query runs with: its
+/// configuration, the engine,
 /// the way to its embedder if the query is to be searched by meaning, and
 /// the store, checked, with every scope the request names enrolled.
 type Reading = (
+    Loaded,
     core_memory_core::Engine,
     Option<Box<dyn core_memory_core::EmbedTransport>>,
     core_memory_store_postgres::PostgresStore,
@@ -1624,7 +1627,7 @@ fn reading(
             }
         }
     }
-    Ok((engine, ask, store))
+    Ok((loaded, engine, ask, store))
 }
 
 fn search_ids(config_path: &Path, request: SearchRequest) -> Result<ExitCode, Stop> {
@@ -1632,7 +1635,7 @@ fn search_ids(config_path: &Path, request: SearchRequest) -> Result<ExitCode, St
     // narrows it is what it is asked.
     let query = SearchQuery::from_request(&request, &ScopeGrants::All)
         .map_err(|refusal| Stop::Failed(refusal.to_string()))?;
-    let (engine, ask, mut store) = reading(config_path, query.search, &request.scopes)?;
+    let (_, engine, ask, mut store) = reading(config_path, query.search, &request.scopes)?;
     let answer = engine.search(&mut store, ask.as_deref(), query)?;
     let line = serde_json::to_string(&answer).map_err(|e| e.to_string())?;
     report::print(line)?;
@@ -1650,7 +1653,7 @@ fn recall(config_path: &Path, form: AnswerForm, request: RecallRequest) -> Resul
     // scope: what narrows it is what it is asked.
     let query = RecallQuery::from_request(&request, &ScopeGrants::All)
         .map_err(|refusal| Stop::Failed(refusal.to_string()))?;
-    let (engine, ask, mut store) = reading(config_path, query.search, &request.scopes)?;
+    let (_, engine, ask, mut store) = reading(config_path, query.search, &request.scopes)?;
     let answer = engine.recall(&mut store, ask.as_deref(), query)?;
     let answer = form.fit(answer, request.max_chars);
     report::print(form.write(&answer).map_err(|e| e.to_string())?)?;
@@ -1689,9 +1692,15 @@ fn select(
     } else {
         query.search
     };
-    let (engine, ask, mut store) = reading(config_path, search, &request.scopes)?;
-    let answer = engine
-        .select(&mut store, ask.as_deref(), &query)
+    let (loaded, engine, ask, mut store) = reading(config_path, search, &request.scopes)?;
+    // Nor does one that asks no question need the matcher's key.
+    let matcher = if query.admitted.matches.is_empty() {
+        None
+    } else {
+        open_match_transport(&loaded, &engine)?
+    };
+    let Selected { answer, problems } = engine
+        .select(&mut store, ask.as_deref(), matcher.as_deref(), &query)
         .map_err(|e| match e {
             SelectError::Refused(refusal) => Stop::Failed(refusal.to_string()),
             SelectError::Store(e) => e.into(),
@@ -1704,6 +1713,8 @@ fn select(
     report::log(json!({"selected": {
         "rows": answer.rows.len(),
         "searches": answer.searches.len(),
+        "matches": answer.matches,
+        "problems": problems,
         "left_out": answer.left_out,
     }}));
     Ok(ExitCode::SUCCESS)
@@ -2011,6 +2022,15 @@ fn check(config_path: &Path) -> Result<ExitCode, Stop> {
             "destination": embedder.destination,
             "dimensions": embedder.settings.dimensions,
             "revision": embedder.embedder_ref.binding_rev,
+        }}))?;
+    }
+    if let Some(matcher) = engine.matcher() {
+        report::print(json!({"matcher": {
+            "binding": matcher.binding.id,
+            "model": matcher.binding.model,
+            "destination": matcher.destination,
+            "max_statements": matcher.settings.max_statements,
+            "revision": matcher.reader_ref.binding_rev,
         }}))?;
     }
     for p in engine.registry().iter() {

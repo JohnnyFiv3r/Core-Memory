@@ -7,8 +7,8 @@ use schemars::generate::SchemaSettings;
 use serde_json::{Value, json};
 
 use core_memory_contract::{
-    AdmissionOutcome, RecallAnswer, RecallRequest, SearchAnswer, SearchRequest, SelectAnswer,
-    SelectRequest, SourceEvent,
+    AdmissionOutcome, MatchAnswer, MatchRequest, RecallAnswer, RecallRequest, SearchAnswer,
+    SearchRequest, SelectAnswer, SelectRequest, SourceEvent,
 };
 use core_memory_core::SELECT_GUIDE;
 
@@ -33,6 +33,8 @@ pub fn document() -> Value {
     let search_answer = generator.subschema_for::<SearchAnswer>();
     let select_request = generator.subschema_for::<SelectRequest>();
     let select_answer = generator.subschema_for::<SelectAnswer>();
+    let match_request = generator.subschema_for::<MatchRequest>();
+    let match_answer = generator.subschema_for::<MatchAnswer>();
     let schemas = generator.take_definitions(true);
 
     let json_body = |schema: &schemars::Schema| json!({"application/json": {"schema": schema}});
@@ -171,18 +173,42 @@ pub fn document() -> Value {
                 "post": {
                     "operationId": "select",
                     "summary": "The rows of one SELECT of the caller's own over the stored statements, how they relate and what a search finds",
-                    "description": format!("For what a recall's words cannot ask: lists, counts, spans of time, joins. The query reads the scopes the token may recall from, or those of them the request names, and nothing else; it can change nothing. It is read here and written again before it runs, so a table, a function or a clause that is not known is refused, with what to write instead. Text comes verbatim. At most 1,000 rows are given, and rows are left out from the end until the answer, as it is sent, takes at most `max_chars` characters, 20,000 unless the request says otherwise; `left_out` counts them. The answer is JSON unless the request's `Accept` names `text/plain` first. Each `memory_search` is made as `/v1/search` makes one, and sends its words to an embedder on the same terms.\n\n```\n{SELECT_GUIDE}\n```"),
+                    "description": format!("For what a recall's words cannot ask: lists, counts, spans of time, joins. The query reads the scopes the token may recall from, or those of them the request names, and nothing else; it can change nothing of what is stored. It is read here and written again before it runs, so a table, a function or a clause that is not known is refused, with what to write instead. Text comes verbatim. At most 1,000 rows are given, and rows are left out from the end until the answer, as it is sent, takes at most `max_chars` characters, 20,000 unless the request says otherwise; `left_out` counts them. The answer is JSON unless the request's `Accept` names `text/plain` first. Each `memory_search` is made as `/v1/search` makes one, and sends its words to an embedder on the same terms. Each `sem_match` is asked as `/v1/match` asks a question, of the statements the rest of its `WHERE` leaves.\n\n```\n{SELECT_GUIDE}\n```"),
                     "security": [{"bearer": []}],
                     "requestBody": {"required": true, "content": json_body(&select_request)},
                     "responses": {
-                        "200": {"description": "The rows, in the query's order, as arrays in the order of `columns`. `searches` says what each search of the query found, or that it could not look", "content": {"application/json": {"schema": &select_answer}, "text/plain": {"schema": {"type": "string"}}}},
-                        "400": error_response("The body is not a select request, or the query is at fault, and `message` says what to write instead: empty_sql, sql_too_long, sql_control_character, sql_not_read, not_admitted, unknown_table, unknown_function, bad_search, too_many_searches, empty_query, query_too_long, sql_refused (by the database), too_slow, bad_max_chars, max_chars_too_small (the answer is longer than that without any row) or bad_scopes"),
+                        "200": {"description": "The rows, in the query's order, as arrays in the order of `columns`. `searches` says what each search of the query found, or that it could not look. `matches` says what a model answered to each question of the query, and how many statements it did not read", "content": {"application/json": {"schema": &select_answer}, "text/plain": {"schema": {"type": "string"}}}},
+                        "400": error_response("The body is not a select request, or the query is at fault, and `message` says what to write instead: empty_sql, sql_too_long, sql_control_character, sql_not_read, not_admitted, unknown_table, unknown_function, bad_search, too_many_searches, bad_match, bad_question, too_many_matches, too_many_statements (a question would be asked of more statements than it may be), match_nothing_to_read, match_refused (no statement a question was asked of was read), empty_query, query_too_long, sql_refused (by the database), too_slow, bad_max_chars, max_chars_too_small (the answer is longer than that without any row) or bad_scopes"),
                         "401": error_response("Missing or unknown bearer token. Answered before any of the body is read"),
                         "403": error_response("The token may not recall from a scope the request names (scope_not_granted), or from any scope (recall_not_granted)"),
                         "408": error_response("The request body did not arrive in time"),
                         "413": error_response("The request body is over the server's limit"),
+                        "409": error_response("The request is not at fault, and making it again at once would change nothing: no model is set up for sem_match (no_matcher), no scope allows it the text (match_not_allowed), its budget for the day is spent (match_over_budget), or its provider turns the engine down (match_misconfigured)"),
                         "503": {
-                            "description": "The store cannot answer right now, or the engine could not read the query now (not_read_now). Retry after the given delay",
+                            "description": "The store cannot answer right now, the engine could not read the query now (not_read_now), or a model read no statement it was asked of (match_unavailable). Retry after the given delay",
+                            "headers": {"Retry-After": {"schema": {"type": "integer"}, "description": "Seconds"}},
+                            "content": json_body(&error),
+                        },
+                    },
+                },
+            },
+            "/v1/match": {
+                "post": {
+                    "operationId": "match",
+                    "summary": "What a model answers to one yes-or-no question of each of the statements named",
+                    "description": "For a caller that has narrowed what it looks for to some statements, by a search or by a query of its own, and needs to know which of them answer a question no word or column would find. A model reads each statement as it is stored and answers `yes`, `no` or `unsure` of it alone. The answers pick statements for this caller: they are no facts about them, and nothing else the engine says of a statement is taken from them. A statement with no answer has `unread`, which says why, and is never a no. Only statements of the scopes the token may recall from are read, and only those whose scope allows the model's destination; every call has a receipt and counts against the binding's budget for the day. The same question asked again of the same statement gets the answer it had, at no cost, and asking again asks only about those with none. Off unless the engine has a `[matcher]`.",
+                    "security": [{"bearer": []}],
+                    "requestBody": {"required": true, "content": json_body(&match_request)},
+                    "responses": {
+                        "200": {"description": "Each statement's answer, in the order they were named, and what asking came to in `tally`", "content": json_body(&match_answer)},
+                        "400": error_response("The body is not a match request, or a value is out of range: bad_question, bad_statements, too_many_statements or bad_scopes"),
+                        "401": error_response("Missing or unknown bearer token. Answered before any of the body is read"),
+                        "403": error_response("The token may not recall from a scope the request names (scope_not_granted), or from any scope (recall_not_granted)"),
+                        "408": error_response("The request body did not arrive in time"),
+                        "409": error_response("No model is set up to answer (no_matcher)"),
+                        "413": error_response("The request body is over the server's limit"),
+                        "503": {
+                            "description": "The store cannot answer right now. Retry after the given delay",
                             "headers": {"Retry-After": {"schema": {"type": "integer"}, "description": "Seconds"}},
                             "content": json_body(&error),
                         },
@@ -284,5 +310,9 @@ mod tests {
         // A caller that has only this document knows what it may ask.
         let guide = select["description"].as_str().unwrap();
         assert!(guide.contains("memory_search('words'"), "{guide}");
+        assert!(guide.contains("sem_match(statement_id"), "{guide}");
+        assert!(schemas.contains_key("MatchRequest"));
+        assert!(schemas.contains_key("MatchAnswer"));
+        assert!(doc["paths"]["/v1/match"]["post"].is_object());
     }
 }

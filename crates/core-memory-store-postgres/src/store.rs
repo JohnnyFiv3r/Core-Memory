@@ -5,14 +5,16 @@ use std::collections::BTreeMap;
 use core_memory_contract::{
     Abstention, BeadId, CallId, CatalogRef, Checkpoint, CheckpointReceipt, ChunkFacets, ChunkId,
     ChunkReadRecord, ChunkRecord, ChunkerRef, CompressorRef, ErasureRecord, EventDetails, EventId,
-    EventKey, EventRecord, IdKey, ProfileRef, ReadDecision, ReadSpan, ReaderRef, RecallAnswer,
-    RevisionRecord, SearchAnswer, SelectAnswer, Sha256Digest, SpanKind, TimeBasis, Timestamp,
-    ToolCallDetails, ToolOutcomeRecord, ToolStatus, TypeRef,
+    EventKey, EventRecord, IdKey, MatchedStatement, ProfileRef, ReadDecision, ReadSpan, ReaderRef,
+    RecallAnswer, RevisionRecord, SearchAnswer, SelectAnswer, Sha256Digest, SpanKind, TimeBasis,
+    Timestamp, ToolCallDetails, ToolOutcomeRecord, ToolStatus, TypeRef,
 };
+use core_memory_core::model::BudgetConfig;
 use core_memory_core::store::{
     AdmissionCommit, AdmissionWrite, BeadsOf, CallFinish, CallFinished, Change, CheckpointAdvance,
     CheckpointState, EmbedBatch, EmbedFinish, ExportedEvent, JudgeBatch, JudgeClaim, JudgePermit,
     JudgePermitRequest, JudgeSettle, JudgmentFinish, JudgmentFinished, LeasedChunk, LeasedToolCall,
+    MatchAsked, MatchCandidates, MatchFinish, MatchPermit, MatchPermitRequest, MatchPlan,
     MeaningReady, NominationClaim, NominationClaimed, NominationRecord, Permit, PermitRequest,
     PermittedChunk, PinKind, PinResult, Purpose, ReadBatch, ScopeInfo, ScopeState, Sending, Store,
     StoredEvent, WorkCounts, WorkItem, WorkNext, WorkUpdate,
@@ -1115,6 +1117,35 @@ fn advance<C: GenericClient>(
     Ok(Advance::Conflict(state))
 }
 
+/// Whether a call that may use `reserved` tokens would take a binding past
+/// what it may use in a day, in one workspace. Asked under the workspace's
+/// lock, so that no two calls are permitted on the same count.
+pub(crate) fn over_budget<C: GenericClient>(
+    tx: &mut C,
+    workspace: &str,
+    binding: &str,
+    budget: Option<BudgetConfig>,
+    at: Timestamp,
+    reserved: u64,
+) -> Result<bool, StoreError> {
+    let Some(budget) = budget else {
+        return Ok(false);
+    };
+    let spent = tx
+        .query_one(
+            "SELECT count(*), coalesce(sum(reserved_tokens), 0)::bigint
+               FROM core_memory.outbound_calls
+              WHERE workspace_id = $1 AND binding_id = $2
+                AND permitted_at >= date_trunc('day', $3::timestamptz, 'UTC')",
+            &[&workspace, &binding, &at.0],
+        )
+        .map_err(backend)?;
+    let calls = to_u64(spent.get(0), "calls today")?;
+    let tokens = to_u64(spent.get(1), "tokens today")?;
+    Ok(calls >= budget.max_requests_per_day
+        || tokens.saturating_add(reserved) > budget.max_tokens_per_day)
+}
+
 impl Store for PostgresStore {
     fn scope(&mut self, scope: &str) -> Result<Option<ScopeInfo>, StoreError> {
         let found = self.read_scope(scope);
@@ -1186,11 +1217,47 @@ impl Store for PostgresStore {
         &mut self,
         query: &SelectQuery,
         found: &[SearchAnswer],
+        matched: &[Vec<MatchedStatement>],
     ) -> Result<SelectAnswer, SelectError> {
-        match self.read_select(query, found) {
+        match self.read_select(query, found, matched) {
             Err(SelectError::Store(e)) => self.settled(Err(e)).map_err(SelectError::Store),
             answer => answer,
         }
+    }
+
+    fn select_candidates(
+        &mut self,
+        query: &SelectQuery,
+        found: &[SearchAnswer],
+        matched: &[Vec<MatchedStatement>],
+        most: u32,
+    ) -> Result<MatchCandidates, SelectError> {
+        match self.read_candidates(query, found, matched, most) {
+            Err(SelectError::Store(e)) => self.settled(Err(e)).map_err(SelectError::Store),
+            candidates => candidates,
+        }
+    }
+
+    fn plan_match(
+        &mut self,
+        asked: &MatchAsked<'_>,
+        statements: &[BeadId],
+    ) -> Result<MatchPlan, StoreError> {
+        let plan = self.read_match_plan(asked, statements);
+        self.settled(plan)
+    }
+
+    fn permit_match(
+        &mut self,
+        request: &MatchPermitRequest<'_>,
+    ) -> Result<MatchPermit, StoreError> {
+        let permit = self.write_permit_match(request);
+        self.settled(permit)
+    }
+
+    fn finish_match(&mut self, finish: &MatchFinish<'_>) -> Result<u32, StoreError> {
+        let finished = self.write_finish_match(finish);
+        self.settled(finished)
     }
 
     fn claim_reads(
@@ -1503,7 +1570,13 @@ impl PostgresStore {
                 )
                 .map_err(backend)?;
             }
-            Some(Purpose::Judge | Purpose::SecondRead | Purpose::PairRead | Purpose::Embed) => {
+            Some(
+                Purpose::Judge
+                | Purpose::SecondRead
+                | Purpose::PairRead
+                | Purpose::Embed
+                | Purpose::Match,
+            ) => {
                 return Err(corrupt(
                     "an admission queues reads, and names the judge and the embedder apart",
                 ));
@@ -2274,23 +2347,16 @@ impl PostgresStore {
         else {
             return Ok(Permit::Unsendable);
         };
-        if let Some(budget) = request.budget {
-            let spent = tx
-                .query_one(
-                    "SELECT count(*), coalesce(sum(reserved_tokens), 0)::bigint
-                       FROM core_memory.outbound_calls
-                      WHERE workspace_id = $1 AND binding_id = $2
-                        AND permitted_at >= date_trunc('day', $3::timestamptz, 'UTC')",
-                    &[&workspace, &request.reader.binding_id, &request.at.0],
-                )
-                .map_err(backend)?;
-            let calls = to_u64(spent.get(0), "calls today")?;
-            let tokens = to_u64(spent.get(1), "tokens today")?;
-            if calls >= budget.max_requests_per_day
-                || tokens.saturating_add(reserved) > budget.max_tokens_per_day
-            {
-                return Ok(Permit::OverBudget);
-            }
+        let spender = &request.reader.binding_id;
+        if over_budget(
+            &mut tx,
+            &workspace,
+            spender,
+            request.budget,
+            request.at,
+            reserved,
+        )? {
+            return Ok(Permit::OverBudget);
         }
         let sent: Vec<Uuid> = chunks.iter().map(|c| c.chunk_id.0).collect();
         let receipt = tx
