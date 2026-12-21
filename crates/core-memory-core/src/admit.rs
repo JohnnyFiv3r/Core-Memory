@@ -1,0 +1,2184 @@
+//! Reading a caller's `SELECT`, and writing one that says the same.
+//!
+//! What a caller wrote is never run. It is parsed, and every part of it
+//! that is known here is written out again: names in quotation marks,
+//! functions and types from the lists below with their schema, numbers as
+//! their digits, and each quoted value as a parameter. A part that is not
+//! known is refused, with what to write instead. So the query that runs
+//! holds nothing but what this module can write, whatever the parser made
+//! of the text and whatever PostgreSQL would have made of it.
+//!
+//! No table of the store can be named. A name in `FROM` is one of the three
+//! tables a caller has, or a `WITH` of its own, and each is written as a
+//! name with a space in it, which only the query itself defines. Every
+//! struct of the parser is taken apart field by field, so a new kind of
+//! clause in a later version of it is a build that fails and not a clause
+//! that is passed over.
+//!
+//! No function can be called but those of the list, by any way of writing
+//! it. To PostgreSQL `s.f` is also `f(s)`, for any function there is that
+//! takes a row. A name of the caller's that is not one the tables have is
+//! therefore written with a [`MARK`] before it, which no function's has.
+
+use std::collections::BTreeMap;
+
+use core_memory_contract::{
+    RecallMatch, SEARCH_DEFAULT_DEPTH, SEARCH_MAX_DEPTH, SELECT_MAX_SEARCHES, SELECT_MAX_SQL_BYTES,
+};
+use sqlparser::ast::{
+    BinaryOperator, CaseWhen, CastKind, CeilFloorKind, Cte, CteAsMaterialized, DataType,
+    DateTimeField, Distinct, DuplicateTreatment, ExactNumberInfo, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments, GroupByExpr,
+    Ident, InTarget, Interval, Join, JoinConstraint, JoinOperator, LimitClause, ObjectName,
+    ObjectNamePart, Offset, OrderBy, OrderByExpr, OrderByKind, OrderByOptions, OrderBySort, Query,
+    Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator,
+    SetQuantifier, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs,
+    TableWithJoins, TimezoneInfo, TrimWhereField, TypedString, UnaryOperator, Value, ValueWithSpan,
+    WildcardAdditionalOptions, WindowSpec, WindowType, With,
+};
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::{Token, Tokenizer};
+
+use crate::select::{NOT_READ_NOW, SelectRefusal};
+
+/// What stands before a name of the caller's own in the query that runs. It
+/// is a control character, and no query may hold one, so nothing else in
+/// what the database says of a query has it: see [`unmarked`].
+const MARK: char = '\u{1f}';
+
+/// What the database says of a query, or calls a column of it, with every
+/// name as the caller wrote it.
+pub fn unmarked(said: &str) -> String {
+    said.replace(MARK, "")
+}
+
+/// The name `statements` has in the query that runs.
+pub const STATEMENTS_RELATION: &str = "\"cm statements\"";
+/// The name `links` has in the query that runs.
+pub const LINKS_RELATION: &str = "\"cm links\"";
+
+/// The name the rows of a query's search number `n`, from 0, have in the
+/// query that runs.
+pub fn search_relation(n: usize) -> String {
+    format!("\"cm search {n}\"")
+}
+
+/// Most words, names, signs and values one query may have. What follows
+/// from its length alone is a query of eight thousand levels, one `+` in
+/// the next, and nothing here or in PostgreSQL should walk that far down.
+const MAX_TOKENS: usize = 2_000;
+/// Most levels one expression may have, one part inside the next.
+const MAX_DEPTH: usize = 100;
+/// How deep the parser goes before it gives up.
+const PARSER_DEPTH: usize = 50;
+/// The stack a query is read on. The deepest a query can be takes under 8
+/// MiB of it in a build without optimizations.
+const STACK_BYTES: usize = 32 << 20;
+/// Longest name, in bytes: PostgreSQL cuts a longer one short, and two
+/// names could then be one. A `WITH` gets five more bytes.
+const MAX_NAME_BYTES: usize = 58;
+
+/// How to search, for a caller that did not write it so.
+const SEARCH_USAGE: &str = "memory_search is a table, with the words in quotes: \
+    memory_search('words to find' [, depth [, 'any' or 'all']]), as in SELECT s.said_at, \
+    s.said_by, s.status, s.text FROM memory_search('launch date') AS m JOIN statements AS s \
+    USING (statement_id) ORDER BY m.pos LIMIT 10";
+
+/// A query that may be run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdmittedSelect {
+    /// The query as this module wrote it. Its first parameters are
+    /// `literals`, in order; a store numbers its own after them.
+    pub sql: String,
+    /// The values the caller quoted. A store sends each as text and lets
+    /// the database read it as what stands beside it, as it would a quoted
+    /// value.
+    pub literals: Vec<String>,
+    /// The searches it makes, each once. The rows of number `n` go by the
+    /// name [`search_relation`] gives.
+    pub searches: Vec<SelectSearch>,
+    /// Whether it reads `statements`.
+    pub statements: bool,
+    /// Whether it reads `links`.
+    pub links: bool,
+}
+
+/// One `memory_search` of a query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectSearch {
+    pub query: String,
+    pub depth: u32,
+    pub matching: RecallMatch,
+}
+
+/// What a function may be given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// One value from each row.
+    Plain,
+    /// One value from many rows: may have `DISTINCT`, `ORDER BY` and
+    /// `FILTER`, and may be read over a window.
+    Aggregate,
+    /// A function of a window, and of nothing else.
+    Window,
+}
+
+/// The functions a query may call: name, kind, and the fewest and the most
+/// arguments. None of them reads a table, sets anything, or gives another
+/// answer for being called twice, and none reads its text as a number or a
+/// time, which would fail on the first statement that is neither and leave
+/// that statement in the server's log.
+const FUNCTIONS: &[(&str, Kind, usize, usize)] = &[
+    ("abs", Kind::Plain, 1, 1),
+    ("age", Kind::Plain, 1, 2),
+    ("array_agg", Kind::Aggregate, 1, 1),
+    ("avg", Kind::Aggregate, 1, 1),
+    ("bool_and", Kind::Aggregate, 1, 1),
+    ("bool_or", Kind::Aggregate, 1, 1),
+    ("btrim", Kind::Plain, 1, 2),
+    ("char_length", Kind::Plain, 1, 1),
+    ("coalesce", Kind::Plain, 1, 20),
+    ("count", Kind::Aggregate, 1, 1),
+    ("dense_rank", Kind::Window, 0, 0),
+    ("first_value", Kind::Window, 1, 1),
+    ("greatest", Kind::Plain, 1, 20),
+    ("lag", Kind::Window, 1, 3),
+    ("last_value", Kind::Window, 1, 1),
+    ("lead", Kind::Window, 1, 3),
+    ("least", Kind::Plain, 1, 20),
+    ("left", Kind::Plain, 2, 2),
+    ("length", Kind::Plain, 1, 1),
+    ("lower", Kind::Plain, 1, 1),
+    ("ltrim", Kind::Plain, 1, 2),
+    ("max", Kind::Aggregate, 1, 1),
+    ("min", Kind::Aggregate, 1, 1),
+    ("now", Kind::Plain, 0, 0),
+    ("nullif", Kind::Plain, 2, 2),
+    ("rank", Kind::Window, 0, 0),
+    ("right", Kind::Plain, 2, 2),
+    ("round", Kind::Plain, 1, 2),
+    ("row_number", Kind::Window, 0, 0),
+    ("rtrim", Kind::Plain, 1, 2),
+    ("split_part", Kind::Plain, 3, 3),
+    ("starts_with", Kind::Plain, 2, 2),
+    ("string_agg", Kind::Aggregate, 2, 2),
+    ("strpos", Kind::Plain, 2, 2),
+    ("substr", Kind::Plain, 2, 3),
+    ("substring", Kind::Plain, 2, 3),
+    ("sum", Kind::Aggregate, 1, 1),
+    ("to_char", Kind::Plain, 2, 2),
+    ("upper", Kind::Plain, 1, 1),
+];
+
+/// Functions the grammar of PostgreSQL knows by name, which are written
+/// without a schema.
+const OF_THE_GRAMMAR: &[&str] = &["coalesce", "greatest", "least", "nullif"];
+
+/// Functions that give back text they were given.
+const GIVE_TEXT: &[&str] = &[
+    "btrim",
+    "coalesce",
+    "first_value",
+    "greatest",
+    "lag",
+    "last_value",
+    "lead",
+    "least",
+    "left",
+    "lower",
+    "ltrim",
+    "max",
+    "min",
+    "nullif",
+    "right",
+    "rtrim",
+    "split_part",
+    "string_agg",
+    "substr",
+    "substring",
+    "upper",
+];
+
+/// The columns of the three tables.
+const COLUMNS: &[&str] = &[
+    "statement_id",
+    "said_at",
+    "time_basis",
+    "said_by",
+    "role",
+    "source",
+    "scope",
+    "session",
+    "thread",
+    "kind",
+    "type",
+    "status",
+    "ended_by",
+    "ended_with",
+    "disputed",
+    "text",
+    "known_at",
+    "ended_known_at",
+    "says",
+    "other_id",
+    "outward",
+    "pos",
+    "rank",
+    "by",
+    "distance",
+];
+
+/// What PostgreSQL calls a column that was given no name, where that is not
+/// the name of a function or of a column.
+const NAMES_GIVEN: &[&str] = &[
+    "?column?",
+    "bool",
+    "case",
+    "ceil",
+    "current_date",
+    "current_timestamp",
+    "date",
+    "date_part",
+    "date_trunc",
+    "exists",
+    "extract",
+    "float8",
+    "floor",
+    "int4",
+    "int8",
+    "interval",
+    "numeric",
+    "timestamp",
+    "timestamptz",
+    "timezone",
+    "uuid",
+];
+
+/// Columns that hold what a source said.
+const SAID_BY_A_SOURCE: &[&str] = &["text", "said_by", "role", "source", "session", "thread"];
+
+/// The parts of a time that `date_trunc` may cut to.
+const UNITS: &[&str] = &[
+    "second", "minute", "hour", "day", "week", "month", "quarter", "year", "decade", "century",
+];
+
+type Refused = Result<(), SelectRefusal>;
+
+fn refuse<T>(what: impl Into<String>) -> Result<T, SelectRefusal> {
+    Err(SelectRefusal::new("not_admitted", what))
+}
+
+/// Reads one `SELECT` and writes the query that runs for it.
+///
+/// It is read on a stack of its own. The parser takes a level of a query in
+/// many calls, and what it may go down to before it gives up is more than
+/// the stack a caller's thread has.
+pub(crate) fn admit(sql: &str) -> Result<AdmittedSelect, SelectRefusal> {
+    std::thread::scope(|scope| {
+        let reading = std::thread::Builder::new()
+            .name("select".into())
+            .stack_size(STACK_BYTES)
+            .spawn_scoped(scope, || read(sql))
+            .map_err(|_| {
+                SelectRefusal::new(NOT_READ_NOW, "the query could not be read now: ask again")
+            })?;
+        reading
+            .join()
+            .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked))
+    })
+}
+
+fn read(sql: &str) -> Result<AdmittedSelect, SelectRefusal> {
+    if sql.trim().is_empty() {
+        return Err(SelectRefusal::new("empty_sql", "the query is empty"));
+    }
+    if sql.len() > SELECT_MAX_SQL_BYTES {
+        return Err(SelectRefusal::new(
+            "sql_too_long",
+            format!("the query is longer than {SELECT_MAX_SQL_BYTES} bytes"),
+        ));
+    }
+    if sql
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return Err(SelectRefusal::new(
+            "sql_control_character",
+            "the query holds a control character",
+        ));
+    }
+    let dialect = PostgreSqlDialect {};
+    let not_read = |why: String| {
+        SelectRefusal::new(
+            "sql_not_read",
+            format!("the query does not read as SQL: {why}"),
+        )
+    };
+    let tokens = Tokenizer::new(&dialect, sql)
+        .tokenize_with_location()
+        .map_err(|e| not_read(e.to_string()))?;
+    let written = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .count();
+    if written > MAX_TOKENS {
+        return Err(SelectRefusal::new(
+            "sql_too_long",
+            format!("the query has more than {MAX_TOKENS} words, names, signs and values"),
+        ));
+    }
+    let parsed = Parser::new(&dialect)
+        .with_recursion_limit(PARSER_DEPTH)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+        .map_err(|e| {
+            not_read(match e {
+                ParserError::TokenizerError(why) | ParserError::ParserError(why) => why,
+                ParserError::RecursionLimitExceeded => "it is nested too deeply".into(),
+            })
+        })?;
+    let query = match parsed.as_slice() {
+        [Statement::Query(query)] => query,
+        [_] => return refuse("only a SELECT is run, and nothing is ever changed by one"),
+        _ => return refuse("one SELECT is run at a time"),
+    };
+    let mut writer = Writer::default();
+    writer.query(query)?;
+    Ok(AdmittedSelect {
+        sql: writer.out,
+        literals: writer.literals,
+        searches: writer.searches,
+        statements: writer.statements,
+        links: writer.links,
+    })
+}
+
+#[derive(Default)]
+struct Writer<'a> {
+    out: String,
+    literals: Vec<String>,
+    /// The parameter each quoted value has, by the value, the type the
+    /// caller put before it, and the number of the expression it stands
+    /// in. See [`Writer::literal`].
+    given: BTreeMap<(String, String, usize), usize>,
+    /// The expressions a quoted value stands in, as they read, each with
+    /// its number.
+    read_as: BTreeMap<String, usize>,
+    searches: Vec<SelectSearch>,
+    statements: bool,
+    links: bool,
+    /// The names of the `WITH`s that can be read from where the writer is.
+    withs: Vec<String>,
+    /// The expressions the writer is in, outermost first, each with its
+    /// number once it was given one.
+    within: Vec<(&'a Expr, Option<usize>)>,
+    /// Tables without a name of their own, so far.
+    unnamed: usize,
+    depth: usize,
+}
+
+/// A name as PostgreSQL reads it: in small letters unless it is quoted.
+fn name(ident: &Ident) -> Result<String, SelectRefusal> {
+    let Ident {
+        value,
+        quote_style,
+        span: _,
+    } = ident;
+    let read = match quote_style {
+        None => value.to_ascii_lowercase(),
+        Some('"') => value.clone(),
+        Some(_) => return refuse("a name is quoted with \" and with nothing else"),
+    };
+    if read.is_empty() || read.len() > MAX_NAME_BYTES {
+        return refuse(format!(
+            "a name must have between 1 and {MAX_NAME_BYTES} bytes"
+        ));
+    }
+    Ok(read)
+}
+
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// A name of a column or of a table as the query that runs has it: as it is
+/// if the tables or PostgreSQL gave it, and marked if it is the caller's.
+/// The name alone decides, so one name is written the same wherever it is.
+fn written(ident: &Ident) -> Result<String, SelectRefusal> {
+    let read = name(ident)?;
+    let known = COLUMNS.contains(&read.as_str())
+        || NAMES_GIVEN.contains(&read.as_str())
+        || FUNCTIONS.iter().any(|(function, ..)| *function == read);
+    Ok(if known {
+        quoted(&read)
+    } else {
+        quoted(&format!("{MARK}{read}"))
+    })
+}
+
+/// The one name an object goes by, if it has no schema before it.
+fn plain(object: &ObjectName) -> Option<&Ident> {
+    match object.0.as_slice() {
+        [ObjectNamePart::Identifier(ident)] => Some(ident),
+        _ => None,
+    }
+}
+
+/// The digits of a whole number, for a place where nothing else will do.
+fn whole(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Value(ValueWithSpan {
+            value: Value::Number(digits, false),
+            span: _,
+        }) if digits.len() <= 9 && digits.bytes().all(|b| b.is_ascii_digit()) => Some(digits),
+        _ => None,
+    }
+}
+
+/// A value the caller quoted.
+fn quoted_value(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Value(ValueWithSpan {
+            value: Value::SingleQuotedString(text),
+            span: _,
+        }) => Some(text),
+        _ => None,
+    }
+}
+
+impl<'a> Writer<'a> {
+    fn put(&mut self, text: &str) {
+        self.out.push_str(text);
+    }
+
+    fn deeper(&mut self) -> Refused {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return refuse(format!(
+                "the query is more than {MAX_DEPTH} levels deep, one part inside the next. A long \
+                 chain of OR can be written with IN"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Writes each of `items`, with commas between them.
+    fn list<T>(
+        &mut self,
+        items: &'a [T],
+        mut write: impl FnMut(&mut Self, &'a T) -> Refused,
+    ) -> Refused {
+        for (n, item) in items.iter().enumerate() {
+            if n > 0 {
+                self.put(", ");
+            }
+            write(self, item)?;
+        }
+        Ok(())
+    }
+
+    fn query(&mut self, query: &'a Query) -> Refused {
+        let Query {
+            with,
+            body,
+            order_by,
+            limit_clause,
+            fetch,
+            locks,
+            for_clause,
+            settings,
+            format_clause,
+            pipe_operators,
+        } = query;
+        if fetch.is_some() {
+            return refuse("FETCH is not read: write LIMIT");
+        }
+        if !locks.is_empty() {
+            return refuse("a SELECT here only reads: leave out FOR UPDATE and FOR SHARE");
+        }
+        if for_clause.is_some()
+            || settings.is_some()
+            || format_clause.is_some()
+            || !pipe_operators.is_empty()
+        {
+            return refuse("the query ends with a clause PostgreSQL does not have");
+        }
+        self.deeper()?;
+        let outside = self.withs.len();
+        if let Some(with) = with {
+            self.with(with)?;
+        }
+        self.body(body)?;
+        if let Some(OrderBy { kind, interpolate }) = order_by {
+            if interpolate.is_some() {
+                return refuse("INTERPOLATE is not read");
+            }
+            let OrderByKind::Expressions(by) = kind else {
+                return refuse("ORDER BY ALL is not read: name the columns");
+            };
+            self.put(" ORDER BY ");
+            self.list(by, Self::order)?;
+        }
+        match limit_clause {
+            None => {}
+            Some(LimitClause::LimitOffset {
+                limit,
+                offset,
+                limit_by,
+            }) if limit_by.is_empty() => {
+                if let Some(limit) = limit {
+                    self.rows(" LIMIT ", limit)?;
+                }
+                if let Some(Offset { value, rows: _ }) = offset {
+                    self.rows(" OFFSET ", value)?;
+                }
+            }
+            Some(_) => return refuse("write LIMIT n OFFSET m"),
+        }
+        self.withs.truncate(outside);
+        self.depth -= 1;
+        Ok(())
+    }
+
+    fn rows(&mut self, clause: &str, count: &Expr) -> Refused {
+        let Some(digits) = whole(count) else {
+            return refuse("LIMIT and OFFSET take a whole number");
+        };
+        self.put(clause);
+        self.put(digits);
+        Ok(())
+    }
+
+    fn with(&mut self, with: &'a With) -> Refused {
+        let With {
+            with_token: _,
+            recursive,
+            cte_tables,
+        } = with;
+        self.put(if *recursive {
+            "WITH RECURSIVE "
+        } else {
+            "WITH "
+        });
+        self.list(cte_tables, |w, cte| w.cte(cte, *recursive))?;
+        self.put(" ");
+        Ok(())
+    }
+
+    fn cte(&mut self, cte: &'a Cte, recursive: bool) -> Refused {
+        let Cte {
+            alias:
+                TableAlias {
+                    explicit: _,
+                    name: called,
+                    columns,
+                    at,
+                },
+            query,
+            from,
+            materialized,
+            closing_paren_token: _,
+        } = cte;
+        if from.is_some() || at.is_some() {
+            return refuse("a WITH is written name AS (SELECT ...)");
+        }
+        let called = name(called)?;
+        if matches!(called.as_str(), "statements" | "links" | "memory_search") {
+            return refuse(format!(
+                "a WITH cannot be named {called}, which is a table already"
+            ));
+        }
+        // A WITH reads the ones before it, and itself only if it says
+        // RECURSIVE. Until then its name is no table of this query's.
+        if recursive {
+            self.withs.push(called.clone());
+        }
+        self.put(&Self::with_relation(&called));
+        self.columns(columns)?;
+        self.put(match materialized {
+            None => " AS (",
+            Some(CteAsMaterialized::Materialized) => " AS MATERIALIZED (",
+            Some(CteAsMaterialized::NotMaterialized) => " AS NOT MATERIALIZED (",
+        });
+        self.query(query)?;
+        self.put(")");
+        if !recursive {
+            self.withs.push(called);
+        }
+        Ok(())
+    }
+
+    /// The name a caller's `WITH` has in the query that runs.
+    fn with_relation(called: &str) -> String {
+        quoted(&format!("with {called}"))
+    }
+
+    fn columns(&mut self, columns: &'a [TableAliasColumnDef]) -> Refused {
+        if columns.is_empty() {
+            return Ok(());
+        }
+        self.put(" (");
+        self.list(columns, |w, column| {
+            let TableAliasColumnDef {
+                name: called,
+                data_type,
+            } = column;
+            if data_type.is_some() {
+                return refuse("a column's new name is written without a type");
+            }
+            w.put(&written(called)?);
+            Ok(())
+        })?;
+        self.put(")");
+        Ok(())
+    }
+
+    fn body(&mut self, body: &'a SetExpr) -> Refused {
+        self.deeper()?;
+        match body {
+            SetExpr::Select(select) => self.select(select)?,
+            SetExpr::Query(query) => {
+                self.put("(");
+                self.query(query)?;
+                self.put(")");
+            }
+            SetExpr::SetOperation {
+                left,
+                op,
+                set_quantifier,
+                right,
+            } => {
+                self.put("(");
+                self.body(left)?;
+                self.put(match op {
+                    SetOperator::Union => ") UNION",
+                    SetOperator::Except => ") EXCEPT",
+                    SetOperator::Intersect => ") INTERSECT",
+                    SetOperator::Minus => return refuse("MINUS is written EXCEPT"),
+                });
+                self.put(match set_quantifier {
+                    SetQuantifier::None | SetQuantifier::Distinct => " (",
+                    SetQuantifier::All => " ALL (",
+                    SetQuantifier::ByName
+                    | SetQuantifier::AllByName
+                    | SetQuantifier::DistinctByName => {
+                        return refuse("columns are put together in order, not BY NAME");
+                    }
+                });
+                self.body(right)?;
+                self.put(")");
+            }
+            SetExpr::Values(_) => return refuse("VALUES is not read: use a SELECT"),
+            SetExpr::Table(_) => return refuse("TABLE is not read: use SELECT * FROM"),
+            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => {
+                return refuse("only a SELECT is run, and nothing is ever changed by one");
+            }
+        }
+        self.depth -= 1;
+        Ok(())
+    }
+
+    fn select(&mut self, select: &'a Select) -> Refused {
+        let Select {
+            select_token: _,
+            optimizer_hints,
+            distinct,
+            select_modifiers,
+            top,
+            top_before_distinct: _,
+            projection,
+            exclude,
+            into,
+            from,
+            lateral_views,
+            prewhere,
+            selection,
+            connect_by,
+            group_by,
+            cluster_by,
+            distribute_by,
+            sort_by,
+            having,
+            named_window,
+            qualify,
+            window_before_qualify: _,
+            value_table_mode,
+            flavor,
+        } = select;
+        if into.is_some() {
+            return refuse("SELECT INTO would write: nothing is ever changed by a query");
+        }
+        if !named_window.is_empty() {
+            return refuse("WINDOW is not read: write the window at each function, OVER (...)");
+        }
+        if qualify.is_some() {
+            return refuse("QUALIFY is not read: put the query in a FROM and use WHERE");
+        }
+        if top.is_some() {
+            return refuse("TOP is written LIMIT, at the end");
+        }
+        if !optimizer_hints.is_empty()
+            || select_modifiers.is_some()
+            || exclude.is_some()
+            || !lateral_views.is_empty()
+            || prewhere.is_some()
+            || !connect_by.is_empty()
+            || !cluster_by.is_empty()
+            || !distribute_by.is_empty()
+            || !sort_by.is_empty()
+            || value_table_mode.is_some()
+            || !matches!(flavor, SelectFlavor::Standard)
+        {
+            return refuse("the query has a clause PostgreSQL does not have");
+        }
+        self.put("SELECT ");
+        match distinct {
+            None | Some(Distinct::All) => {}
+            Some(Distinct::Distinct) => self.put("DISTINCT "),
+            Some(Distinct::On(by)) => {
+                self.put("DISTINCT ON (");
+                self.list(by, Self::expr)?;
+                self.put(") ");
+            }
+        }
+        self.list(projection, Self::item)?;
+        if !from.is_empty() {
+            self.put(" FROM ");
+            self.list(from, Self::joined)?;
+        }
+        if let Some(condition) = selection {
+            self.put(" WHERE ");
+            self.expr(condition)?;
+        }
+        match group_by {
+            GroupByExpr::Expressions(by, modifiers) if modifiers.is_empty() => {
+                if !by.is_empty() {
+                    self.put(" GROUP BY ");
+                    self.list(by, |w, by| w.key(by, "GROUP BY"))?;
+                }
+            }
+            GroupByExpr::Expressions(..) | GroupByExpr::All(_) => {
+                return refuse("GROUP BY takes the columns or expressions to group by");
+            }
+        }
+        if let Some(condition) = having {
+            self.put(" HAVING ");
+            self.expr(condition)?;
+        }
+        Ok(())
+    }
+
+    fn item(&mut self, item: &'a SelectItem) -> Refused {
+        match item {
+            SelectItem::UnnamedExpr(expr) => self.expr(expr),
+            SelectItem::ExprWithAlias { expr, alias } => {
+                self.expr(expr)?;
+                self.put(" AS ");
+                self.put(&written(alias)?);
+                Ok(())
+            }
+            SelectItem::ExprWithAliases { .. } => refuse("a column takes one name"),
+            SelectItem::Wildcard(options) => {
+                Self::every_column(options)?;
+                self.put("*");
+                Ok(())
+            }
+            SelectItem::QualifiedWildcard(of, options) => {
+                Self::every_column(options)?;
+                let table = match of {
+                    SelectItemQualifiedWildcardKind::ObjectName(object) => plain(object),
+                    SelectItemQualifiedWildcardKind::Expr(_) => None,
+                };
+                let Some(table) = table else {
+                    return refuse("every column of a table is written name.*");
+                };
+                self.put(&written(table)?);
+                self.put(".*");
+                Ok(())
+            }
+        }
+    }
+
+    fn every_column(options: &WildcardAdditionalOptions) -> Refused {
+        let WildcardAdditionalOptions {
+            wildcard_token: _,
+            opt_ilike,
+            opt_exclude,
+            opt_except,
+            opt_replace,
+            opt_rename,
+            opt_alias,
+        } = options;
+        if opt_ilike.is_some()
+            || opt_exclude.is_some()
+            || opt_except.is_some()
+            || opt_replace.is_some()
+            || opt_rename.is_some()
+            || opt_alias.is_some()
+        {
+            return refuse("* is every column: to leave some out, name the ones you want");
+        }
+        Ok(())
+    }
+
+    /// An expression to sort or group by. A quoted value there is a
+    /// mistake that PostgreSQL would sort by without a word.
+    fn key(&mut self, expr: &'a Expr, clause: &str) -> Refused {
+        if quoted_value(expr).is_some() {
+            return refuse(format!(
+                "{clause} takes a column's name without quotes, or with double quotes"
+            ));
+        }
+        self.expr(expr)
+    }
+
+    fn order(&mut self, by: &'a OrderByExpr) -> Refused {
+        let OrderByExpr {
+            expr,
+            options: OrderByOptions { sort, nulls_first },
+            with_fill,
+        } = by;
+        if with_fill.is_some() {
+            return refuse("WITH FILL is not read");
+        }
+        self.key(expr, "ORDER BY")?;
+        self.put(match sort {
+            None => "",
+            Some(OrderBySort::Asc) => " ASC",
+            Some(OrderBySort::Desc) => " DESC",
+            Some(OrderBySort::Using(_)) => return refuse("write ASC or DESC"),
+        });
+        self.put(match nulls_first {
+            None => "",
+            Some(true) => " NULLS FIRST",
+            Some(false) => " NULLS LAST",
+        });
+        Ok(())
+    }
+
+    fn joined(&mut self, from: &'a TableWithJoins) -> Refused {
+        let TableWithJoins { relation, joins } = from;
+        self.table(relation)?;
+        for join in joins {
+            let Join {
+                relation,
+                global,
+                join_operator,
+            } = join;
+            if *global {
+                return refuse("GLOBAL is not read");
+            }
+            let (how, on) = match join_operator {
+                JoinOperator::Join(on) | JoinOperator::Inner(on) => (" JOIN ", on),
+                JoinOperator::Left(on) | JoinOperator::LeftOuter(on) => (" LEFT JOIN ", on),
+                JoinOperator::Right(on) | JoinOperator::RightOuter(on) => (" RIGHT JOIN ", on),
+                JoinOperator::FullOuter(on) => (" FULL JOIN ", on),
+                JoinOperator::CrossJoin(on) => (" CROSS JOIN ", on),
+                _ => return refuse("tables are joined with JOIN, LEFT, RIGHT, FULL or CROSS JOIN"),
+            };
+            self.put(how);
+            self.table(relation)?;
+            match on {
+                JoinConstraint::None => {}
+                JoinConstraint::On(condition) => {
+                    self.put(" ON ");
+                    self.expr(condition)?;
+                }
+                JoinConstraint::Using(columns) => {
+                    self.put(" USING (");
+                    self.list(columns, |w, column| {
+                        let Some(column) = plain(column) else {
+                            return refuse("USING takes the names of columns both tables have");
+                        };
+                        w.put(&written(column)?);
+                        Ok(())
+                    })?;
+                    self.put(")");
+                }
+                JoinConstraint::UsingAlias(..) | JoinConstraint::Natural => {
+                    return refuse("say what joins the tables: ON a = b, or USING (column)");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn table(&mut self, table: &'a TableFactor) -> Refused {
+        self.deeper()?;
+        match table {
+            TableFactor::Table {
+                name: object,
+                alias,
+                args,
+                with_hints,
+                version,
+                with_ordinality,
+                partitions,
+                json_path,
+                sample,
+                index_directives,
+                inheritance,
+            } => {
+                if !with_hints.is_empty()
+                    || version.is_some()
+                    || *with_ordinality
+                    || !partitions.is_empty()
+                    || json_path.is_some()
+                    || sample.is_some()
+                    || !index_directives.is_empty()
+                    || inheritance.is_some()
+                {
+                    return refuse("a table is read by its name and nothing more");
+                }
+                let (relation, called) = self.relation(object, args.as_ref())?;
+                self.put(&relation);
+                self.alias(alias.as_ref(), Some(called))?;
+            }
+            TableFactor::Derived {
+                lateral,
+                subquery,
+                alias,
+                sample,
+            } => {
+                if sample.is_some() {
+                    return refuse("TABLESAMPLE is not read");
+                }
+                self.put(if *lateral { "LATERAL (" } else { "(" });
+                self.query(subquery)?;
+                self.put(")");
+                self.alias(alias.as_ref(), None)?;
+            }
+            TableFactor::NestedJoin {
+                table_with_joins,
+                alias,
+            } => {
+                if alias.is_some() {
+                    return refuse("tables joined in brackets take no name together");
+                }
+                self.put("(");
+                self.joined(table_with_joins)?;
+                self.put(")");
+            }
+            _ => {
+                return refuse(format!(
+                    "FROM takes statements, links, a WITH, a SELECT in brackets, or \
+                     memory_search. {SEARCH_USAGE}"
+                ));
+            }
+        }
+        self.depth -= 1;
+        Ok(())
+    }
+
+    /// The relation a name in `FROM` stands for, and the name it goes by
+    /// where the caller gives it no other.
+    fn relation(
+        &mut self,
+        object: &'a ObjectName,
+        args: Option<&'a TableFunctionArgs>,
+    ) -> Result<(String, &'a Ident), SelectRefusal> {
+        let unknown = || {
+            Err(SelectRefusal::new(
+                "unknown_table",
+                "there are three tables: statements, links and memory_search('words to find'). \
+                 A WITH of the query's own can be read after it is written",
+            ))
+        };
+        let Some(ident) = plain(object) else {
+            return unknown();
+        };
+        let called = name(ident)?;
+        let relation = match (called.as_str(), args) {
+            ("memory_search", Some(args)) => {
+                let n = self.search(args)?;
+                search_relation(n)
+            }
+            ("memory_search", None) => {
+                return Err(SelectRefusal::new("bad_search", SEARCH_USAGE));
+            }
+            ("statements", None) => {
+                self.statements = true;
+                STATEMENTS_RELATION.to_string()
+            }
+            ("links", None) => {
+                self.links = true;
+                LINKS_RELATION.to_string()
+            }
+            (_, None) if self.withs.contains(&called) => Self::with_relation(&called),
+            _ => return unknown(),
+        };
+        Ok((relation, ident))
+    }
+
+    fn alias(&mut self, alias: Option<&'a TableAlias>, called: Option<&'a Ident>) -> Refused {
+        self.put(" AS ");
+        match alias {
+            Some(TableAlias {
+                explicit: _,
+                name: alias,
+                columns,
+                at,
+            }) => {
+                if at.is_some() {
+                    return refuse("a table takes one name");
+                }
+                self.put(&written(alias)?);
+                self.columns(columns)
+            }
+            None => {
+                let called = match called {
+                    Some(called) => written(called)?,
+                    // Without the mark, so that no name of the caller's is it.
+                    None => {
+                        self.unnamed += 1;
+                        quoted(&format!("unnamed {}", self.unnamed))
+                    }
+                };
+                self.put(&called);
+                Ok(())
+            }
+        }
+    }
+
+    /// Notes a search, and gives its number.
+    fn search(&mut self, args: &'a TableFunctionArgs) -> Result<usize, SelectRefusal> {
+        let bad = |why: &str| SelectRefusal::new("bad_search", format!("{why}. {SEARCH_USAGE}"));
+        let TableFunctionArgs { args, settings } = args;
+        if settings.is_some() || args.is_empty() || args.len() > 3 {
+            return Err(bad("memory_search takes one, two or three values"));
+        }
+        let given: Vec<&Expr> = args
+            .iter()
+            .map(|arg| match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
+                _ => None,
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| bad("memory_search takes its values in order, without names"))?;
+        let Some(query) = quoted_value(given[0]) else {
+            return Err(bad(
+                "memory_search takes words written in the query, not a column or an expression",
+            ));
+        };
+        let query = crate::recall::words(query)?.to_string();
+        let depth = match given.get(1) {
+            None => SEARCH_DEFAULT_DEPTH,
+            Some(depth) => whole(depth)
+                .and_then(|digits| digits.parse().ok())
+                .filter(|depth| (1..=SEARCH_MAX_DEPTH).contains(depth))
+                .ok_or_else(|| {
+                    bad(&format!(
+                        "the depth of a memory_search is a whole number from 1 to \
+                         {SEARCH_MAX_DEPTH}"
+                    ))
+                })?,
+        };
+        let matching = match given.get(2).map(|which| quoted_value(which)) {
+            None | Some(Some("any")) => RecallMatch::Any,
+            Some(Some("all")) => RecallMatch::All,
+            Some(_) => {
+                return Err(bad(
+                    "the third value of memory_search is 'any', for statements with any of the \
+                     words, or 'all', for those with every word",
+                ));
+            }
+        };
+        let search = SelectSearch {
+            query,
+            depth,
+            matching,
+        };
+        if let Some(n) = self.searches.iter().position(|known| *known == search) {
+            return Ok(n);
+        }
+        if self.searches.len() == SELECT_MAX_SEARCHES {
+            return Err(SelectRefusal::new(
+                "too_many_searches",
+                format!("one query may make {SELECT_MAX_SEARCHES} different searches"),
+            ));
+        }
+        self.searches.push(search);
+        Ok(self.searches.len() - 1)
+    }
+
+    /// Writes a value the caller quoted, as a parameter: the database then
+    /// reads it as it would read a quoted value, by what stands beside it,
+    /// and does not put it in its log with a query that fails.
+    ///
+    /// Two parameters are two unknowns to PostgreSQL, so
+    /// `GROUP BY split_part(source, ':', 1)` would not be the
+    /// `split_part(source, ':', 1)` of the `SELECT` if each colon were one.
+    /// The same value in the same expression is therefore one parameter.
+    /// The same value elsewhere is another, as it may be a time in one
+    /// place and text in the next.
+    ///
+    /// `typed` is the type the caller put before the value, if it did: one
+    /// parameter has one type.
+    fn literal(&mut self, text: &str, typed: &str) -> Refused {
+        if text.contains('\0') {
+            return refuse("a quoted value holds a zero byte");
+        }
+        // The innermost expression is the value itself.
+        let around = self.within.len().checked_sub(2);
+        let n = match around.and_then(|at| self.within.get_mut(at)) {
+            None => {
+                self.literals.push(text.to_string());
+                self.literals.len()
+            }
+            Some((expr, number)) => {
+                // Written out once, however many values stand in it.
+                let number = *number.get_or_insert_with(|| {
+                    let next = self.read_as.len();
+                    *self.read_as.entry(expr.to_string()).or_insert(next)
+                });
+                *self
+                    .given
+                    .entry((text.to_string(), typed.to_string(), number))
+                    .or_insert_with(|| {
+                        self.literals.push(text.to_string());
+                        self.literals.len()
+                    })
+            }
+        };
+        self.put(&format!("${n}"));
+        Ok(())
+    }
+
+    fn expr(&mut self, expr: &'a Expr) -> Refused {
+        self.deeper()?;
+        self.within.push((expr, None));
+        self.part(expr)?;
+        self.within.pop();
+        self.depth -= 1;
+        Ok(())
+    }
+
+    /// `before`, the expression, and `after`.
+    fn around(&mut self, before: &str, expr: &'a Expr, after: &str) -> Refused {
+        self.put(before);
+        self.expr(expr)?;
+        self.put(after);
+        Ok(())
+    }
+
+    /// Two expressions with an operator between them, in brackets.
+    fn two(&mut self, left: &'a Expr, op: &str, right: &'a Expr) -> Refused {
+        self.around("(", left, " ")?;
+        self.put(op);
+        self.around(" ", right, ")")
+    }
+
+    fn part(&mut self, expr: &'a Expr) -> Refused {
+        match expr {
+            Expr::Identifier(ident) => {
+                self.put(&written(ident)?);
+                Ok(())
+            }
+            Expr::CompoundIdentifier(parts) => {
+                let [table, column] = parts.as_slice() else {
+                    return refuse("a column is written name, or table.name");
+                };
+                self.put(&written(table)?);
+                self.put(".");
+                self.put(&written(column)?);
+                Ok(())
+            }
+            Expr::Value(ValueWithSpan { value, span: _ }) => self.value(value),
+            Expr::Nested(inner) => self.around("(", inner, ")"),
+            Expr::IsNull(of) => self.around("(", of, " IS NULL)"),
+            Expr::IsNotNull(of) => self.around("(", of, " IS NOT NULL)"),
+            Expr::IsTrue(of) => self.around("(", of, " IS TRUE)"),
+            Expr::IsNotTrue(of) => self.around("(", of, " IS NOT TRUE)"),
+            Expr::IsFalse(of) => self.around("(", of, " IS FALSE)"),
+            Expr::IsNotFalse(of) => self.around("(", of, " IS NOT FALSE)"),
+            Expr::IsUnknown(of) => self.around("(", of, " IS UNKNOWN)"),
+            Expr::IsNotUnknown(of) => self.around("(", of, " IS NOT UNKNOWN)"),
+            Expr::IsDistinctFrom(left, right) => self.two(left, "IS DISTINCT FROM", right),
+            Expr::IsNotDistinctFrom(left, right) => self.two(left, "IS NOT DISTINCT FROM", right),
+            Expr::UnaryOp { op, expr } => match op {
+                UnaryOperator::Not => self.around("(NOT ", expr, ")"),
+                UnaryOperator::Minus => self.around("(- ", expr, ")"),
+                UnaryOperator::Plus => self.expr(expr),
+                _ => refuse("the signs before a value are -, + and NOT"),
+            },
+            Expr::BinaryOp { left, op, right } => self.two(left, operator(op)?, right),
+            Expr::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => {
+                self.around("(", expr, not(*negated, " BETWEEN ", " NOT BETWEEN "))?;
+                self.around("", low, " AND ")?;
+                self.around("", high, ")")
+            }
+            Expr::Like {
+                negated,
+                any: false,
+                expr,
+                pattern,
+                escape_char: None,
+            } => self.two(expr, not(*negated, "LIKE", "NOT LIKE"), pattern),
+            Expr::ILike {
+                negated,
+                any: false,
+                expr,
+                pattern,
+                escape_char: None,
+            } => self.two(expr, not(*negated, "ILIKE", "NOT ILIKE"), pattern),
+            Expr::Like { .. } | Expr::ILike { .. } | Expr::SimilarTo { .. } => refuse(
+                "a pattern is matched with LIKE or ILIKE, one pattern at a time and without \
+                 ESCAPE, or with ~ or ~* for a regular expression",
+            ),
+            Expr::In {
+                expr,
+                target,
+                negated,
+                global: false,
+            } => {
+                self.around("(", expr, not(*negated, " IN (", " NOT IN ("))?;
+                match target {
+                    InTarget::List(values) if !values.is_empty() => {
+                        self.list(values, Self::expr)?;
+                    }
+                    InTarget::Subquery(query) => self.query(query)?,
+                    InTarget::List(_) | InTarget::Unnest(_) | InTarget::Table { .. } => {
+                        return refuse("IN takes values, or a SELECT, in brackets");
+                    }
+                }
+                self.put("))");
+                Ok(())
+            }
+            Expr::Exists { subquery, negated } => {
+                self.put(not(*negated, "EXISTS (", "NOT EXISTS ("));
+                self.query(subquery)?;
+                self.put(")");
+                Ok(())
+            }
+            Expr::Subquery(query) => {
+                self.put("(");
+                self.query(query)?;
+                self.put(")");
+                Ok(())
+            }
+            Expr::Tuple(values) if values.len() > 1 => {
+                self.put("(");
+                self.list(values, Self::expr)?;
+                self.put(")");
+                Ok(())
+            }
+            Expr::Case {
+                case_token: _,
+                end_token: _,
+                operand,
+                conditions,
+                else_result,
+            } => {
+                self.put("CASE");
+                if let Some(operand) = operand {
+                    self.around(" ", operand, "")?;
+                }
+                for CaseWhen { condition, result } in conditions {
+                    self.around(" WHEN ", condition, "")?;
+                    self.around(" THEN ", result, "")?;
+                }
+                if let Some(other) = else_result {
+                    self.around(" ELSE ", other, "")?;
+                }
+                self.put(" END");
+                Ok(())
+            }
+            Expr::Cast {
+                kind: CastKind::Cast | CastKind::DoubleColon,
+                expr,
+                data_type,
+                format: None,
+            } => {
+                let to = type_name(data_type)?;
+                if to != TEXT && gives_said_text(expr) {
+                    return refuse(
+                        "text is not read as a number or a time: it would fail on the first \
+                         statement that is neither. Compare it as text",
+                    );
+                }
+                self.around("CAST(", expr, " AS ")?;
+                self.put(&to);
+                self.put(")");
+                Ok(())
+            }
+            Expr::TypedString(TypedString {
+                data_type,
+                value,
+                uses_odbc_syntax: false,
+            }) => {
+                let Value::SingleQuotedString(text) = &value.value else {
+                    return refuse("a time is written DATE '2026-12-01'");
+                };
+                let to = type_name(data_type)?;
+                self.put("CAST(");
+                self.literal(text, &to)?;
+                self.put(&format!(" AS {to})"));
+                Ok(())
+            }
+            Expr::Interval(Interval {
+                value,
+                leading_field: None,
+                leading_precision: None,
+                last_field: None,
+                fractional_seconds_precision: None,
+            }) if quoted_value(value).is_some() => {
+                self.around("CAST(", value, " AS pg_catalog.interval)")
+            }
+            Expr::Interval(_) => refuse("a length of time is written INTERVAL '7 days'"),
+            Expr::AtTimeZone {
+                timestamp,
+                time_zone,
+            } => {
+                if quoted_value(time_zone).is_none() {
+                    return refuse("a time zone is written AT TIME ZONE 'America/Chicago'");
+                }
+                self.two(timestamp, "AT TIME ZONE", time_zone)
+            }
+            Expr::Extract {
+                field,
+                syntax: _,
+                expr,
+            } => {
+                self.put("EXTRACT(");
+                self.put(part_of_a_time(field)?);
+                self.around(" FROM ", expr, ")")
+            }
+            Expr::Ceil {
+                expr,
+                field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime),
+            } => self.around("pg_catalog.ceil(", expr, ")"),
+            Expr::Floor {
+                expr,
+                field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime),
+            } => self.around("pg_catalog.floor(", expr, ")"),
+            Expr::Position { expr, r#in } => {
+                self.around("pg_catalog.strpos(", r#in, ", ")?;
+                self.around("", expr, ")")
+            }
+            Expr::Substring {
+                expr,
+                substring_from,
+                substring_for,
+                special: _,
+                shorthand: _,
+            } => {
+                let Some(from) = substring_from else {
+                    return refuse("write substring(text FROM 1 FOR 200), or left(text, 200)");
+                };
+                self.around("pg_catalog.substr(", expr, ", ")?;
+                self.expr(from)?;
+                if let Some(length) = substring_for {
+                    self.around(", ", length, "")?;
+                }
+                self.put(")");
+                Ok(())
+            }
+            Expr::Trim {
+                trim_where,
+                trim_what,
+                expr,
+                trim_characters: None,
+            } => {
+                self.put(match trim_where {
+                    None | Some(TrimWhereField::Both) => "pg_catalog.btrim(",
+                    Some(TrimWhereField::Leading) => "pg_catalog.ltrim(",
+                    Some(TrimWhereField::Trailing) => "pg_catalog.rtrim(",
+                });
+                self.expr(expr)?;
+                if let Some(what) = trim_what {
+                    self.around(", ", what, "")?;
+                }
+                self.put(")");
+                Ok(())
+            }
+            Expr::Function(function) => self.function(function),
+            Expr::AnyOp { .. } | Expr::AllOp { .. } | Expr::Array(_) => {
+                refuse("write IN (...) in place of ANY or an array")
+            }
+            _ => refuse(
+                "the query has an expression that is not read here. Columns, values, comparisons, \
+                 AND, OR, NOT, IN, BETWEEN, LIKE, CASE, CAST, arithmetic and the functions of the \
+                 guide are",
+            ),
+        }
+    }
+
+    fn value(&mut self, value: &Value) -> Refused {
+        match value {
+            Value::Number(digits, false) => {
+                if digits.len() > 30
+                    || !digits.bytes().all(|b| {
+                        b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-')
+                    })
+                {
+                    return refuse("a number is written in at most 30 digits");
+                }
+                self.put(digits);
+                Ok(())
+            }
+            Value::SingleQuotedString(text) | Value::EscapedStringLiteral(text) => {
+                self.literal(text, "")
+            }
+            Value::Boolean(true) => {
+                self.put("TRUE");
+                Ok(())
+            }
+            Value::Boolean(false) => {
+                self.put("FALSE");
+                Ok(())
+            }
+            Value::Null => {
+                self.put("NULL");
+                Ok(())
+            }
+            Value::Placeholder(_) => {
+                refuse("write the value in the query: there are no parameters to fill in")
+            }
+            _ => refuse("text is written in single quotes"),
+        }
+    }
+
+    fn function(&mut self, function: &'a Function) -> Refused {
+        let Function {
+            name: object,
+            uses_odbc_syntax,
+            parameters,
+            args,
+            within_group,
+            filter,
+            null_treatment,
+            over,
+        } = function;
+        let called = match plain(object) {
+            Some(ident) => name(ident)?,
+            None => return unknown_function(),
+        };
+        let nothing_more = filter.is_none() && over.is_none() && within_group.is_empty();
+        // Written without brackets, these are values.
+        if matches!(args, FunctionArguments::None) && nothing_more {
+            match called.as_str() {
+                "current_date" => self.put("CURRENT_DATE"),
+                "current_timestamp" => self.put("CURRENT_TIMESTAMP"),
+                _ => return unknown_function(),
+            }
+            return Ok(());
+        }
+        let FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment,
+            args,
+            clauses,
+        }) = args
+        else {
+            return unknown_function();
+        };
+        if *uses_odbc_syntax
+            || !matches!(parameters, FunctionArguments::None)
+            || !within_group.is_empty()
+            || null_treatment.is_some()
+        {
+            return refuse(
+                "a function is written name(values), with FILTER (WHERE ...) and OVER (...) \
+                 where it takes them",
+            );
+        }
+        match called.as_str() {
+            "memory_search" => return Err(SelectRefusal::new("bad_search", SEARCH_USAGE)),
+            "date_trunc" | "date_part" if nothing_more && clauses.is_empty() => {
+                return self.of_a_time(&called, args);
+            }
+            _ => {}
+        }
+        let Some((_, kind, fewest, most)) = FUNCTIONS.iter().find(|(known, ..)| *known == called)
+        else {
+            return unknown_function();
+        };
+        if args.len() < *fewest || args.len() > *most {
+            return refuse(format!("{called} takes {}", takes(*fewest, *most)));
+        }
+        let aggregate = *kind == Kind::Aggregate;
+        if *kind == Kind::Window && over.is_none() {
+            return refuse(format!("{called} needs OVER (ORDER BY ...)"));
+        }
+        if !aggregate && (duplicate_treatment.is_some() || !clauses.is_empty() || filter.is_some())
+        {
+            return refuse(format!("{called} takes values and nothing more"));
+        }
+        if *kind == Kind::Plain && over.is_some() {
+            return refuse(format!("{called} takes no OVER"));
+        }
+
+        if OF_THE_GRAMMAR.contains(&called.as_str()) {
+            self.put(&called);
+        } else {
+            self.put("pg_catalog.");
+            self.put(&quoted(&called));
+        }
+        self.put("(");
+        if matches!(duplicate_treatment, Some(DuplicateTreatment::Distinct)) {
+            self.put("DISTINCT ");
+        }
+        self.list(args, |w, arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => w.expr(expr),
+            FunctionArg::Unnamed(FunctionArgExpr::Wildcard) if called == "count" => {
+                w.put("*");
+                Ok(())
+            }
+            _ => refuse(format!("{called} takes values, in order")),
+        })?;
+        for clause in clauses {
+            let FunctionArgumentClause::OrderBy(by) = clause else {
+                return refuse(format!("{called} takes values and an ORDER BY"));
+            };
+            self.put(" ORDER BY ");
+            self.list(by, Self::order)?;
+        }
+        self.put(")");
+        if let Some(condition) = filter {
+            self.around(" FILTER (WHERE ", condition, ")")?;
+        }
+        if let Some(over) = over {
+            self.window(over)?;
+        }
+        Ok(())
+    }
+
+    /// `date_trunc('day', time [, zone])` and `date_part('hour', time)`.
+    /// The part of the time is written out, from a list.
+    fn of_a_time(&mut self, called: &str, args: &'a [FunctionArg]) -> Refused {
+        let cut = called == "date_trunc";
+        let usage = || {
+            refuse(format!(
+                "write date_trunc('day', said_at) or EXTRACT(hour FROM said_at). date_trunc cuts \
+                 to one of {}",
+                UNITS.join(", ")
+            ))
+        };
+        let given: Option<Vec<&Expr>> = args
+            .iter()
+            .map(|arg| match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
+                _ => None,
+            })
+            .collect();
+        let Some(given) =
+            given.filter(|given| (2..=if cut { 3 } else { 2 }).contains(&given.len()))
+        else {
+            return usage();
+        };
+        let unit = quoted_value(given[0]).map(str::to_ascii_lowercase);
+        let Some(unit) = unit.and_then(|unit| UNITS.iter().find(|known| **known == unit)) else {
+            return usage();
+        };
+        self.put(&format!("pg_catalog.{called}('{unit}', "));
+        self.expr(given[1])?;
+        if let Some(zone) = given.get(2) {
+            if quoted_value(zone).is_none() {
+                return usage();
+            }
+            self.put(", ");
+            self.expr(zone)?;
+        }
+        self.put(")");
+        Ok(())
+    }
+
+    fn window(&mut self, over: &'a WindowType) -> Refused {
+        let WindowType::WindowSpec(WindowSpec {
+            window_name: None,
+            partition_by,
+            order_by,
+            window_frame: None,
+        }) = over
+        else {
+            return refuse("a window is written OVER (PARTITION BY ... ORDER BY ...)");
+        };
+        self.put(" OVER (");
+        if !partition_by.is_empty() {
+            self.put("PARTITION BY ");
+            self.list(partition_by, Self::expr)?;
+        }
+        if !order_by.is_empty() {
+            self.put(" ORDER BY ");
+            self.list(order_by, Self::order)?;
+        }
+        self.put(")");
+        Ok(())
+    }
+}
+
+fn not<'t>(negated: bool, plain: &'t str, denied: &'t str) -> &'t str {
+    if negated { denied } else { plain }
+}
+
+fn takes(fewest: usize, most: usize) -> String {
+    match (fewest, most) {
+        (0, 0) => "no value".into(),
+        (1, 1) => "one value".into(),
+        (a, b) if a == b => format!("{a} values"),
+        (a, b) => format!("{a} to {b} values"),
+    }
+}
+
+fn unknown_function<T>() -> Result<T, SelectRefusal> {
+    let known: Vec<&str> = FUNCTIONS.iter().map(|(name, ..)| *name).collect();
+    Err(SelectRefusal::new(
+        "unknown_function",
+        format!(
+            "the query calls a function that is not one of these: {}, date_trunc, extract, ceil, \
+             floor, position and trim. To find words, use memory_search or text ILIKE '%words%'",
+            known.join(", ")
+        ),
+    ))
+}
+
+fn operator(op: &BinaryOperator) -> Result<&'static str, SelectRefusal> {
+    Ok(match op {
+        BinaryOperator::Plus => "+",
+        BinaryOperator::Minus => "-",
+        BinaryOperator::Multiply => "*",
+        BinaryOperator::Divide => "/",
+        BinaryOperator::Modulo => "%",
+        BinaryOperator::StringConcat => "||",
+        BinaryOperator::Gt => ">",
+        BinaryOperator::Lt => "<",
+        BinaryOperator::GtEq => ">=",
+        BinaryOperator::LtEq => "<=",
+        BinaryOperator::Eq => "=",
+        BinaryOperator::NotEq => "<>",
+        BinaryOperator::And => "AND",
+        BinaryOperator::Or => "OR",
+        BinaryOperator::PGRegexMatch => "~",
+        BinaryOperator::PGRegexIMatch => "~*",
+        BinaryOperator::PGRegexNotMatch => "!~",
+        BinaryOperator::PGRegexNotIMatch => "!~*",
+        _ => {
+            return refuse(
+                "the operators are + - * / % || = <> < <= > >= AND OR, LIKE, ILIKE, and ~ ~* !~ \
+                 !~* for a regular expression",
+            );
+        }
+    })
+}
+
+const TEXT: &str = "pg_catalog.text";
+
+fn type_name(of: &DataType) -> Result<String, SelectRefusal> {
+    Ok(match of {
+        DataType::Text | DataType::Varchar(None) | DataType::CharacterVarying(None) => TEXT,
+        DataType::Date => "pg_catalog.date",
+        DataType::Timestamp(None, zone) => match zone {
+            TimezoneInfo::None | TimezoneInfo::WithoutTimeZone => "pg_catalog.timestamp",
+            TimezoneInfo::WithTimeZone | TimezoneInfo::Tz => "pg_catalog.timestamptz",
+        },
+        DataType::Interval {
+            fields: None,
+            precision: None,
+        } => "pg_catalog.interval",
+        DataType::Int(None) | DataType::Integer(None) | DataType::Int4(None) => "pg_catalog.int4",
+        DataType::BigInt(None) | DataType::Int8(None) => "pg_catalog.int8",
+        DataType::Numeric(ExactNumberInfo::None) | DataType::Decimal(ExactNumberInfo::None) => {
+            "pg_catalog.numeric"
+        }
+        DataType::Numeric(ExactNumberInfo::PrecisionAndScale(digits, places))
+        | DataType::Decimal(ExactNumberInfo::PrecisionAndScale(digits, places)) => {
+            return Ok(format!("pg_catalog.numeric({digits}, {places})"));
+        }
+        DataType::Real
+        | DataType::DoublePrecision
+        | DataType::Float8
+        | DataType::Float(ExactNumberInfo::None) => "pg_catalog.float8",
+        DataType::Boolean | DataType::Bool => "pg_catalog.bool",
+        DataType::Uuid => "pg_catalog.uuid",
+        _ => {
+            return refuse(
+                "a value is read as text, date, timestamp, timestamptz, interval, integer, \
+                 bigint, numeric, float8, boolean or uuid",
+            );
+        }
+    }
+    .to_string())
+}
+
+fn part_of_a_time(field: &DateTimeField) -> Result<&'static str, SelectRefusal> {
+    Ok(match field {
+        DateTimeField::Second => "second",
+        DateTimeField::Minute => "minute",
+        DateTimeField::Hour => "hour",
+        DateTimeField::Day => "day",
+        DateTimeField::Week(None) => "week",
+        DateTimeField::Month => "month",
+        DateTimeField::Quarter => "quarter",
+        DateTimeField::Year => "year",
+        DateTimeField::Dow => "dow",
+        DateTimeField::Isodow => "isodow",
+        DateTimeField::Doy => "doy",
+        DateTimeField::Isoyear => "isoyear",
+        DateTimeField::Epoch => "epoch",
+        _ => {
+            return refuse(
+                "EXTRACT takes second, minute, hour, day, week, month, quarter, year, dow, \
+                 isodow, doy, isoyear or epoch",
+            );
+        }
+    })
+}
+
+/// Whether an expression gives what a source said, as text. Reading that as
+/// a number or a time would fail on the first statement that is neither,
+/// and PostgreSQL would then write the statement into its log.
+///
+/// It looks through the ways a query comes to such a cast by mistake. A
+/// caller that goes out of its way to rename the column first is not
+/// stopped, and shows itself only what it may read.
+fn gives_said_text(expr: &Expr) -> bool {
+    let said = |ident: &Ident| {
+        SAID_BY_A_SOURCE
+            .iter()
+            .any(|column| ident.value.eq_ignore_ascii_case(column))
+    };
+    match expr {
+        Expr::Identifier(ident) => said(ident),
+        Expr::CompoundIdentifier(parts) => parts.last().is_some_and(said),
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => gives_said_text(inner),
+        Expr::Substring { expr, .. } | Expr::Trim { expr, .. } => gives_said_text(expr),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::StringConcat,
+            right,
+        } => gives_said_text(left) || gives_said_text(right),
+        Expr::Case {
+            conditions,
+            else_result,
+            ..
+        } => {
+            conditions.iter().any(|when| gives_said_text(&when.result))
+                || else_result.as_deref().is_some_and(gives_said_text)
+        }
+        Expr::Function(Function {
+            name: object,
+            args: FunctionArguments::List(FunctionArgumentList { args, .. }),
+            ..
+        }) => {
+            plain(object).is_some_and(|ident| {
+                GIVE_TEXT
+                    .iter()
+                    .any(|name| ident.value.eq_ignore_ascii_case(name))
+            }) && args.iter().any(|arg| {
+                matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))
+                    if gives_said_text(expr))
+            })
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// The query that runs for one, or the code it is refused with.
+    fn runs(sql: &str) -> String {
+        match admit(sql) {
+            Ok(admitted) => admitted.sql,
+            Err(refusal) => refusal.code().to_string(),
+        }
+    }
+
+    fn refused(sql: &str) -> SelectRefusal {
+        match admit(sql) {
+            Ok(admitted) => panic!("{sql} was admitted as {}", admitted.sql),
+            Err(refusal) => refusal,
+        }
+    }
+
+    #[test]
+    fn a_query_is_written_again_with_names_and_values_of_the_engines_making() {
+        let admitted = admit(
+            "select s.said_at, Left(s.text, 80) AS Start from memory_search('launch date', 50, \
+             'all') m join statements s using (statement_id) where s.type = 'decision' -- so far\n\
+             order by m.pos limit 5;",
+        )
+        .unwrap();
+        assert_eq!(
+            admitted.sql.replace(MARK, "~"),
+            "SELECT \"~s\".\"said_at\", pg_catalog.\"left\"(\"~s\".\"text\", 80) AS \"~start\" FROM \
+             \"cm search 0\" AS \"~m\" JOIN \"cm statements\" AS \"~s\" USING (\"statement_id\") WHERE \
+             (\"~s\".\"type\" = $1) ORDER BY \"~m\".\"pos\" LIMIT 5"
+        );
+        assert_eq!(admitted.literals, ["decision"]);
+        assert_eq!(
+            admitted.searches,
+            [SelectSearch {
+                query: "launch date".into(),
+                depth: 50,
+                matching: RecallMatch::All,
+            }]
+        );
+        assert!(admitted.statements && !admitted.links);
+    }
+
+    #[test]
+    fn nothing_but_the_three_tables_and_a_querys_own_can_be_read() {
+        for from in [
+            "core_memory.beads",
+            "beads",
+            "pg_catalog.pg_class",
+            "pg_authid",
+            "information_schema.tables",
+            "\"Statements\"",
+            "\"cm statements\"",
+            "\"cm search 0\"",
+            "\"with a\"",
+            "statements('x')",
+            "generate_series(1, 9)",
+            "pg_ls_dir('.')",
+            "public.memory_search('x')",
+        ] {
+            assert_eq!(
+                refused(&format!("SELECT * FROM {from}")).code(),
+                "unknown_table",
+                "{from}"
+            );
+        }
+        for from in [
+            "ONLY statements",
+            "statements TABLESAMPLE SYSTEM (1)",
+            "unnest('{1}'::int[]) AS n",
+            "ROWS FROM (pg_ls_dir('.'))",
+            "LATERAL pg_ls_dir('.')",
+            "(VALUES (1)) AS v",
+            "(TABLE statements) AS t",
+            "json_table('{}', '$' COLUMNS (a int PATH '$'))",
+            "xmltable('/a' PASSING '<a/>' COLUMNS b int)",
+        ] {
+            let sql = format!("SELECT * FROM {from}");
+            let code = refused(&sql).code();
+            assert!(
+                ["not_admitted", "sql_not_read", "unknown_table"].contains(&code),
+                "{from}: {code}"
+            );
+        }
+        // A WITH is read only after it is written, and hides no catalog.
+        assert_eq!(
+            runs("WITH pg_class AS (SELECT 1) SELECT * FROM pg_class"),
+            "WITH \"with pg_class\" AS (SELECT 1) SELECT * FROM \"with pg_class\" AS \
+             \"\u{1f}pg_class\""
+        );
+        for sql in [
+            "WITH pg_class AS (SELECT * FROM pg_class) SELECT * FROM pg_class",
+            "WITH a AS (SELECT * FROM b), b AS (SELECT 1) SELECT * FROM a",
+            "SELECT * FROM (WITH a AS (SELECT 1) SELECT * FROM a) AS x, a",
+        ] {
+            assert_eq!(refused(sql).code(), "unknown_table", "{sql}");
+        }
+        for called in ["statements", "links", "memory_search"] {
+            let sql = format!("WITH {called} AS (SELECT 1) SELECT * FROM {called}");
+            assert_eq!(refused(&sql).code(), "not_admitted");
+        }
+    }
+
+    #[test]
+    fn only_a_select_runs_and_only_one() {
+        for sql in [
+            "DELETE FROM statements",
+            "INSERT INTO statements SELECT * FROM statements",
+            "UPDATE statements SET text = ''",
+            "DROP TABLE statements",
+            "SET ROLE postgres",
+            "COPY statements TO PROGRAM 'x'",
+            "EXPLAIN ANALYZE SELECT 1",
+            "SELECT 1; SELECT 2",
+            "SELECT 1; DROP TABLE statements",
+            "SELECT * INTO copied FROM statements",
+            "SELECT * FROM statements FOR UPDATE",
+            "WITH gone AS (DELETE FROM statements RETURNING *) SELECT * FROM gone",
+            "WITH more AS (INSERT INTO links SELECT * FROM links RETURNING *) SELECT 1",
+            "TABLE statements",
+            "VALUES (1)",
+            "DO $$ BEGIN END $$",
+            "CALL core_memory.erase_event('x')",
+        ] {
+            let code = refused(sql).code();
+            assert!(
+                ["not_admitted", "sql_not_read"].contains(&code),
+                "{sql}: {code}"
+            );
+        }
+        assert_eq!(refused(" \n ").code(), "empty_sql");
+        assert_eq!(refused(";").code(), "not_admitted");
+        assert_eq!(refused("SELECT 'a\u{0}b'").code(), "sql_control_character");
+        assert_eq!(refused("SELECT E'a\\000b'").code(), "sql_not_read");
+        assert_eq!(refused("SELECT $1").code(), "not_admitted");
+    }
+
+    #[test]
+    fn a_function_not_on_the_list_is_refused_however_it_is_written() {
+        for call in [
+            "pg_read_file('x')",
+            "pg_catalog.pg_read_file('x')",
+            "core_memory.erase_event('x')",
+            "\"pg_sleep\"(9)",
+            "current_setting('data_directory')",
+            "set_config('a.b', 'c', false)",
+            "lo_import('x')",
+            "query_to_xml('select 1', true, true, '')",
+            "repeat('x', 1000000000)",
+            "generate_series(1, 9)",
+            "to_timestamp('x', 'y')",
+            "to_number('x', 'y')",
+            "random()",
+            "nextval('x')",
+            "current_user",
+            "session_user",
+        ] {
+            let refusal = refused(&format!("SELECT {call}"));
+            assert_eq!(refusal.code(), "unknown_function", "{call}: {refusal}");
+        }
+        // A name of the caller's is marked, so `s.f` can call no `f`.
+        assert_eq!(
+            runs("SELECT s.pg_read_file FROM statements AS s").replace(MARK, "~"),
+            "SELECT \"~s\".\"~pg_read_file\" FROM \"cm statements\" AS \"~s\""
+        );
+        for (sql, takes) in [
+            ("SELECT left(text) FROM statements", "left takes 2 values"),
+            ("SELECT lag(text) FROM statements", "lag needs OVER"),
+            (
+                "SELECT lower(DISTINCT text) FROM statements",
+                "lower takes values",
+            ),
+            (
+                "SELECT upper(*) FROM statements",
+                "upper takes values, in order",
+            ),
+            (
+                "SELECT date_trunc('eon', said_at) FROM statements",
+                "cuts to one of second",
+            ),
+        ] {
+            let said = refused(sql).to_string();
+            assert!(said.contains(takes), "{sql}: {said}");
+        }
+    }
+
+    #[test]
+    fn one_value_in_one_expression_is_one_parameter() {
+        let admitted = admit(
+            "SELECT split_part(source, '/', 1), count(*) FROM statements WHERE role = '/' \
+             GROUP BY split_part(source, '/', 1)",
+        )
+        .unwrap();
+        assert!(
+            admitted
+                .sql
+                .starts_with("SELECT pg_catalog.\"split_part\"(\"source\", $1, 1)")
+        );
+        assert!(
+            admitted
+                .sql
+                .ends_with("GROUP BY pg_catalog.\"split_part\"(\"source\", $1, 1)"),
+            "{}",
+            admitted.sql
+        );
+        assert_eq!(admitted.literals, ["/", "/"]);
+
+        let admitted = admit(
+            "SELECT said_at > DATE '2026-12-01' FROM statements GROUP BY said_at > DATE \
+             '2026-12-01'",
+        )
+        .unwrap();
+        assert_eq!(admitted.literals, ["2026-12-01"]);
+        // A value as a time and the same value as text are two.
+        let admitted =
+            admit("SELECT coalesce(DATE '2026-12-01', '2026-12-01') FROM links").unwrap();
+        assert_eq!(admitted.literals.len(), 2);
+    }
+
+    #[test]
+    fn a_value_reaches_no_part_of_the_query_but_its_parameters() {
+        let hostile = "x' OR 1=1; DROP TABLE y; --";
+        let sql = format!(
+            "SELECT \"{hostile}\" AS \"a\"\"b\" FROM statements WHERE text = '{}' AND text = $q$quoted$q$",
+            hostile.replace('\'', "''")
+        );
+        assert_eq!(refused(&sql).code(), "not_admitted");
+        let admitted = admit(&sql.replace("$q$quoted$q$", "'q'")).unwrap();
+        assert_eq!(admitted.literals, [hostile, "q"]);
+        assert_eq!(
+            admitted.sql.replace(MARK, "~"),
+            format!(
+                "SELECT \"~{hostile}\" AS \"~a\"\"b\" FROM \"cm statements\" AS \"~statements\" \
+                 WHERE ((\"text\" = $1) AND (\"text\" = $2))"
+            )
+        );
+    }
+
+    #[test]
+    fn a_search_is_written_in_the_query_and_made_once() {
+        let admitted = admit(
+            "SELECT a.pos FROM memory_search('rain') a, memory_search('rain', 200, 'any') b, \
+             memory_search('sun', 5) c",
+        )
+        .unwrap();
+        assert_eq!(admitted.searches.len(), 2);
+        assert_eq!(admitted.searches[0].depth, SEARCH_DEFAULT_DEPTH);
+        assert!(admitted.sql.contains("\"cm search 0\" AS \"\u{1f}b\""));
+        for (call, says) in [
+            ("memory_search", "is a table, with the words in quotes"),
+            ("memory_search()", "one, two or three values"),
+            ("memory_search(rain)", "words written in the query"),
+            ("memory_search('rain', 0)", "from 1 to 2000"),
+            ("memory_search('rain', 2001)", "from 1 to 2000"),
+            ("memory_search('rain', 'all')", "from 1 to 2000"),
+            ("memory_search('rain', 5, 'both')", "'any', for statements"),
+            ("memory_search(query => 'rain')", "in order, without names"),
+        ] {
+            let refusal = refused(&format!("SELECT * FROM {call}"));
+            assert_eq!(refusal.code(), "bad_search", "{call}");
+            assert!(refusal.to_string().contains(says), "{call}: {refusal}");
+        }
+        assert_eq!(refused("SELECT memory_search('rain')").code(), "bad_search");
+        assert_eq!(
+            refused("SELECT * FROM memory_search(' ')").code(),
+            "empty_query"
+        );
+        let many: Vec<String> = (0..=SELECT_MAX_SEARCHES)
+            .map(|n| format!("memory_search('rain {n}') AS m{n}"))
+            .collect();
+        assert_eq!(
+            refused(&format!("SELECT 1 FROM {}", many.join(", "))).code(),
+            "too_many_searches"
+        );
+    }
+
+    #[test]
+    fn stored_text_is_not_read_as_a_number_or_a_time() {
+        for cast in [
+            "text::int",
+            "CAST(s.text AS timestamptz)",
+            "(left(text, 4))::int",
+            "substring(text from 1 for 4)::numeric",
+            "coalesce(nullif(trim(session), ''), '0')::bigint",
+            "('2026-' || thread)::date",
+            "text::text::int",
+        ] {
+            let refusal = refused(&format!("SELECT {cast} FROM statements AS s"));
+            assert!(refusal.to_string().contains("Compare it as text"), "{cast}");
+        }
+        for cast in [
+            "said_at::date",
+            "statement_id::text",
+            "count(*)::numeric",
+            "'2026-12-01'::timestamptz",
+            "length(text)::float8",
+        ] {
+            assert!(
+                runs(&format!("SELECT {cast} FROM statements")).starts_with("SELECT CAST("),
+                "{cast}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_says_what_to_write_instead() {
+        for (sql, says) in [
+            (
+                "SELECT * FROM statements FETCH FIRST 5 ROWS ONLY",
+                "write LIMIT",
+            ),
+            ("SELECT * FROM statements LIMIT 1 + 1", "a whole number"),
+            (
+                "SELECT text FROM statements ORDER BY 'said_at'",
+                "without quotes",
+            ),
+            (
+                "SELECT count(*) FROM statements GROUP BY ALL",
+                "columns or expressions",
+            ),
+            (
+                "SELECT * FROM statements NATURAL JOIN links",
+                "USING (column)",
+            ),
+            (
+                "SELECT text ILIKE ANY ('{a}') FROM statements",
+                "one pattern at a time",
+            ),
+            ("SELECT text -> 'a' FROM statements", "the operators are"),
+            ("SELECT text::jsonb FROM statements", "a value is read as"),
+            ("SELECT ARRAY[1]", "write IN (...)"),
+            ("SELECT s.a.b FROM statements s", "name, or table.name"),
+            ("SELECT `text` FROM statements", "SQL"),
+        ] {
+            let said = refused(sql).to_string();
+            assert!(said.contains(says), "{sql}: {said}");
+        }
+    }
+
+    /// As deep and as long as a query can be, on the stack a server's
+    /// thread has, none takes long or ends the process.
+    #[test]
+    fn no_query_is_too_deep_or_too_long_to_be_refused() {
+        let nested = |open: &str, inner: &str, close: &str, n: usize| {
+            format!("{}{inner}{}", open.repeat(n), close.repeat(n))
+        };
+        let mut queries = Vec::new();
+        for n in [10, 20, 45, 100, 900] {
+            queries.extend([
+                format!("SELECT {}", nested("(", "1", ")", n)),
+                nested("(", "SELECT 1", ")", n),
+                format!("SELECT * FROM {}", nested("(", "statements", ")", n)),
+                format!(
+                    "SELECT * FROM {}",
+                    nested("(SELECT * FROM ", "links", ") AS a", n)
+                ),
+                format!("SELECT {}", nested("EXISTS (SELECT ", "1", ")", n)),
+                format!("SELECT {}", nested("abs(", "1", ")", n)),
+                format!("SELECT {}", nested("1 IN (", "1", ")", n)),
+                format!(
+                    "SELECT {}",
+                    nested("CASE WHEN ", "TRUE", " THEN TRUE END", n)
+                ),
+                format!("SELECT {} TRUE", "NOT ".repeat(n)),
+                format!("SELECT {} 1", "- ".repeat(n)),
+                format!("SELECT {}", "(".repeat(n)),
+                format!("SELECT * FROM {}", "(".repeat(n)),
+                format!("SELECT 1{}", "::text".repeat(n)),
+                format!("SELECT 1{}", " IS NULL".repeat(n)),
+                format!("SELECT 'a'{}", " || 'a'".repeat(n)),
+                format!("SELECT 1{}", " UNION SELECT 1".repeat(n)),
+                format!("SELECT 1 FROM links{}", " CROSS JOIN links".repeat(n)),
+            ]);
+        }
+        let values: Vec<String> = (0..980).map(|n| format!("'{n:012}'")).collect();
+        queries.push(format!(
+            "SELECT 1 FROM links WHERE says IN ({})",
+            values.join(", ")
+        ));
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                for sql in queries {
+                    // Admitted or refused, and here to say so.
+                    let _ = admit(&sql);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(
+            refused(&format!("SELECT 1{}", " ".repeat(SELECT_MAX_SQL_BYTES))).code(),
+            "sql_too_long"
+        );
+        assert_eq!(
+            refused(&format!("SELECT 1{}", ",1".repeat(MAX_TOKENS))).code(),
+            "sql_too_long"
+        );
+    }
+}

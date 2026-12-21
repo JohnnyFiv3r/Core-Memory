@@ -6,8 +6,8 @@ use core_memory_contract::{
     Abstention, BeadId, CallId, CatalogRef, Checkpoint, CheckpointReceipt, ChunkFacets, ChunkId,
     ChunkReadRecord, ChunkRecord, ChunkerRef, CompressorRef, ErasureRecord, EventDetails, EventId,
     EventKey, EventRecord, IdKey, ProfileRef, ReadDecision, ReadSpan, ReaderRef, RecallAnswer,
-    RevisionRecord, SearchAnswer, Sha256Digest, SpanKind, TimeBasis, Timestamp, ToolCallDetails,
-    ToolOutcomeRecord, ToolStatus, TypeRef,
+    RevisionRecord, SearchAnswer, SelectAnswer, Sha256Digest, SpanKind, TimeBasis, Timestamp,
+    ToolCallDetails, ToolOutcomeRecord, ToolStatus, TypeRef,
 };
 use core_memory_core::store::{
     AdmissionCommit, AdmissionWrite, BeadsOf, CallFinish, CallFinished, Change, CheckpointAdvance,
@@ -17,7 +17,9 @@ use core_memory_core::store::{
     PermittedChunk, PinKind, PinResult, Purpose, ReadBatch, ScopeInfo, ScopeState, Sending, Store,
     StoredEvent, WorkCounts, WorkItem, WorkNext, WorkUpdate,
 };
-use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, Sources, StoreError};
+use core_memory_core::{
+    RecallQuery, ScopeGrants, SearchQuery, SelectError, SelectQuery, Sources, StoreError,
+};
 use postgres::types::{Json, ToSql};
 use postgres::{Client, GenericClient, IsolationLevel, Row, SimpleQueryMessage, Transaction};
 use time::OffsetDateTime;
@@ -1178,6 +1180,17 @@ impl Store for PostgresStore {
     fn search(&mut self, query: &SearchQuery) -> Result<SearchAnswer, StoreError> {
         let answer = self.read_search(query);
         self.settled(answer)
+    }
+
+    fn select(
+        &mut self,
+        query: &SelectQuery,
+        found: &[SearchAnswer],
+    ) -> Result<SelectAnswer, SelectError> {
+        match self.read_select(query, found) {
+            Err(SelectError::Store(e)) => self.settled(Err(e)).map_err(SelectError::Store),
+            answer => answer,
+        }
     }
 
     fn claim_reads(

@@ -4,6 +4,7 @@
 #![cfg(feature = "postgres-tests")]
 #![allow(clippy::unwrap_used)]
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -179,6 +180,83 @@ fn the_quickstart_stores_once_and_replays_after() {
     assert_eq!(scopes.len(), 1);
     assert_eq!(scopes[0]["scope"], "acme");
     assert_eq!(scopes[0]["live_events"], 4);
+}
+
+#[test]
+fn select_runs_a_query_of_the_callers_own() {
+    let q = Quickstart::ready();
+    q.ok(&["ingest", "--input", "events.jsonl"]);
+    let sql = "SELECT s.source, s.text FROM memory_search('Northwind renewal', 1) AS m \
+               JOIN statements AS s USING (statement_id)";
+    let answer = &q.ok(&["select", sql, "--scope", "acme"])[0];
+    assert_eq!(answer["columns"], json!(["source", "text"]));
+    assert_eq!(answer["rows"][0][0], "salesforce/prod");
+    assert_eq!(answer["searches"][0]["found"], "matched");
+
+    // As text, and from standard input, where a shell's own quotes are no
+    // trouble. What is logged holds neither the query nor its rows.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_core-memory"))
+        .args(["select", "--text", "-"])
+        .current_dir(q.dir.path())
+        .env("CORE_MEMORY_DATABASE_URL", &q.db.url)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(sql.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = String::from_utf8(output.stdout.clone()).unwrap();
+    assert!(
+        text.starts_with("1 row. Each is [source, text].\n"),
+        "{text}"
+    );
+    assert!(text.contains("[\"salesforce/prod\","), "{text}");
+    let logged = stderr(&output);
+    assert!(logged.contains("\"selected\""), "{logged}");
+    assert!(
+        !logged.contains("Northwind") && !logged.contains("SELECT"),
+        "{logged}"
+    );
+
+    // The help holds what an agent needs to write one.
+    let help = String::from_utf8(q.run(&["select", "--help"]).stdout).unwrap();
+    for part in ["ended_known_at", "outward", "memory_search('launch date')"] {
+        assert!(help.contains(part), "{part}");
+    }
+
+    for (args, problem) in [
+        (
+            &["select", "DROP TABLE statements"][..],
+            "only a SELECT is run",
+        ),
+        (
+            &["select", "SELECT txt FROM statements"],
+            "\"txt\" does not exist",
+        ),
+        (
+            &["select", "SELECT 1", "--scope", "elsewhere"],
+            "not enrolled",
+        ),
+        (
+            &["select", "SELECT 1", "--max-chars", "999"],
+            "max_chars must be",
+        ),
+    ] {
+        let refused = q.run(args);
+        assert_eq!(refused.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&refused).contains(problem),
+            "{args:?}: {}",
+            stderr(&refused)
+        );
+    }
 }
 
 #[test]
@@ -961,6 +1039,7 @@ fn a_command_whose_output_no_one_reads_fails_without_a_crash() {
         &["scope", "pause", "acme"],
         &["export"],
         &["recall", "Northwind"],
+        &["select", "SELECT text FROM statements"],
     ] {
         // A pipe whose reading end is already closed.
         let (reader, writer) = std::io::pipe().unwrap();

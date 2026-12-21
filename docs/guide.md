@@ -123,6 +123,7 @@ back unless it is given `recall`.
 | `GET /v1/checkpoints?scope=&key=` | A reader's stored position. |
 | `POST /v1/recall` | `{"query": "..."}`. The stored text that holds the words, with what a judge said of it. JSON, or plain text with `Accept: text/plain`. See [Recalling](#recalling). |
 | `POST /v1/search` | `{"query": "...", "depth": 500}`. The beads that match, as IDs, up to 2000 deep. See [Searching for IDs](#searching-for-ids). |
+| `POST /v1/select` | `{"sql": "SELECT ..."}`. The rows of a query of the caller's own over the stored statements. JSON, or plain text with `Accept: text/plain`. See [Asking in SQL](#asking-in-sql). |
 | `GET /v1/ready` | 503 with the kind of problem: `store_unavailable`, `store_refused` (the database will not let the engine in as it is configured) or `schema_mismatch`. |
 | `GET /v1/health` | 200 while the process is up. |
 | `GET /v1/openapi.json` | OpenAPI 3.1, generated from the contract types. |
@@ -1508,6 +1509,101 @@ of a real store, of about 1,300 bytes each, it took about 0.3 seconds.
 [Selecting over memory](#selecting-over-memory) shows the IDs joined to the
 store in one query.
 
+### Asking in SQL
+
+A recall finds statements by their words. Some questions are not about
+words: how many decisions were made in November, what was said last in a
+session, which statements were replaced and by what. For those, write the
+`SELECT` and the engine runs it:
+
+```bash
+core-memory select --text "
+    SELECT s.said_at, s.role, s.status, s.text
+      FROM memory_search('launch date') AS m
+      JOIN statements AS s USING (statement_id)
+     WHERE s.status = 'current'
+     ORDER BY m.pos LIMIT 10"
+```
+
+```bash
+curl -s localhost:7600/v1/select -H "Authorization: Bearer $TOKEN" \
+    -d '{"sql": "SELECT type, status, count(*) FROM statements GROUP BY 1, 2"}'
+```
+
+```json
+{"columns": ["type", "status", "count"],
+ "rows": [["decision", "current", 15], ["decision", "superseded", 1], …]}
+```
+
+There are three tables, and no others can be reached:
+
+| Table | A row is |
+|---|---|
+| `statements` | A stored message (a long one has a row for each part) or tool call: `statement_id`, `said_at`, `said_by`, `role`, `source`, `scope`, `session`, `thread`, `kind`, `type`, `status`, `text` and more. |
+| `links` | How a judge read two statements to relate, from each end: `statement_id`, `says`, `other_id`, `kind`, `outward`. |
+| `memory_search('words')` | What a search finds, best first: `pos`, `statement_id`, `rank`, `by`, `distance`. It may take a depth, 200 unless given and 2000 at most, and `'any'` or `'all'`. |
+
+`core-memory select --help` lists every column with what it means, and
+queries to start from. The HTTP API's own description holds the same text.
+`-` in place of the query reads it from standard input, which spares its
+quotes from the shell.
+
+What became of a statement, step by step, from whatever a search finds
+first:
+
+```bash
+core-memory select --text - <<'SQL'
+WITH RECURSIVE history AS (
+    SELECT statement_id, 0 AS step FROM memory_search('hosted checkout', 1)
+    UNION
+    SELECT l.other_id, h.step + 1
+      FROM history AS h JOIN links AS l USING (statement_id)
+     WHERE l.kind = 'leadsto' AND h.step < 3)
+SELECT s.said_at, s.role, s.status, min(h.step) AS step, s.text
+  FROM history AS h JOIN statements AS s USING (statement_id)
+ GROUP BY s.said_at, s.role, s.status, s.text
+ ORDER BY s.said_at
+SQL
+```
+
+Things to know:
+
+- **It only reads, and only what a recall could.** A token needs `recall`
+  for it, and the tables hold the scopes the token may recall from. The
+  query is not run as it was written: the engine reads it and writes its
+  own from the parts it knows, so a table, a function or a clause that is
+  not on its list is refused, with what to write instead. Most of what a
+  `SELECT` is made of is there: `WITH` and `WITH RECURSIVE`, joins,
+  `UNION`, grouping, windows, subqueries, `CASE`, regular expressions.
+- **`status` is a reading where a judge gave it.** `superseded` and
+  `withdrawn` are what a judge model made of a later statement, as
+  [What a judge's arrow is worth](#what-a-judges-arrow-is-worth) says.
+  `revised` is a fact: the source sent a later version. `ended` stands for
+  either of the first two where the later statement is in a scope the
+  caller may not read, and names nothing. A change a judge has proposed
+  and not checked yet is in no column: the statement is current, and a
+  recall says what is proposed.
+- **An answer is kept short.** It holds at most 1,000 rows and, in either
+  form, 20,000 characters unless `--max-chars` or `max_chars` says
+  otherwise. Whole rows are left out from the end, `left_out` counts them,
+  and `OFFSET` reads on. Long texts fill an answer soon: take
+  `left(s.text, 300)`, or fewer columns.
+- **It is stopped after the time one search may take**
+  (`store.search_timeout_ms`). A query that reads the text of every
+  statement costs what the store holds, about 10 microseconds each. Start
+  from `memory_search`, or keep to a span of `said_at`, on a large store.
+- **A search is a search.** `memory_search` runs before the query, on the
+  terms of [Searching for IDs](#searching-for-ids): with an embedder its
+  words are sent to be given a vector, unless `--search words` or
+  `"search": "words"` says not to. `searches` in the answer says what each
+  one came to, and that a count over it counts only what it gave.
+- **Times are in UTC**, and a day is a day of UTC. For another,
+  `date_trunc('day', said_at, 'America/Chicago')`.
+
+A program with a database login of its own reads the views instead, in
+SQL that nothing limits: see
+[Selecting over memory](#selecting-over-memory).
+
 ### Searching some sources only
 
 Every event carries the name of its source, `source_ns`. A recall or a
@@ -2130,6 +2226,9 @@ scope with `core_memory.set_scope_state`, erase with `core_memory.erase_*`,
 and your change and the engine's commit together.
 
 ### Selecting over memory
+
+This is for a role that reads the database itself. Without one, the engine
+runs a query for its caller: see [Asking in SQL](#asking-in-sql).
 
 A search gives IDs and the views give everything else, so a question whose
 answer is a list, a count or a span of time is one query. Pass a search

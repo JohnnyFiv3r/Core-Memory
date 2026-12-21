@@ -62,6 +62,11 @@ them. Without a cap JSON is whole and text takes at most 20,000. Text says
 nothing the answer does not, and no line of a statement's text can pass for
 a line the engine wrote.
 
+A caller may also ask in SQL: `select` runs one `SELECT` of the caller's
+own over three tables, the statements, a judge's links and what a search
+finds, in the scopes it may recall from. It reads and keeps nothing, and
+asks no model but the embedder of its searches.
+
 PostgreSQL is the only store and the system of record. The engine owns the
 `core_memory` schema. A host such as memoriesQL runs the engine against its
 own database, governs it through SQL functions, and reads its tables.
@@ -393,6 +398,16 @@ Tests fail if a function or a store call takes another lock first.
 - A column that holds what a source said, or a hash of it, is excluded
   from planner statistics (`SET STATISTICS 0`). The source's own time
   (`time_at`) is such a column.
+- A caller's SQL is never sent to the database. `admit.rs` in the core
+  parses it and writes a query of its own from closed lists of tables,
+  functions, types and clauses; every quoted value is a parameter. What is
+  not on a list is refused, never passed through, and a new clause of the
+  parser breaks the build. Nothing added to those lists may read a table,
+  set anything, take a name or a query as text, or make a value much
+  larger than what it was given. The scopes a caller may recall from are
+  in the definition of every table such a query reads.
+- What a refused query is told may hold what its caller wrote, and never
+  stored text. It goes to the caller and to no log.
 
 ### 10. Nothing is sent without a permit
 

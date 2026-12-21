@@ -16,6 +16,7 @@ mod judge;
 pub mod migrate;
 mod pool;
 mod recall;
+mod select;
 mod store;
 #[cfg(feature = "testing")]
 pub mod testing;

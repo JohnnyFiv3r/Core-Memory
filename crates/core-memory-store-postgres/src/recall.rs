@@ -53,7 +53,7 @@ const QUERY: &str =
 const STEMS: &str = "pg_catalog.tsvector_to_array(pg_catalog.to_tsvector(\
                      'pg_catalog.english'::pg_catalog.regconfig, $1))";
 /// Arrows that say two beads cannot both hold.
-const DISPUTING: &str = "(SELECT a.arrow FROM core_memory.arrows AS a WHERE a.disputes)";
+pub(crate) const DISPUTING: &str = "(SELECT a.arrow FROM core_memory.arrows AS a WHERE a.disputes)";
 
 /// The bead that ended the bead aliased `bead`, as an expression: the bead
 /// whose arrow replaced or withdrew it, or else the bead that stands in its
@@ -69,7 +69,7 @@ const DISPUTING: &str = "(SELECT a.arrow FROM core_memory.arrows AS a WHERE a.di
 /// that may end a bead names them (`edges_ended_once_idx`), so that each
 /// step along a chain is one probe of that index. A test holds the list to
 /// the directory's flags.
-fn ender_of(bead: &str) -> String {
+pub(crate) fn ender_of(bead: &str) -> String {
     format!(
         "coalesce(
              (SELECT x.from_bead FROM core_memory.edges AS x
@@ -207,7 +207,7 @@ struct Searched {
 }
 
 /// Sets the limit for the statements that follow in this transaction.
-fn limit_statements(tx: &mut Transaction<'_>, ms: u128) -> Result<(), StoreError> {
+pub(crate) fn limit_statements(tx: &mut Transaction<'_>, ms: u128) -> Result<(), StoreError> {
     tx.query_one(
         "SELECT pg_catalog.set_config('statement_timeout', $1, true)",
         &[&ms.to_string()],

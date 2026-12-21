@@ -62,6 +62,28 @@ statements under `beads`, what was said in `chunks[].text`, and `ended_by`
 naming the later statement where one was replaced. Tell the user that
 `core-memory` can be upgraded.
 
+## Counting, listing, and following what led to what
+
+`recall` finds statements by their words. For a question of another kind
+(how many, the last ones, everything decided in a week, what a decision
+led to), write one `SELECT` over the same memory:
+
+```bash
+core-memory select --text --scope "${CORE_MEMORY_SCOPE:-claude-code}" - <<'SQL'
+SELECT s.said_at, s.role, s.status, left(s.text, 400)
+  FROM statements AS s
+ WHERE s.said_at >= '2026-12-01' AND s.text ILIKE '%page size%'
+ ORDER BY s.said_at DESC LIMIT 20
+SQL
+```
+
+`core-memory select --help` lists the tables (`statements`, `links` and
+`memory_search('words')`), their columns, and queries to start from. Read it
+before the first one. A query that is refused is told what to write
+instead. Each row is one line of JSON, in the order of the columns the
+first line names. If the command does not know `select`, it is older than
+this skill: use `recall`.
+
 ## What a relationship is worth
 
 A relationship is a reading. A judge model made it when the later

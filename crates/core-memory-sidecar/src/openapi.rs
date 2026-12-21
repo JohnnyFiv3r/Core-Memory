@@ -7,8 +7,10 @@ use schemars::generate::SchemaSettings;
 use serde_json::{Value, json};
 
 use core_memory_contract::{
-    AdmissionOutcome, RecallAnswer, RecallRequest, SearchAnswer, SearchRequest, SourceEvent,
+    AdmissionOutcome, RecallAnswer, RecallRequest, SearchAnswer, SearchRequest, SelectAnswer,
+    SelectRequest, SourceEvent,
 };
+use core_memory_core::SELECT_GUIDE;
 
 use crate::server::{
     BatchRequest, BatchResponse, CheckpointResponse, ErrorResponse, ReadyResponse,
@@ -29,6 +31,8 @@ pub fn document() -> Value {
     let recall_answer = generator.subschema_for::<RecallAnswer>();
     let search_request = generator.subschema_for::<SearchRequest>();
     let search_answer = generator.subschema_for::<SearchAnswer>();
+    let select_request = generator.subschema_for::<SelectRequest>();
+    let select_answer = generator.subschema_for::<SelectAnswer>();
     let schemas = generator.take_definitions(true);
 
     let json_body = |schema: &schemars::Schema| json!({"application/json": {"schema": schema}});
@@ -163,6 +167,28 @@ pub fn document() -> Value {
                     },
                 },
             },
+            "/v1/select": {
+                "post": {
+                    "operationId": "select",
+                    "summary": "The rows of one SELECT of the caller's own over the stored statements, how they relate and what a search finds",
+                    "description": format!("For what a recall's words cannot ask: lists, counts, spans of time, joins. The query reads the scopes the token may recall from, or those of them the request names, and nothing else; it can change nothing. It is read here and written again before it runs, so a table, a function or a clause that is not known is refused, with what to write instead. Text comes verbatim. At most 1,000 rows are given, and rows are left out from the end until the answer, as it is sent, takes at most `max_chars` characters, 20,000 unless the request says otherwise; `left_out` counts them. The answer is JSON unless the request's `Accept` names `text/plain` first. Each `memory_search` is made as `/v1/search` makes one, and sends its words to an embedder on the same terms.\n\n```\n{SELECT_GUIDE}\n```"),
+                    "security": [{"bearer": []}],
+                    "requestBody": {"required": true, "content": json_body(&select_request)},
+                    "responses": {
+                        "200": {"description": "The rows, in the query's order, as arrays in the order of `columns`. `searches` says what each search of the query found, or that it could not look", "content": {"application/json": {"schema": &select_answer}, "text/plain": {"schema": {"type": "string"}}}},
+                        "400": error_response("The body is not a select request, or the query is at fault, and `message` says what to write instead: empty_sql, sql_too_long, sql_control_character, sql_not_read, not_admitted, unknown_table, unknown_function, bad_search, too_many_searches, empty_query, query_too_long, sql_refused (by the database), too_slow, bad_max_chars or bad_scopes"),
+                        "401": error_response("Missing or unknown bearer token. Answered before any of the body is read"),
+                        "403": error_response("The token may not recall from a scope the request names (scope_not_granted), or from any scope (recall_not_granted)"),
+                        "408": error_response("The request body did not arrive in time"),
+                        "413": error_response("The request body is over the server's limit"),
+                        "503": {
+                            "description": "The store cannot answer right now, or the engine could not read the query now (not_read_now). Retry after the given delay",
+                            "headers": {"Retry-After": {"schema": {"type": "integer"}, "description": "Seconds"}},
+                            "content": json_body(&error),
+                        },
+                    },
+                },
+            },
             "/v1/ready": {
                 "get": {
                     "operationId": "readiness",
@@ -249,5 +275,14 @@ mod tests {
         assert!(schemas.contains_key("SearchRequest"));
         assert!(schemas.contains_key("SearchAnswer"));
         assert!(doc["paths"]["/v1/search"]["post"].is_object());
+        assert!(schemas.contains_key("SelectRequest"));
+        assert!(schemas.contains_key("SelectAnswer"));
+        let select = &doc["paths"]["/v1/select"]["post"];
+        let answers = &select["responses"]["200"]["content"];
+        assert!(answers["application/json"]["schema"].is_object());
+        assert_eq!(answers["text/plain"]["schema"]["type"], "string");
+        // A caller that has only this document knows what it may ask.
+        let guide = select["description"].as_str().unwrap();
+        assert!(guide.contains("memory_search('words'"), "{guide}");
     }
 }

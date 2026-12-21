@@ -44,6 +44,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 serde_json_canonicalizer = "0.4"
 sha2 = "0.11"
 socket2 = "0.6"
+sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
