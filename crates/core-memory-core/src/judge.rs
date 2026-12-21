@@ -2083,11 +2083,12 @@ pub fn judgment(shown: &Shown, judged: &Judged, recording: Recording<'_>) -> Jud
             continue;
         };
         if recording.hold && arrow.disputes() {
-            // A contradiction is shown to every later read while it is
-            // open, and nothing closes one that should not have been
-            // written. It waits for its check as an arrow that ends
-            // currency does: the later statement is checked against the
-            // earlier.
+            // While a contradiction is open its beads are taken first for
+            // the window of each later read, newest first and up to
+            // max_conflict_beads, and nothing closes one that should not
+            // have been written. It waits for its check as an arrow that
+            // ends currency does: the later statement is checked against
+            // the earlier.
             let (earlier, later) =
                 in_time_order(listing.beads[pair.other], listing.beads[pair.new]);
             disputes.push(DisputeWrite {

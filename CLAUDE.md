@@ -194,7 +194,8 @@ operator's, never the engine's: no code here finds, ranks or proposes one.
   anything else, whoever writes it.
 - An arrow that changes what a reader takes as current is written only
   after a check, made without the first read, gives it again. So is a
-  contradiction: it is shown to every later read while it is open, and an
+  contradiction: while it is open its memories are taken first for the
+  window of each later read, the most recent first, up to a limit, and an
   edge is never deleted. A check shows the bead the arrows run from, the
   beads they are about, what the first read showed between them in time,
   and a bounded number of beads that followed. Those that followed are
