@@ -307,7 +307,13 @@ impl Engine {
                 .filter(|statement| !known.contains_key(statement))
                 .copied()
                 .collect();
-            let before = of.statements.len() - statements.len();
+            // Answered already, by a question of this query's own.
+            let before = of
+                .statements
+                .iter()
+                .filter_map(|statement| known.get(statement))
+                .filter(|statement| statement.answer.is_some())
+                .count();
             let mut made = MatchTally::default();
             if !statements.is_empty() {
                 let asking = MatchQuery {

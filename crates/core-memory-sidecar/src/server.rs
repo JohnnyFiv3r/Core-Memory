@@ -42,6 +42,7 @@ use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_service::Service;
 
 use crate::config::{HttpConfig, Loaded, grants_from};
@@ -68,6 +69,11 @@ struct Grants(ScopeGrants);
 #[derive(Debug, Clone)]
 struct Recalls(ScopeGrants);
 
+/// Most requests whose questions a model is asked at once; another waits
+/// for its turn. Each holds a thread until the model has answered, and
+/// events are admitted on threads of the same pool.
+const ASKING_AT_ONCE: usize = 16;
+
 /// Shared server state.
 #[derive(Debug)]
 pub struct AppState {
@@ -77,6 +83,8 @@ pub struct AppState {
     ask: Option<Box<dyn EmbedTransport>>,
     /// Asks a caller's questions of statements, if the engine has a matcher.
     matcher: Option<Box<dyn ModelTransport>>,
+    /// A place for each request whose questions are being asked.
+    asking: Arc<Semaphore>,
     tokens: Vec<Token>,
     max_batch: usize,
     max_body_bytes: usize,
@@ -303,6 +311,7 @@ pub fn prepare(loaded: &Loaded) -> Result<Prepared, Stop> {
         pool,
         ask,
         matcher,
+        asking: Arc::new(Semaphore::new(ASKING_AT_ONCE)),
         tokens,
         max_batch: http.max_batch_events,
         max_body_bytes: http.max_body_bytes,
@@ -875,6 +884,14 @@ fn refused(state: &AppState, refusal: impl Into<SelectRefusal>) -> Response {
     response
 }
 
+/// Waits for a turn to have the matcher asked. Whoever holds it gives it up
+/// when the model has answered, even where the caller has gone meanwhile.
+/// Without a matcher nothing is asked, and there is no turn to wait for.
+async fn turn_to_ask(state: &AppState) -> Option<OwnedSemaphorePermit> {
+    state.matcher.as_ref()?;
+    Arc::clone(&state.asking).acquire_owned().await.ok()
+}
+
 /// Logs what went wrong with calls to the matcher that an answer was given
 /// without, by code.
 fn log_problems(problems: &[&'static str]) {
@@ -1005,10 +1022,16 @@ async fn post_select(State(state): State<Arc<AppState>>, request: Request) -> Re
         Ok(query) => query,
         Err(refusal) => return refused(&state, refusal),
     };
+    let turn = if query.admitted.matches.is_empty() {
+        None
+    } else {
+        turn_to_ask(&state).await
+    };
     let sending = Arc::clone(&state);
     answered(
         state,
         move |st, store| {
+            let _turn = turn;
             let (ask, matcher) = (st.ask.as_deref(), st.matcher.as_deref());
             match st.engine.select(store, ask, matcher, &query) {
                 Ok(selected) => {
@@ -1045,19 +1068,23 @@ async fn post_match(State(state): State<Arc<AppState>>, request: Request) -> Res
         Ok(query) => query,
         Err(refusal) => return refused(&state, refusal),
     };
+    let turn = turn_to_ask(&state).await;
     let sending = Arc::clone(&state);
     answered(
         state,
-        move |st, store| match st
-            .engine
-            .match_statements(store, st.matcher.as_deref(), &query)
-        {
-            Ok(matched) => {
-                log_problems(&matched.problems);
-                Ok(Ok(matched.answer))
+        move |st, store| {
+            let _turn = turn;
+            match st
+                .engine
+                .match_statements(store, st.matcher.as_deref(), &query)
+            {
+                Ok(matched) => {
+                    log_problems(&matched.problems);
+                    Ok(Ok(matched.answer))
+                }
+                Err(SelectError::Refused(refusal)) => Ok(Err(refusal)),
+                Err(SelectError::Store(e)) => Err(e),
             }
-            Err(SelectError::Refused(refusal)) => Ok(Err(refusal)),
-            Err(SelectError::Store(e)) => Err(e),
         },
         move |answer| match answer {
             Ok(answer) => axum::Json(answer).into_response(),
@@ -1258,7 +1285,7 @@ pub async fn serve(
         // the answer. Its request is still answered.
         .half_close(true);
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-    let slots = Arc::new(tokio::sync::Semaphore::new(limits.max_connections.max(1)));
+    let slots = Arc::new(Semaphore::new(limits.max_connections.max(1)));
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
         // A slot is taken before a connection is accepted, so past the

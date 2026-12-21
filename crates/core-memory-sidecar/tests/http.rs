@@ -4,6 +4,10 @@
 #![cfg(feature = "postgres-tests")]
 #![allow(clippy::unwrap_used)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
@@ -905,65 +909,94 @@ fn a_callers_own_query_is_answered_on_a_recalls_terms() {
 }
 
 /// A model on a port of its own that says yes of each statement that holds
-/// `because`, while `down` is false, and answers 503 otherwise.
-fn matching_model(down: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::net::SocketAddr {
-    use std::io::{BufRead, Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-            let mut length = 0usize;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':')
-                    && name.eq_ignore_ascii_case("content-length")
-                {
-                    length = value.trim().parse().unwrap_or(0);
-                }
+/// `because`.
+#[derive(Default)]
+struct MatchingModel {
+    /// It answers 503.
+    down: AtomicBool,
+    /// It takes a call and answers once this is false again.
+    held: AtomicBool,
+    /// Calls it has taken so far.
+    calls: AtomicUsize,
+}
+
+impl MatchingModel {
+    fn start() -> (Arc<Self>, std::net::SocketAddr) {
+        let model = Arc::new(Self::default());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = Arc::clone(&model);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let model = Arc::clone(&serving);
+                std::thread::spawn(move || model.answer(stream));
             }
-            let mut body = vec![0u8; length];
-            if reader.read_exact(&mut body).is_err() {
-                continue;
+        });
+        (model, addr)
+    }
+
+    fn answer(&self, mut stream: std::net::TcpStream) {
+        use std::io::{BufRead, Read, Write};
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        let mut length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                break;
             }
-            let request: Value = serde_json::from_slice(&body).unwrap();
-            let listing: Value =
-                serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
-            let answers: Vec<Value> = listing["statements"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|s| {
-                    let yes = s["text"].as_str().unwrap().contains("because");
-                    json!({"id": s["id"], "answer": if yes { "yes" } else { "no" }})
-                })
-                .collect();
-            let (line, answer) = if down.load(std::sync::atomic::Ordering::SeqCst) {
-                ("503 Unavailable", json!({"error": {"message": "down"}}))
-            } else {
-                let content = json!({"answers": answers}).to_string();
-                (
-                    "200 OK",
-                    json!({
-                        "choices": [{"message": {"role": "assistant", "content": content},
-                                     "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": 90, "completion_tokens": 9},
-                    }),
-                )
-            };
-            let answer = answer.to_string();
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
-                answer.len()
-            );
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap_or(0);
+            }
         }
-    });
-    addr
+        let mut body = vec![0u8; length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        while self.held.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let listing: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let answers: Vec<Value> = listing["statements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let yes = s["text"].as_str().unwrap().contains("because");
+                json!({"id": s["id"], "answer": if yes { "yes" } else { "no" }})
+            })
+            .collect();
+        let (line, answer) = if self.down.load(Ordering::SeqCst) {
+            ("503 Unavailable", json!({"error": {"message": "down"}}))
+        } else {
+            let content = json!({"answers": answers}).to_string();
+            (
+                "200 OK",
+                json!({
+                    "choices": [{"message": {"role": "assistant", "content": content},
+                                 "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 90, "completion_tokens": 9},
+                }),
+            )
+        };
+        let answer = answer.to_string();
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+            answer.len()
+        );
+    }
+}
+
+/// A config with that model as the matcher.
+fn matcher_at(addr: std::net::SocketAddr, max_statements: u32) -> String {
+    format!(
+        "\n[matcher]\nbinding = \"asks\"\nmax_statements = {max_statements}\n\n[[binding]]\nid = \"asks\"\nprovider = \"openai-compatible\"\nendpoint = \"http://{addr}/v1\"\nmodel = \"m\"\nmax_output_tokens = 200\ntimeout_ms = 60000\n[binding.budget]\nmax_requests_per_day = 50\nmax_tokens_per_day = 1000000\n"
+    )
 }
 
 #[test]
@@ -979,15 +1012,8 @@ fn a_question_is_asked_of_statements_on_a_recalls_terms() {
     assert_eq!(reply.outcome(), (StatusCode::CONFLICT, "no_matcher"));
     assert!(!reply.headers.contains_key(header::RETRY_AFTER));
 
-    let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let addr = matching_model(down.clone());
-    let s = Server::with_more(
-        "",
-        "",
-        &format!(
-            "\n[matcher]\nbinding = \"asks\"\nmax_statements = 3\n\n[[binding]]\nid = \"asks\"\nprovider = \"openai-compatible\"\nendpoint = \"http://{addr}/v1\"\nmodel = \"m\"\nmax_output_tokens = 200\ntimeout_ms = 5000\n[binding.budget]\nmax_requests_per_day = 50\nmax_tokens_per_day = 1000000\n"
-        ),
-    );
+    let (model, addr) = MatchingModel::start();
+    let s = Server::with_more("", "", &matcher_at(addr, 3));
     let mut ids = Vec::new();
     for (i, said) in [
         "We dropped Acme because every order came late.",
@@ -1054,7 +1080,7 @@ fn a_question_is_asked_of_statements_on_a_recalls_terms() {
     assert_eq!(reply.body["matches"][0]["reused"], 2);
 
     // A model that is down for the moment is worth asking again.
-    down.store(true, std::sync::atomic::Ordering::SeqCst);
+    model.down.store(true, Ordering::SeqCst);
     let reply =
         select("SELECT 1 FROM statements WHERE sem_match(statement_id, 'Is it new?') LIMIT 1");
     assert_eq!(
@@ -1109,6 +1135,49 @@ fn a_question_is_asked_of_statements_on_a_recalls_terms() {
         s.call("POST", "/v1/match", None, Some(none)).status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+/// Questions wait for their turn, so however many are asked of a slow model
+/// there is room for events.
+#[test]
+fn a_slow_model_keeps_no_event_waiting() {
+    let (model, addr) = MatchingModel::start();
+    let s = Server::with_more("", "", &matcher_at(addr, 3));
+    s.sql(&format!(
+        "SELECT core_memory.grant_destination('acme', '{addr}')"
+    ));
+    let stored = s.post(
+        WRITER,
+        event("0", "We dropped Acme because every order came late."),
+    );
+    let id = &stored.body["chunk_ids"][0];
+    let taken = || model.calls.load(Ordering::SeqCst);
+    model.held.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let asking: Vec<_> = (0..20)
+            .map(|n| {
+                // Each a question of its own, so that none has its answer
+                // from another.
+                let body = json!({"question": format!("Is it reason {n}?"), "statements": [id]});
+                let s = &s;
+                scope.spawn(move || s.call("POST", "/v1/match", Some(READER), Some(body)).status)
+            })
+            .collect();
+        let since = Instant::now();
+        while taken() < 16 && since.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let held = taken();
+        let reply = s.post(WRITER, event("1", "The hall is booked."));
+        // Let go before anything is asserted, so that a failure ends.
+        model.held.store(false, Ordering::SeqCst);
+        assert_eq!((held, reply.status), (16, StatusCode::OK));
+        for asked in asking {
+            assert_eq!(asked.join().unwrap(), StatusCode::OK);
+        }
+    });
+    assert_eq!(taken(), 20);
 }
 
 #[test]
