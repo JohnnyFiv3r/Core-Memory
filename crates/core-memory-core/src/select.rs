@@ -227,13 +227,26 @@ impl AnswerForm {
     /// `max_chars` characters in this form.
     ///
     /// Rows are left out from the end only, never passed over, so what is
-    /// left is the start of what the query gave and `OFFSET` reads on.
-    pub fn fit_rows(self, mut answer: SelectAnswer, max_chars: u32) -> SelectAnswer {
+    /// left is the start of what the query gave and `OFFSET` reads on. An
+    /// answer that is too long without any row is refused: the names of
+    /// many columns can take that much.
+    pub fn fit_rows(
+        self,
+        mut answer: SelectAnswer,
+        max_chars: u32,
+    ) -> Result<SelectAnswer, SelectRefusal> {
         let most = usize::try_from(max_chars).unwrap_or(usize::MAX);
         let mut length = self.rows_length(&answer);
         while length > most {
             let Some(last) = answer.rows.pop() else {
-                break;
+                return Err(SelectRefusal::new(
+                    "max_chars_too_small",
+                    format!(
+                        "without any row the answer takes {length} characters, for the names of \
+                         its columns and what its searches found: raise max_chars, or take fewer \
+                         columns"
+                    ),
+                ));
             };
             let takes = row_line(&last).chars().count();
             let left = answer.left_out.get_or_insert(SelectLeftOut {
@@ -245,12 +258,13 @@ impl AnswerForm {
             left.next_chars = Some(takes as u64);
             // Each row is at least this much of the answer, so rows go
             // without the rest being written out for every one of them.
+            // What is said of the rows goes with the last.
             length = length.saturating_sub(takes);
-            if length <= most {
+            if length <= most || answer.rows.is_empty() {
                 length = self.rows_length(&answer);
             }
         }
-        answer
+        Ok(answer)
     }
 
     /// The answer as it is sent in this form, without a newline at its end.
@@ -433,10 +447,10 @@ mod tests {
     #[test]
     fn rows_are_left_out_from_the_end_until_the_rest_fits() {
         for form in [AnswerForm::Json, AnswerForm::Text] {
-            let whole = form.fit_rows(long(5), 20_000);
+            let whole = form.fit_rows(long(5), 20_000).unwrap();
             assert_eq!(whole, long(5));
 
-            let cut = form.fit_rows(long(50), 2_000);
+            let cut = form.fit_rows(long(50), 2_000).unwrap();
             let sent = form.write_rows(&cut).unwrap();
             assert!(sent.chars().count() <= 2_000, "{}", sent.chars().count());
             let given = cut.rows.len();
@@ -449,6 +463,24 @@ mod tests {
         }
     }
 
+    /// No answer is longer than its caller allowed, rows or none.
+    #[test]
+    fn an_answer_too_long_without_a_row_is_refused() {
+        let wide = |rows: Vec<Vec<Value>>| SelectAnswer {
+            columns: (0..20).map(|n| format!("{n:0>58}")).collect(),
+            ..answer(rows)
+        };
+        for rows in [vec![], vec![vec![json!(1); 20]]] {
+            let refusal = AnswerForm::Json.fit_rows(wide(rows), 1_000).unwrap_err();
+            assert_eq!(refusal.code(), "max_chars_too_small");
+            assert!(refusal.to_string().contains("raise max_chars"), "{refusal}");
+        }
+        // Text names the columns only beside a row.
+        let text = AnswerForm::Text.fit_rows(wide(vec![vec![json!(1); 20]]), 1_000);
+        let text = AnswerForm::Text.write_rows(&text.unwrap()).unwrap();
+        assert!(text.chars().count() <= 1_000, "{text}");
+    }
+
     #[test]
     fn text_says_what_the_columns_are_and_how_to_read_on() {
         let form = AnswerForm::Text;
@@ -458,7 +490,9 @@ mod tests {
                 .unwrap(),
             "1 row. Each is [n, text].\n[1,null]"
         );
-        let cut = form.write_rows(&form.fit_rows(long(50), 2_000)).unwrap();
+        let cut = form
+            .write_rows(&form.fit_rows(long(50), 2_000).unwrap())
+            .unwrap();
         let mut lines = cut.lines();
         assert!(lines.next().unwrap().ends_with("rows. Each is [n, text]."));
         let left = lines.next().unwrap();
@@ -468,7 +502,9 @@ mod tests {
 
         // One value longer than the whole answer may be.
         let one = answer(vec![vec![json!(1), json!("x".repeat(3_000))]]);
-        let none = form.write_rows(&form.fit_rows(one, 1_000)).unwrap();
+        let none = form
+            .write_rows(&form.fit_rows(one, 1_000).unwrap())
+            .unwrap();
         assert!(none.contains("The first takes 3006 characters"), "{none}");
         assert!(none.contains("left(text, 2000)"), "{none}");
     }

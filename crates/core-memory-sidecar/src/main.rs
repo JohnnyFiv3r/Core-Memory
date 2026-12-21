@@ -1696,7 +1696,9 @@ fn select(
             SelectError::Refused(refusal) => Stop::Failed(refusal.to_string()),
             SelectError::Store(e) => e.into(),
         })?;
-    let answer = form.fit_rows(answer, query.max_chars);
+    let answer = form
+        .fit_rows(answer, query.max_chars)
+        .map_err(|refusal| Stop::Failed(refusal.to_string()))?;
     report::print(form.write_rows(&answer).map_err(|e| e.to_string())?)?;
     // Counts only: neither the query nor what it gave.
     report::log(json!({"selected": {

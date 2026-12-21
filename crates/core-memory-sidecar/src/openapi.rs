@@ -176,7 +176,7 @@ pub fn document() -> Value {
                     "requestBody": {"required": true, "content": json_body(&select_request)},
                     "responses": {
                         "200": {"description": "The rows, in the query's order, as arrays in the order of `columns`. `searches` says what each search of the query found, or that it could not look", "content": {"application/json": {"schema": &select_answer}, "text/plain": {"schema": {"type": "string"}}}},
-                        "400": error_response("The body is not a select request, or the query is at fault, and `message` says what to write instead: empty_sql, sql_too_long, sql_control_character, sql_not_read, not_admitted, unknown_table, unknown_function, bad_search, too_many_searches, empty_query, query_too_long, sql_refused (by the database), too_slow, bad_max_chars or bad_scopes"),
+                        "400": error_response("The body is not a select request, or the query is at fault, and `message` says what to write instead: empty_sql, sql_too_long, sql_control_character, sql_not_read, not_admitted, unknown_table, unknown_function, bad_search, too_many_searches, empty_query, query_too_long, sql_refused (by the database), too_slow, bad_max_chars, max_chars_too_small (the answer is longer than that without any row) or bad_scopes"),
                         "401": error_response("Missing or unknown bearer token. Answered before any of the body is read"),
                         "403": error_response("The token may not recall from a scope the request names (scope_not_granted), or from any scope (recall_not_granted)"),
                         "408": error_response("The request body did not arrive in time"),

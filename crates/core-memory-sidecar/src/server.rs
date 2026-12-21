@@ -989,7 +989,7 @@ async fn post_select(State(state): State<Arc<AppState>>, request: Request) -> Re
     answered(
         state,
         move |st, store| match st.engine.select(store, st.ask.as_deref(), &query) {
-            Ok(answer) => Ok(Ok(form.fit_rows(answer, query.max_chars))),
+            Ok(answer) => Ok(form.fit_rows(answer, query.max_chars)),
             Err(SelectError::Refused(refusal)) => Ok(Err(refusal)),
             Err(SelectError::Store(e)) => Err(e),
         },

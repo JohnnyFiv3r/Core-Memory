@@ -146,13 +146,15 @@ fn links(scopes: usize) -> String {
 }
 
 /// The rows of a search, from four parameters of one length, the first of
-/// them numbered `first`.
+/// them numbered `first`. The search was made before this read, so a match
+/// that was erased meanwhile is left out here, as it is of `statements`.
 fn search_rows(first: usize) -> String {
     format!(
         "SELECT f.pos::int4 AS pos, f.statement_id, f.rank, f.by, f.distance
            FROM ROWS FROM (pg_catalog.unnest(${}::uuid[]), pg_catalog.unnest(${}::float4[]),
                            pg_catalog.unnest(${}::text[]), pg_catalog.unnest(${}::float4[]))
-                WITH ORDINALITY AS f (statement_id, rank, by, distance, pos)",
+                WITH ORDINALITY AS f (statement_id, rank, by, distance, pos)
+           JOIN core_memory.beads AS b ON b.bead_id = f.statement_id AND b.state = 'live'",
         first,
         first + 1,
         first + 2,

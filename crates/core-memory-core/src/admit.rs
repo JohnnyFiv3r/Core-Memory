@@ -249,6 +249,7 @@ const NAMES_GIVEN: &[&str] = &[
     "int8",
     "interval",
     "numeric",
+    "position",
     "timestamp",
     "timestamptz",
     "timezone",
@@ -359,12 +360,17 @@ struct Writer<'a> {
     out: String,
     literals: Vec<String>,
     /// The parameter each quoted value has, by the value, the type the
-    /// caller put before it, and the number of the expression it stands
-    /// in. See [`Writer::literal`].
+    /// caller put before it, and the number of the place it stands in. See
+    /// [`Writer::literal`].
     given: BTreeMap<(String, String, usize), usize>,
-    /// The expressions a quoted value stands in, as they read, each with
-    /// its number.
-    read_as: BTreeMap<String, usize>,
+    /// The queries and the expressions of this one, as they read, each by
+    /// the query it stands in and each with its number.
+    read_as: BTreeMap<(usize, String), usize>,
+    /// The number of the query, or of the part of a `UNION`, that the
+    /// writer is in. The whole is 0.
+    scope: usize,
+    /// Values that stand in no expression, so far in that query.
+    bare: usize,
     searches: Vec<SelectSearch>,
     statements: bool,
     links: bool,
@@ -478,7 +484,35 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    /// The number of what reads as `text` in the query the writer is in.
+    fn number(&mut self, text: String) -> usize {
+        // The whole query has no text here, and is 0.
+        let next = self.read_as.len() + 1;
+        *self.read_as.entry((self.scope, text)).or_insert(next)
+    }
+
+    /// Writes a part of the query whose names are its own.
+    ///
+    /// A name may be one column in it and another beside it, so what reads
+    /// the same in two such parts is not the same. Two parts that read the
+    /// same in one place are: they see the same tables.
+    fn scoped(&mut self, text: String, write: impl FnOnce(&mut Self) -> Refused) -> Refused {
+        let number = self.number(text);
+        let scope = std::mem::replace(&mut self.scope, number);
+        let bare = std::mem::take(&mut self.bare);
+        let within = std::mem::take(&mut self.within);
+        write(self)?;
+        self.scope = scope;
+        self.bare = bare;
+        self.within = within;
+        Ok(())
+    }
+
     fn query(&mut self, query: &'a Query) -> Refused {
+        self.scoped(query.to_string(), |w| w.whole_query(query))
+    }
+
+    fn whole_query(&mut self, query: &'a Query) -> Refused {
         let Query {
             with,
             body,
@@ -650,7 +684,7 @@ impl<'a> Writer<'a> {
                 right,
             } => {
                 self.put("(");
-                self.body(left)?;
+                self.scoped(left.to_string(), |w| w.body(left))?;
                 self.put(match op {
                     SetOperator::Union => ") UNION",
                     SetOperator::Except => ") EXCEPT",
@@ -666,7 +700,7 @@ impl<'a> Writer<'a> {
                         return refuse("columns are put together in order, not BY NAME");
                     }
                 });
-                self.body(right)?;
+                self.scoped(right.to_string(), |w| w.body(right))?;
                 self.put(")");
             }
             SetExpr::Values(_) => return refuse("VALUES is not read: use a SELECT"),
@@ -882,8 +916,9 @@ impl<'a> Writer<'a> {
             match on {
                 JoinConstraint::None => {}
                 JoinConstraint::On(condition) => {
+                    // It sees the tables joined so far and not those after.
                     self.put(" ON ");
-                    self.expr(condition)?;
+                    self.scoped(join.to_string(), |w| w.expr(condition))?;
                 }
                 JoinConstraint::Using(columns) => {
                     self.put(" USING (");
@@ -1109,9 +1144,10 @@ impl<'a> Writer<'a> {
     /// Two parameters are two unknowns to PostgreSQL, so
     /// `GROUP BY split_part(source, ':', 1)` would not be the
     /// `split_part(source, ':', 1)` of the `SELECT` if each colon were one.
-    /// The same value in the same expression is therefore one parameter.
-    /// The same value elsewhere is another, as it may be a time in one
-    /// place and text in the next.
+    /// The same value in the same expression of the same query is therefore
+    /// one parameter. The same value elsewhere is another, as it may be a
+    /// time in one place and text in the next: a name in the expression may
+    /// be another column in another query (see [`Writer::scoped`]).
     ///
     /// `typed` is the type the caller put before the value, if it did: one
     /// parameter has one type.
@@ -1121,26 +1157,27 @@ impl<'a> Writer<'a> {
         }
         // The innermost expression is the value itself.
         let around = self.within.len().checked_sub(2);
-        let n = match around.and_then(|at| self.within.get_mut(at)) {
+        let place = match around.map(|at| self.within[at]) {
+            // By its place among the values that stand alone, which is not
+            // how any expression reads.
             None => {
+                self.bare += 1;
+                self.number(format!("#{}", self.bare))
+            }
+            Some((_, Some(number))) => number,
+            Some((expr, None)) => self.number(expr.to_string()),
+        };
+        if let Some(at) = around {
+            // Written out once, however many values stand in it.
+            self.within[at].1 = Some(place);
+        }
+        let n = *self
+            .given
+            .entry((text.to_string(), typed.to_string(), place))
+            .or_insert_with(|| {
                 self.literals.push(text.to_string());
                 self.literals.len()
-            }
-            Some((expr, number)) => {
-                // Written out once, however many values stand in it.
-                let number = *number.get_or_insert_with(|| {
-                    let next = self.read_as.len();
-                    *self.read_as.entry(expr.to_string()).or_insert(next)
-                });
-                *self
-                    .given
-                    .entry((text.to_string(), typed.to_string(), number))
-                    .or_insert_with(|| {
-                        self.literals.push(text.to_string());
-                        self.literals.len()
-                    })
-            }
-        };
+            });
         self.put(&format!("${n}"));
         Ok(())
     }
@@ -1358,7 +1395,7 @@ impl<'a> Writer<'a> {
                 field: CeilFloorKind::DateTimeField(DateTimeField::NoDateTime),
             } => self.around("pg_catalog.floor(", expr, ")"),
             Expr::Position { expr, r#in } => {
-                self.around("pg_catalog.strpos(", r#in, ", ")?;
+                self.around("pg_catalog.\"position\"(", r#in, ", ")?;
                 self.around("", expr, ")")
             }
             Expr::Substring {
@@ -1366,15 +1403,28 @@ impl<'a> Writer<'a> {
                 substring_from,
                 substring_for,
                 special: _,
-                shorthand: _,
+                shorthand,
             } => {
                 let Some(from) = substring_from else {
                     return refuse("write substring(text FROM 1 FOR 200), or left(text, 200)");
                 };
-                self.around("pg_catalog.substr(", expr, ", ")?;
-                self.expr(from)?;
+                self.put(if *shorthand {
+                    "pg_catalog.\"substr\"("
+                } else {
+                    "pg_catalog.\"substring\"("
+                });
+                self.around("", expr, ", ")?;
+                if substring_for.is_none() && !shorthand && quoted_value(from).is_some() {
+                    // The first of the text that fits a pattern.
+                    self.expr(from)?;
+                } else {
+                    // A place in the text is a number, and `+ 0` is for
+                    // numbers alone: given a column of text, `substring`
+                    // would read what was stored as a pattern.
+                    self.around("(", from, " + 0)")?;
+                }
                 if let Some(length) = substring_for {
-                    self.around(", ", length, "")?;
+                    self.around(", (", length, " + 0)")?;
                 }
                 self.put(")");
                 Ok(())
@@ -1999,6 +2049,50 @@ mod tests {
         let admitted =
             admit("SELECT coalesce(DATE '2026-12-01', '2026-12-01') FROM links").unwrap();
         assert_eq!(admitted.literals.len(), 2);
+    }
+
+    /// The same words are the same expression only where a name in them is
+    /// the same column.
+    #[test]
+    fn one_expression_in_two_queries_has_two_parameters() {
+        let literals = |sql: &str| admit(sql).unwrap().literals.len();
+        for (sql, parameters) in [
+            (
+                "SELECT 1 FROM (SELECT statement_id AS x FROM links) AS a WHERE x = 'u'
+                 UNION SELECT 1 FROM (SELECT scope AS x FROM statements) AS a WHERE x = 'u'",
+                2,
+            ),
+            (
+                "WITH a AS (SELECT 1 AS n FROM links WHERE kind = 'near'),
+                      b AS (SELECT 2 AS n FROM links WHERE kind = 'near') SELECT * FROM a, b",
+                2,
+            ),
+            (
+                "SELECT 1 FROM statements WHERE kind = 'chunk'
+                    AND EXISTS (SELECT 1 FROM links WHERE kind = 'chunk')",
+                2,
+            ),
+            (
+                "SELECT 1 FROM (links AS a JOIN links AS b ON kind = 'near')
+                         JOIN (statements AS c JOIN memory_search('x') AS d ON kind = 'near') ON true",
+                2,
+            ),
+            // One and the same, wherever in one query it is written.
+            (
+                "SELECT (SELECT count(*) FROM links WHERE kind = 'near') FROM statements
+                  GROUP BY (SELECT count(*) FROM links WHERE kind = 'near')",
+                1,
+            ),
+            (
+                "SELECT lower(source) || ':' FROM statements GROUP BY lower(source) || ':'
+                  ORDER BY lower(source) || ':'",
+                1,
+            ),
+            // Two that stand alone may each be read as something else.
+            ("SELECT 'a', 'a'", 2),
+        ] {
+            assert_eq!(literals(sql), parameters, "{sql}");
+        }
     }
 
     #[test]

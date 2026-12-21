@@ -12,7 +12,9 @@ use common::{CONFIG, World, tool_call};
 use core_memory_contract::{BeadId, SELECT_MAX_ROWS, SelectAnswer, SelectRequest, SourceEvent};
 use core_memory_core::model::{FnTransport, ModelRequest, ModelResponse, TransportError, Usage};
 use core_memory_core::store::Store;
-use core_memory_core::{JudgeRound, ScopeGrants, SelectError, SelectQuery, SelectRefusal};
+use core_memory_core::{
+    JudgeRound, ScopeGrants, SearchQuery, SelectError, SelectQuery, SelectRefusal,
+};
 use core_memory_store_postgres::testing::TestRole;
 use core_memory_store_postgres::{ConnectConfig, PostgresStore};
 use serde_json::{Value, json};
@@ -406,6 +408,152 @@ fn nothing_is_selected_of_an_erased_message() {
     );
 }
 
+/// The searches of a query are made before its rows are read, so a message
+/// may be erased in between.
+#[test]
+fn what_is_erased_after_a_search_is_not_among_its_rows() {
+    let mut w = world();
+    let (gone, _) = w.accept(&said("1", 0, "The vault code is 4417."));
+    let kept = bead(&mut w, &said("2", 5, "The vault opens at nine."));
+    let query = SelectQuery::from_request(
+        &request("SELECT statement_id FROM memory_search('vault')"),
+        &ScopeGrants::All,
+    )
+    .unwrap();
+    let search = SearchQuery::from_request(
+        &serde_json::from_value(json!({"query": "vault"})).unwrap(),
+        &ScopeGrants::All,
+    )
+    .unwrap();
+    let found = [w.engine.search(&mut w.store, None, search).unwrap()];
+    assert_eq!(w.store.select(&query, &found).unwrap().rows.len(), 2);
+    w.db.connect()
+        .execute(
+            "SELECT core_memory.erase_event($1, 'user_request', 'test')",
+            &[&gone.0],
+        )
+        .unwrap();
+    assert_eq!(
+        json!(w.store.select(&query, &found).unwrap().rows),
+        json!([[kept]])
+    );
+}
+
+/// A name reads as whatever column it is where it stands.
+#[test]
+fn a_value_is_read_by_what_stands_beside_it_in_its_own_query() {
+    let mut w = world();
+    let id = bead(&mut w, &said("1", 0, "The launch is on Thursday."));
+    assert_eq!(
+        rows(
+            &mut w,
+            &format!(
+                "SELECT 'id' AS by FROM (SELECT statement_id AS x FROM statements) AS a
+                  WHERE x = '{id}'
+                 UNION ALL
+                 SELECT 'scope' FROM (SELECT scope AS x FROM statements) AS a WHERE x = '{id}'"
+            )
+        ),
+        json!([["id"]])
+    );
+    assert_eq!(
+        rows(
+            &mut w,
+            "SELECT (SELECT count(*) FROM links WHERE kind = 'near') AS n, count(*)
+               FROM statements GROUP BY (SELECT count(*) FROM links WHERE kind = 'near')"
+        ),
+        json!([[0, 1]])
+    );
+}
+
+/// Each of these gives what PostgreSQL gives for it as its caller wrote it,
+/// under the name PostgreSQL gives a column that was given none.
+#[test]
+fn an_expression_has_the_value_and_the_name_postgresql_gives_it() {
+    let mut w = world();
+    let mut plain = w.db.connect();
+    for expr in [
+        "substring('abcdef' FROM 2 FOR 3)",
+        "substring('abcdef' FROM 2)",
+        "substring('abcdef', 2, 3)",
+        "substring('abcdef' FROM 'c.*')",
+        "substr('abcdef', 2, 3)",
+        "position('c' IN 'abcdef')",
+        "strpos('abcdef', 'c')",
+        "trim('  a ')",
+        "trim(BOTH FROM ' a ')",
+        "trim(LEADING 'x' FROM 'xa')",
+        "trim(TRAILING 'x' FROM 'ax')",
+        "btrim(' a ')",
+        "EXTRACT(year FROM TIMESTAMPTZ '2026-12-01')",
+        "date_part('year', TIMESTAMPTZ '2026-12-01')",
+        "date_trunc('day', TIMESTAMPTZ '2026-12-01')",
+        "TIMESTAMPTZ '2026-12-01' AT TIME ZONE 'America/Chicago'",
+        "ceil(1.5)",
+        "floor(1.5)",
+        "round(1.5)",
+        "abs(-1)",
+        "-1",
+        "1 + 1",
+        "'a'",
+        "'a' || 'b'",
+        "NULL",
+        "TRUE",
+        "NOT TRUE",
+        "1 = 1",
+        "1 IS NULL",
+        "1 IN (1, 2)",
+        "1 BETWEEN 0 AND 2",
+        "'a' LIKE 'b'",
+        "'5'::int",
+        "CAST('5' AS bigint)",
+        "'5'::text",
+        "DATE '2026-12-01'",
+        "TIMESTAMP '2026-12-01'",
+        "INTERVAL '1 day'",
+        "CASE WHEN TRUE THEN 1 END",
+        "coalesce('a', 'b')",
+        "nullif('a', 'b')",
+        "greatest(1, 2)",
+        "least(1, 2)",
+        "now()",
+        "current_date",
+        "current_timestamp",
+        "(SELECT 1)",
+        "(SELECT max(1))",
+        "EXISTS (SELECT 1)",
+        "count(*)",
+        "count(1) FILTER (WHERE TRUE)",
+        "string_agg('a', ',')",
+        "row_number() OVER ()",
+        "(1)",
+        "('a')::text",
+        "lower('A')",
+        "left('abc', 2)",
+        "split_part('a:b', ':', 1)",
+    ] {
+        let sql = format!("SELECT {expr}");
+        let asked = plain.prepare(&sql).unwrap();
+        let answer = select(&mut w, &sql);
+        assert_eq!(answer.columns, [asked.columns()[0].name()], "{sql}");
+        if !expr.contains("now") && !expr.contains("current") {
+            let as_json = format!("SELECT json_build_array(q.x)::text FROM ({sql}) AS q (x)");
+            plain.batch_execute("SET TimeZone = 'UTC'").unwrap();
+            let given: String = plain.query_one(&as_json, &[]).unwrap().get(0);
+            assert_eq!(
+                json!(answer.rows[0]),
+                serde_json::from_str::<Value>(&given).unwrap(),
+                "{sql}"
+            );
+        }
+        // And the name can be read from around it.
+        if answer.columns != ["?column?"] {
+            let around = format!("SELECT t.\"{}\" FROM ({sql}) AS t", answer.columns[0]);
+            assert_eq!(select(&mut w, &around).columns, answer.columns, "{around}");
+        }
+    }
+}
+
 #[test]
 fn a_search_is_a_table_and_says_what_it_came_to() {
     let mut w = world();
@@ -605,6 +753,12 @@ fn columns_and_errors_have_the_names_the_caller_wrote() {
             &["division by zero"],
         ),
         ("SELECT 1e400", "sql_refused", &["CAST it to text"]),
+        // Stored text is no pattern.
+        (
+            "SELECT substring('abc' FROM text) FROM statements",
+            "sql_refused",
+            &["operator does not exist: text + integer"],
+        ),
     ] {
         let refusal = refused(&mut w, sql);
         assert_eq!(refusal.code(), code, "{sql}");
