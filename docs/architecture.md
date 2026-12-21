@@ -2862,10 +2862,11 @@ query, or the same count next week, would otherwise pay again and might get
 other rows. `match_reads` keeps the word a model gave, under the statement,
 a keyed hash of the question and the revision of the binding, which covers
 the model and the instructions. Another model or another wording has not
-been asked. Two callers that ask at once keep the first answer stored. An
-answer is given again only to a caller that may recall from the statement's
-scope, whatever consent the scope has since taken back: nothing is sent for
-it. Nothing else reads the table. A matcher sees one statement and one
+been asked. Two callers that ask at once are both given the first answer
+stored, so that the next page of either agrees with this one. An answer is
+given again only to a caller that may recall from the statement's scope,
+whatever consent the scope has since taken back: nothing is sent for it.
+Nothing else reads the table. A matcher sees one statement and one
 question at a time, so it can say nothing of how two relate, and what it
 says is never a type, a verdict or a standing.
 

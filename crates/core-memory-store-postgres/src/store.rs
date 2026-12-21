@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use core_memory_contract::{
     Abstention, BeadId, CallId, CatalogRef, Checkpoint, CheckpointReceipt, ChunkFacets, ChunkId,
     ChunkReadRecord, ChunkRecord, ChunkerRef, CompressorRef, ErasureRecord, EventDetails, EventId,
-    EventKey, EventRecord, IdKey, MatchedStatement, ProfileRef, ReadDecision, ReadSpan, ReaderRef,
-    RecallAnswer, RevisionRecord, SearchAnswer, SelectAnswer, Sha256Digest, SpanKind, TimeBasis,
-    Timestamp, ToolCallDetails, ToolOutcomeRecord, ToolStatus, TypeRef,
+    EventKey, EventRecord, IdKey, MatchReply, MatchedStatement, ProfileRef, ReadDecision, ReadSpan,
+    ReaderRef, RecallAnswer, RevisionRecord, SearchAnswer, SelectAnswer, Sha256Digest, SpanKind,
+    TimeBasis, Timestamp, ToolCallDetails, ToolOutcomeRecord, ToolStatus, TypeRef,
 };
 use core_memory_core::model::BudgetConfig;
 use core_memory_core::store::{
@@ -1255,7 +1255,10 @@ impl Store for PostgresStore {
         self.settled(permit)
     }
 
-    fn finish_match(&mut self, finish: &MatchFinish<'_>) -> Result<u32, StoreError> {
+    fn finish_match(
+        &mut self,
+        finish: &MatchFinish<'_>,
+    ) -> Result<Vec<(BeadId, MatchReply)>, StoreError> {
         let finished = self.write_finish_match(finish);
         self.settled(finished)
     }

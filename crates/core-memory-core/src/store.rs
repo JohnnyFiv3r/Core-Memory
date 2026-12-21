@@ -1694,8 +1694,12 @@ pub trait Store {
     /// Records how such a call ended and stores what it answered, in one
     /// transaction: only of statements its receipt names, that are live, in
     /// a scope that is active. The end of a call is recorded once. Returns
-    /// how many answers this stored.
-    fn finish_match(&mut self, finish: &MatchFinish<'_>) -> Result<u32, StoreError>;
+    /// what is stored of those statements now. That is another answer than
+    /// this call's where one that was made meanwhile was stored first.
+    fn finish_match(
+        &mut self,
+        finish: &MatchFinish<'_>,
+    ) -> Result<Vec<(BeadId, MatchReply)>, StoreError>;
 
     /// How much work of a kind is queued.
     fn work_counts(&mut self, purpose: Purpose) -> Result<WorkCounts, StoreError>;

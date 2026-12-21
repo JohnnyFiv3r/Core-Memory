@@ -971,9 +971,16 @@ fn an_answer_is_stored_once_and_only_for_what_the_receipt_names() {
         answers: &answers,
         at,
     };
-    assert_eq!(w.store.finish_match(&finish).unwrap(), 2);
+    let mut finished = |finish: &MatchFinish<'_>| {
+        let mut stored = w.store.finish_match(finish).unwrap();
+        stored.sort_by_key(|(bead, _)| *bead);
+        stored
+    };
+    let mut both: Vec<(BeadId, MatchReply)> = answers[..2].to_vec();
+    both.sort_by_key(|(bead, _)| *bead);
+    assert_eq!(finished(&finish), both);
     // Told again, as after an answer that was lost on its way back.
-    assert_eq!(w.store.finish_match(&finish).unwrap(), 2);
+    assert_eq!(finished(&finish), both);
     assert_eq!(w.count("SELECT count(*) FROM core_memory.match_reads"), 2);
     assert_eq!(
         w.count("SELECT count(*) FROM core_memory.outbound_results"),
@@ -988,7 +995,12 @@ fn an_answer_is_stored_once_and_only_for_what_the_receipt_names() {
         answers: &no,
         ..finish
     };
-    assert_eq!(w.store.finish_match(&late).unwrap(), 1);
+    // It is told what is kept, and not what it said itself.
+    let mut kept: Vec<(BeadId, MatchReply)> = vec![answers[0], answers[1], no[2]];
+    kept.sort_by_key(|(bead, _)| *bead);
+    let mut stored = w.store.finish_match(&late).unwrap();
+    stored.sort_by_key(|(bead, _)| *bead);
+    assert_eq!(stored, kept);
     let model = gives_a_reason();
     let kept = ask(&mut w, &model, WHY, &beads[..3]);
     assert_eq!(
@@ -1267,6 +1279,38 @@ fn an_answer_is_stored_by_the_engine_s_role_and_never_changed() {
     assert_eq!(w.count("SELECT count(*) FROM core_memory.match_reads"), 4);
     // Closed before its role is dropped.
     w.store = w.db.store();
+}
+
+/// Two callers ask the same at once and the model tells them different
+/// things. Both get the answer that is stored, which is the one the next
+/// page of either gets.
+#[test]
+fn callers_who_ask_at_once_get_one_answer() {
+    let mut w = world();
+    let beads = supplier(&mut w);
+    let other = engine_with(&config("", "stand-in-1", BUDGET), &w.clock);
+    let others = Mutex::new(w.db.store());
+    let model = FnTransport(|_: &ModelRequest| {
+        // While this call is under way, another caller asks and is told no.
+        let no = FnTransport(|_: &ModelRequest| reply(&[("S1", "no")]));
+        let query = MatchQuery::from_request(
+            &MatchRequest {
+                question: WHY.into(),
+                statements: vec![beads[0]],
+                scopes: None,
+            },
+            &ScopeGrants::All,
+        )
+        .unwrap();
+        let theirs = other
+            .match_statements(&mut *others.lock().unwrap(), Some(&no), &query)
+            .unwrap();
+        assert_eq!(replies(&theirs.answer), [Ok(MatchReply::No)]);
+        reply(&[("S1", "yes")])
+    });
+    let mine = ask(&mut w, &model, WHY, &beads[..1]);
+    assert_eq!(replies(&mine.answer), [Ok(MatchReply::No)]);
+    assert_eq!((mine.answer.tally.calls, mine.answer.tally.no), (1, 1));
 }
 
 /// Several calls are made at once, and none holds a store connection.

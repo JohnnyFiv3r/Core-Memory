@@ -9,7 +9,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use core_memory_contract::{
-    BeadId, Checkpoint, ChunkId, EventId, MatchedStatement, RecallAnswer, SearchAnswer,
+    BeadId, Checkpoint, ChunkId, EventId, MatchReply, MatchedStatement, RecallAnswer, SearchAnswer,
     SelectAnswer, Sha256Digest, Timestamp,
 };
 use core_memory_core::store::{
@@ -224,7 +224,10 @@ impl Store for PoolStore<'_> {
         self.checkout()?.permit_match(request)
     }
 
-    fn finish_match(&mut self, finish: &MatchFinish<'_>) -> Result<u32, StoreError> {
+    fn finish_match(
+        &mut self,
+        finish: &MatchFinish<'_>,
+    ) -> Result<Vec<(BeadId, MatchReply)>, StoreError> {
         self.checkout()?.finish_match(finish)
     }
 

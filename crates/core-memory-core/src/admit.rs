@@ -955,6 +955,9 @@ impl<'a> Writer<'a> {
     /// of. The next is asked of what the first leaves as well, and so on:
     /// the order of the parts does not change what a `WHERE` lets through.
     fn condition(&mut self, condition: &'a Expr, tables: &str, open_reads: usize) -> Refused {
+        // A condition may stand inside another one that has asked already,
+        // and those questions are of the other's tables.
+        let around = std::mem::take(&mut self.asked);
         // A query that leans on another cannot be run to find what to ask.
         self.may_ask = !self.leans;
         let mut plain: Vec<String> = Vec::new();
@@ -980,6 +983,7 @@ impl<'a> Writer<'a> {
             }
             plain.push(text);
         }
+        self.asked = around;
         self.put(" WHERE ");
         self.put(&all(&plain));
         Ok(())
@@ -2304,6 +2308,26 @@ mod tests {
              SELECT count(*) FROM t WHERE sem_match(id, 'A?')",
         ] {
             assert_eq!(finds(sql).len(), 1, "{sql}");
+        }
+    }
+
+    /// A question is of the tables of the `WHERE` it was written in, also
+    /// where a query with a `WHERE` of its own stands beside it.
+    #[test]
+    fn a_question_beside_a_query_is_not_taken_for_that_query_s() {
+        for sql in [
+            "SELECT text FROM statements s WHERE sem_match(s.statement_id, 'A?') \
+              OR EXISTS (SELECT 1 FROM links l WHERE l.statement_id = s.statement_id)",
+            "SELECT text FROM statements s WHERE EXISTS (SELECT 1 FROM links l \
+              WHERE l.statement_id = s.statement_id) OR sem_match(s.statement_id, 'A?')",
+        ] {
+            assert_eq!(
+                finds(sql),
+                [
+                    "SELECT DISTINCT \"~s\".\"statement_id\" AS \"cm id\" FROM \"cm statements\" AS \"~s\""
+                ],
+                "{sql}"
+            );
         }
     }
 

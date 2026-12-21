@@ -607,8 +607,17 @@ impl Engine {
                 }
                 // Each call of the wave was made, so how each ended is
                 // recorded, whatever became of the record of another.
-                let finished = self.finished(store, &asked, call, (result, usage), &answers);
-                failed = failed.or(finished.err());
+                match self.finished(store, &asked, call, (result, usage), &answers) {
+                    // Another caller may have asked the same meanwhile and
+                    // been answered otherwise. What is stored is what the
+                    // next page is answered from, so it is the answer here.
+                    Ok(stored) => {
+                        for (statement, answer) in stored {
+                            asking.said.insert(statement, Ok(answer));
+                        }
+                    }
+                    Err(e) => failed = failed.or(Some(e)),
+                }
             }
             if let Some(e) = failed {
                 return Err(e.into());
@@ -692,7 +701,7 @@ impl Engine {
         call: &Permitted,
         (result, usage): (CallResult, Option<Usage>),
         answers: &[(BeadId, MatchReply)],
-    ) -> Result<u32, StoreError> {
+    ) -> Result<Vec<(BeadId, MatchReply)>, StoreError> {
         let finish = MatchFinish {
             asked: *asked,
             workspace: &call.workspace,

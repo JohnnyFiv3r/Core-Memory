@@ -103,10 +103,7 @@ impl PostgresStore {
 
         let mut known: BTreeMap<Uuid, MatchReply> = BTreeMap::new();
         for row in &answered {
-            let answer: &str = row.get(1);
-            let answer = MatchReply::from_name(answer)
-                .ok_or_else(|| corrupt(format!("unknown answer `{answer}`")))?;
-            known.insert(row.get(0), answer);
+            known.insert(row.get(0), stored_answer(row.get(1))?);
         }
         let mut seen: BTreeSet<Uuid> = BTreeSet::new();
         let mut ask: BTreeMap<&str, Vec<(BeadId, u64)>> = BTreeMap::new();
@@ -251,7 +248,10 @@ impl PostgresStore {
         })
     }
 
-    pub(crate) fn write_finish_match(&mut self, f: &MatchFinish<'_>) -> Result<u32, StoreError> {
+    pub(crate) fn write_finish_match(
+        &mut self,
+        f: &MatchFinish<'_>,
+    ) -> Result<Vec<(BeadId, MatchReply)>, StoreError> {
         let take = match i32::try_from(f.answers.len()) {
             Ok(0) => None,
             Ok(n) => Some(n),
@@ -276,24 +276,16 @@ impl PostgresStore {
                 ],
             )
             .map_err(backend)?;
-        let stored = match first {
-            // The end of this call is recorded: an earlier try committed,
-            // and its answer was lost on the way back.
-            _ if recorded == 0 => {
-                let stored: i64 = tx
-                    .query_one(
-                        "SELECT count(*) FROM core_memory.match_reads WHERE call_id = $1",
-                        &[&f.call_id.0],
-                    )
-                    .map_err(backend)?
-                    .get(0);
-                to_u64(stored, "answers stored")?
-            }
-            None => 0,
-            Some(first) => {
-                let key = workspace_key(&mut tx, f.workspace)?;
-                let beads: Vec<Uuid> = f.answers.iter().map(|(bead, _)| bead.0).collect();
-                let said: Vec<&str> = f.answers.iter().map(|(_, said)| said.as_str()).collect();
+        let mut stored = Vec::new();
+        if let Some(first) = first {
+            let key = workspace_key(&mut tx, f.workspace)?;
+            let key = question_key(&key, f.asked.question);
+            let beads: Vec<Uuid> = f.answers.iter().map(|(bead, _)| bead.0).collect();
+            let said: Vec<&str> = f.answers.iter().map(|(_, said)| said.as_str()).collect();
+            // With no row recorded, the end of this call was before: an
+            // earlier try committed, and its answer was lost on the way
+            // back.
+            if recorded > 0 {
                 // Only of statements the call's receipt names, while they
                 // are live and their scope is active: erasing one while the
                 // model read it leaves nothing behind. One that another
@@ -317,21 +309,41 @@ impl PostgresStore {
                         &f.workspace,
                         &first,
                         &f.call_id.0,
-                        &question_key(&key, f.asked.question),
+                        &key,
                         &f.at.0,
                         &beads,
                         &said,
                     ],
                 )
-                .map_err(backend)?
+                .map_err(backend)?;
             }
-        };
+            let rows = tx
+                .query(
+                    "SELECT m.bead_id, m.answer
+                       FROM core_memory.match_reads AS m
+                      WHERE m.bead_id = ANY ($1) AND m.question_key = $2 AND m.binding_rev = $3",
+                    &[
+                        &beads,
+                        &key,
+                        &f.asked.reader.binding_rev.as_bytes().as_slice(),
+                    ],
+                )
+                .map_err(backend)?;
+            for row in &rows {
+                stored.push((BeadId(row.get(0)), stored_answer(row.get(1))?));
+            }
+        }
         tx.commit().map_err(backend)?;
-        Ok(u32::try_from(stored).unwrap_or(u32::MAX))
+        Ok(stored)
     }
 }
 
 /// What a workspace keeps of a question.
 fn question_key(key: &IdKey, question: &str) -> Vec<u8> {
     key.question_key(question).as_bytes().to_vec()
+}
+
+/// The answer a row holds.
+fn stored_answer(name: &str) -> Result<MatchReply, StoreError> {
+    MatchReply::from_name(name).ok_or_else(|| corrupt(format!("unknown answer `{name}`")))
 }
