@@ -2584,6 +2584,42 @@ at most 1 MiB of text, given to the beads in the answer's order; a bead
 whose text would take it past that comes without it, marked
 `text_omitted`. At most 50 matches are returned, 10 unless asked.
 
+### The form an answer is sent in
+
+`Engine::recall` gives an answer whole, and what is sent is made from it
+afterwards by two pure functions of the core (`answer.rs`), the same for
+the command, the HTTP service and a program that links the engine. One
+writes the answer, as JSON or as text. The other cuts it to a number of
+characters.
+
+JSON is a program's form: about 600 characters go with each statement for
+IDs, keys and digests. A model reading the answer has no use for most of
+them, and they are what it pays for: on a store of short messages they were
+about four fifths of the answer. The text form holds the same statements word for
+word, numbered, with who said each and when, what ended or disputes it or
+waits to, and the arrows between them in the directory's words. It adds
+nothing the answer does not say, and it keeps apart what a source said
+(`its source replaced it with`) and what a judge read (`read as replaced
+by`). A statement's text is data from outside, so every line of it is set
+in by two spaces, no line the engine writes is, and a character that would
+act on a terminal is spelled out: no text can pass for a line of the
+answer.
+
+The cap exists because length decides whether an answer is read at all. A
+harness that runs a command for an agent keeps back an output past its own
+limit and shows the start of it, so a long answer reaches the agent as a
+few statements cut anywhere, with no word of the rest. Whole beads are left
+out instead, and the answer counts them (`left_out`). Room goes to the
+beads in the answer's order, and one that does not fit is passed over for
+those after it that do. Text is capped at 20,000 characters unless the request says
+otherwise; JSON is not capped unless it does, so a program reads what it
+always read. The cap counts what is sent, so the same cap holds more
+statements as text.
+
+The cut is made after the read and not in it. The store does not know the
+form, the read is one snapshot of at most 1 MiB of text either way, and a
+search does not become another search because its answer is shorter.
+
 The event's `actor` is the one the source declared, unchanged: its ID, its
 kind and, where given, its role. It says whose words the text is, so a
 caller can tell a user's statement from an assistant's reply without

@@ -8,10 +8,11 @@
 use std::collections::BTreeSet;
 
 use core_memory_contract::{
-    ChunkId, RECALL_DEFAULT_FOLLOW, RECALL_DEFAULT_LIMIT, RECALL_MAX_FOLLOW, RECALL_MAX_LIMIT,
-    RECALL_MAX_QUERY_BYTES, RECALL_MAX_SCOPES, RECALL_MAX_SOURCES, RecallAnswer, RecallMatch,
-    RecallMeaning, RecallRequest, RecallSearch, SEARCH_DEFAULT_DEPTH, SEARCH_MAX_CHUNKS,
-    SEARCH_MAX_DEPTH, SearchAnswer, SearchRequest, Sha256Digest,
+    ChunkId, RECALL_DEFAULT_FOLLOW, RECALL_DEFAULT_LIMIT, RECALL_MAX_CHARS, RECALL_MAX_FOLLOW,
+    RECALL_MAX_LIMIT, RECALL_MAX_QUERY_BYTES, RECALL_MAX_SCOPES, RECALL_MAX_SOURCES,
+    RECALL_MIN_CHARS, RecallAnswer, RecallMatch, RecallMeaning, RecallRequest, RecallSearch,
+    SEARCH_DEFAULT_DEPTH, SEARCH_MAX_CHUNKS, SEARCH_MAX_DEPTH, SearchAnswer, SearchRequest,
+    Sha256Digest,
 };
 
 use crate::engine::{Engine, ScopeGrants};
@@ -154,6 +155,8 @@ pub enum RecallRefusal {
     Limit,
     #[error("follow must be between 0 and {RECALL_MAX_FOLLOW}")]
     Follow,
+    #[error("max_chars must be between {RECALL_MIN_CHARS} and {RECALL_MAX_CHARS}")]
+    MaxChars,
     #[error("depth must be between 1 and {SEARCH_MAX_DEPTH}")]
     Depth,
     #[error("chunks must name between 1 and {SEARCH_MAX_CHUNKS} chunks")]
@@ -184,6 +187,7 @@ impl RecallRefusal {
             RecallRefusal::QueryControl => "query_control_character",
             RecallRefusal::Limit => "bad_limit",
             RecallRefusal::Follow => "bad_follow",
+            RecallRefusal::MaxChars => "bad_max_chars",
             RecallRefusal::Depth => "bad_depth",
             RecallRefusal::Chunks => "bad_chunks",
             RecallRefusal::Sources => "bad_sources",
@@ -299,7 +303,8 @@ fn ways(search: Option<RecallSearch>) -> (Search, MeaningLeg) {
 impl RecallQuery {
     /// The query a caller who may recall from `may` asked for, or why it
     /// is refused. Without scopes named, every scope it may recall from is
-    /// searched.
+    /// searched. The request's `max_chars` is checked here with the rest
+    /// and is no part of the query: see [`Engine::recall`].
     pub fn from_request(request: &RecallRequest, may: &ScopeGrants) -> Result<Self, RecallRefusal> {
         let query = words(&request.query)?;
         let limit = request.limit.unwrap_or(RECALL_DEFAULT_LIMIT);
@@ -309,6 +314,12 @@ impl RecallQuery {
         let follow = request.follow.unwrap_or(RECALL_DEFAULT_FOLLOW);
         if follow > RECALL_MAX_FOLLOW {
             return Err(RecallRefusal::Follow);
+        }
+        if request
+            .max_chars
+            .is_some_and(|most| !(RECALL_MIN_CHARS..=RECALL_MAX_CHARS).contains(&most))
+        {
+            return Err(RecallRefusal::MaxChars);
         }
         let sources = sources_of(&request.sources, &request.except_sources)?;
         let scopes = scopes_of(&request.scopes, may)?;
@@ -382,6 +393,10 @@ impl Engine {
     /// `embedder.question_attempts` times in all; then the answer is made
     /// from the words alone and says so. A failure that would repeat, such
     /// as a key the provider turns down, is not asked again.
+    ///
+    /// The answer is whole. How long it is depends on the form it is sent
+    /// in, so a request's `max_chars` is for whoever sends it to apply,
+    /// with [`AnswerForm::fit`](crate::AnswerForm::fit).
     pub fn recall(
         &self,
         store: &mut dyn Store,
@@ -479,6 +494,7 @@ mod tests {
             matching: None,
             sources: None,
             except_sources: None,
+            max_chars: None,
         }
     }
 
@@ -530,6 +546,13 @@ mod tests {
             ..request("launch")
         };
         assert_eq!(refused(&r, &all), RecallRefusal::Follow);
+        for max_chars in [0, RECALL_MIN_CHARS - 1, RECALL_MAX_CHARS + 1] {
+            let r = RecallRequest {
+                max_chars: Some(max_chars),
+                ..request("launch")
+            };
+            assert_eq!(refused(&r, &all), RecallRefusal::MaxChars);
+        }
         for scopes in [vec![], vec![String::new()], vec!["a\u{7}".to_string()]] {
             let r = RecallRequest {
                 scopes: Some(scopes),

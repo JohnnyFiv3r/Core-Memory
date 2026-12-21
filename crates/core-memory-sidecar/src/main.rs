@@ -18,8 +18,8 @@ use core_memory_contract::{
 };
 use core_memory_core::store::{Change, Nomination, Purpose, ScopeState, Store};
 use core_memory_core::{
-    Clock, Engine, EngineConfig, EngineError, RecallQuery, ScopeGrants, Search, SearchQuery,
-    StoreError, SystemClock,
+    AnswerForm, Clock, Engine, EngineConfig, EngineError, RecallQuery, ScopeGrants, Search,
+    SearchQuery, StoreError, SystemClock,
 };
 use core_memory_sidecar::call;
 use core_memory_sidecar::config::Loaded;
@@ -193,7 +193,9 @@ enum Command {
     /// their text verbatim; after a match a judge read as replaced or
     /// withdrawn, what the judge said now stands in its place; the beads
     /// the judge's arrows lead to; and the arrows between them. What a
-    /// judge said is a reading to weigh against the text.
+    /// judge said is a reading to weigh against the text. With `--text` the
+    /// answer is plain text for a reader, an agent above all, and of a
+    /// length an agent is shown whole.
     Recall {
         /// The words to look for, or a question in plain language. Put
         /// `--` before a query that starts with `-`.
@@ -240,6 +242,17 @@ enum Command {
         /// 32. Not with `--source`.
         #[arg(long = "except-source", allow_hyphen_values = true)]
         except_sources: Vec<String>,
+        /// Print plain text instead of JSON: each statement word for word,
+        /// oldest first, with who said it, when, and whether it still
+        /// stands, then how a judge related them. IDs are left out.
+        #[arg(long)]
+        text: bool,
+        /// Most characters to print, from 1000 to 1000000. Whole
+        /// statements are left out until the rest fits, and the answer
+        /// counts them. Without it JSON is whole, and text takes at most
+        /// 20000.
+        #[arg(long)]
+        max_chars: Option<u32>,
     },
     /// Find the beads that match some words, as IDs: the search a recall
     /// makes, read up to 2000 matches deep. Prints one JSON answer with
@@ -653,8 +666,15 @@ fn main() -> ExitCode {
             search,
             sources,
             except_sources,
+            text,
+            max_chars,
         } => recall(
             config,
+            if text {
+                AnswerForm::Text
+            } else {
+                AnswerForm::Json
+            },
             RecallRequest {
                 query: query.join(" "),
                 matching: Some(match matching {
@@ -671,6 +691,7 @@ fn main() -> ExitCode {
                 }),
                 sources: (!sources.is_empty()).then_some(sources),
                 except_sources: (!except_sources.is_empty()).then_some(except_sources),
+                max_chars,
             },
         ),
         Command::Search {
@@ -1575,21 +1596,22 @@ fn search_ids(config_path: &Path, request: SearchRequest) -> Result<ExitCode, St
     Ok(ExitCode::SUCCESS)
 }
 
-fn recall(config_path: &Path, request: RecallRequest) -> Result<ExitCode, Stop> {
+fn recall(config_path: &Path, form: AnswerForm, request: RecallRequest) -> Result<ExitCode, Stop> {
     // The command runs with the store's own login, which may read every
     // scope: what narrows it is what it is asked.
     let query = RecallQuery::from_request(&request, &ScopeGrants::All)
         .map_err(|refusal| Stop::Failed(refusal.to_string()))?;
     let (engine, ask, mut store) = reading(config_path, query.search, &request.scopes)?;
     let answer = engine.recall(&mut store, ask.as_deref(), query)?;
-    let line = serde_json::to_string(&answer).map_err(|e| e.to_string())?;
-    report::print(line)?;
+    let answer = form.fit(answer, request.max_chars);
+    report::print(form.write(&answer).map_err(|e| e.to_string())?)?;
     // Counts only: the answer itself holds what sources said.
     report::log(json!({"recalled": {
         "found": answer.found,
         "meaning": answer.meaning,
         "beads": answer.beads.len(),
         "arrows": answer.arrows.len(),
+        "left_out": answer.left_out,
     }}));
     Ok(ExitCode::SUCCESS)
 }

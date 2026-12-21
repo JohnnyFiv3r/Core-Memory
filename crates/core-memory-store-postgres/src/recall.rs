@@ -1027,6 +1027,7 @@ fn answer(
         meaning: said.meaning,
         words: said.words,
         compared: said.compared,
+        left_out: None,
     })
 }
 
@@ -1039,6 +1040,7 @@ fn empty(found: RecallFound, said: Searched) -> RecallAnswer {
         meaning: said.meaning,
         words: said.words,
         compared: said.compared,
+        left_out: None,
     }
 }
 

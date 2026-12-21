@@ -33,8 +33,8 @@ use core_memory_contract::{
 };
 use core_memory_core::store::Store;
 use core_memory_core::{
-    EmbedTransport, Engine, EngineError, RecallQuery, RecallRefusal, ScopeGrants, SearchQuery,
-    StoreError,
+    AnswerForm, EmbedTransport, Engine, EngineError, RecallQuery, RecallRefusal, ScopeGrants,
+    SearchQuery, StoreError,
 };
 use core_memory_store_postgres::{CheckoutError, PostgresPool, SCHEMA_VERSION};
 use schemars::JsonSchema;
@@ -850,11 +850,11 @@ fn refused(refusal: RecallRefusal) -> Response {
     error(status, refusal.code(), refusal.to_string())
 }
 
-/// Answers with one read of the store. The answer may carry source text,
-/// so nothing of the request or the answer is logged.
-async fn answered<T, F>(state: Arc<AppState>, read: F) -> Response
+/// Answers with one read of the store, sent as `send` writes it. The answer
+/// may carry source text, so nothing of the request or the answer is logged.
+async fn answered<T, F>(state: Arc<AppState>, read: F, send: impl FnOnce(T) -> Response) -> Response
 where
-    T: serde::Serialize + Send + 'static,
+    T: Send + 'static,
     F: FnOnce(&AppState, &mut dyn Store) -> Result<T, StoreError> + Send + 'static,
 {
     let st = Arc::clone(&state);
@@ -866,7 +866,7 @@ where
     })
     .await;
     match result {
-        Ok(Ok(answer)) => axum::Json(answer).into_response(),
+        Ok(Ok(answer)) => send(answer),
         Ok(Err(Failure::Unavailable(cause))) => {
             report::log(serde_json::json!({"store_unavailable": cause}));
             let mut response = error(
@@ -884,10 +884,32 @@ where
     }
 }
 
+/// The form a request asks its answer in: plain text if its `Accept` names
+/// that before it names JSON or anything, and JSON otherwise.
+fn form_asked(headers: &HeaderMap) -> AnswerForm {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|range| {
+            let media = range.split(';').next().unwrap_or_default().trim();
+            match media.to_ascii_lowercase().as_str() {
+                "text/plain" | "text/*" => Some(AnswerForm::Text),
+                "application/json" | "application/*" | "*/*" => Some(AnswerForm::Json),
+                _ => None,
+            }
+        })
+        .next()
+        .unwrap_or_default()
+}
+
 /// Answers `POST /v1/recall` from the scopes the token may recall from.
 async fn post_recall(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let expected = "expected {\"query\": \"...\"} and, if wanted, match, scopes, limit, follow, \
-                    include_ended and search, and nothing else";
+                    include_ended, search, sources, except_sources and max_chars, and nothing \
+                    else";
+    let form = form_asked(request.headers());
     let (asked, may) = match asked::<RecallRequest>(&state, request, expected).await {
         Ok(asked) => asked,
         Err(response) => return *response,
@@ -896,9 +918,21 @@ async fn post_recall(State(state): State<Arc<AppState>>, request: Request) -> Re
         Ok(query) => query,
         Err(refusal) => return refused(refusal),
     };
-    answered(state, move |st, store| {
-        st.engine.recall(store, st.ask.as_deref(), query)
-    })
+    answered(
+        state,
+        move |st, store| {
+            let answer = st.engine.recall(store, st.ask.as_deref(), query)?;
+            Ok(form.fit(answer, asked.max_chars))
+        },
+        move |answer| match form {
+            AnswerForm::Json => axum::Json(answer).into_response(),
+            // A `String` is sent as `text/plain; charset=utf-8`.
+            AnswerForm::Text => match form.write(&answer) {
+                Ok(text) => (text + "\n").into_response(),
+                Err(e) => internal(e),
+            },
+        },
+    )
     .await
 }
 
@@ -915,9 +949,11 @@ async fn post_search(State(state): State<Arc<AppState>>, request: Request) -> Re
         Ok(query) => query,
         Err(refusal) => return refused(refusal),
     };
-    answered(state, move |st, store| {
-        st.engine.search(store, st.ask.as_deref(), query)
-    })
+    answered(
+        state,
+        move |st, store| st.engine.search(store, st.ask.as_deref(), query),
+        |answer| axum::Json(answer).into_response(),
+    )
     .await
 }
 

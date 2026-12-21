@@ -42,6 +42,14 @@ pub const RECALL_MAX_LINKED: u32 = 100;
 /// Most bytes of text one answer carries. A bead whose text would take it
 /// past this comes without its text, marked.
 pub const RECALL_MAX_TEXT_BYTES: u64 = 1 << 20;
+/// Characters an answer written as text takes at most when the request
+/// does not say. An agent's harness often keeps back a longer output and
+/// shows the agent only its start.
+pub const RECALL_TEXT_CHARS: u32 = 20_000;
+/// The least a request may cap its answer at, in characters.
+pub const RECALL_MIN_CHARS: u32 = 1_000;
+/// The most a request may cap its answer at, in characters.
+pub const RECALL_MAX_CHARS: u32 = 1_000_000;
 
 /// Matches a search returns when a request does not say how many.
 pub const SEARCH_DEFAULT_DEPTH: u32 = 200;
@@ -108,6 +116,16 @@ pub struct RecallRequest {
     /// ones to keep to. A request names one list or the other, not both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub except_sources: Option<Vec<String>>,
+    /// Most characters the answer may take as it is sent, from 1,000 to
+    /// 1,000,000. Without it an answer in JSON is whole, and one written
+    /// as text takes at most 20,000.
+    ///
+    /// Whole beads are left out until the rest fits, never part of one.
+    /// They are taken in the answer's order, matches first, and one that
+    /// does not fit is passed over for those after it that do. `left_out`
+    /// counts what was left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chars: Option<u32>,
 }
 
 /// How a query's words are matched.
@@ -245,6 +263,22 @@ pub struct RecallAnswer {
     /// searched that search could reach.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compared: Option<RecallCompared>,
+    /// What was left out to keep the answer within the request's
+    /// `max_chars`. Not there when nothing was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<RecallLeftOut>,
+}
+
+/// How many beads an answer left out to stay within `max_chars`. They were
+/// found, and a longer answer would hold them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct RecallLeftOut {
+    /// Matches, and what stood in the place of one.
+    pub matches: u32,
+    /// Beads that follow a match or were reached along arrows. Those left
+    /// out because an answer holds at most 100 are in `linked_omitted` and
+    /// not here.
+    pub linked: u32,
 }
 
 /// What to search for: the same search recall makes, read far deeper and
@@ -477,6 +511,38 @@ mod tests {
         assert!(
             serde_json::from_value::<RecallRequest>(json!({"query": "x", "summary": true}))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_request_may_cap_its_answer_and_the_answer_counts_what_was_left_out() {
+        let request: RecallRequest =
+            serde_json::from_value(json!({"query": "launch", "max_chars": 16000})).unwrap();
+        assert_eq!(request.max_chars, Some(16_000));
+        // A request that sets no cap, and an answer that left nothing out,
+        // are written as they were before there was one.
+        let plain: RecallRequest = serde_json::from_value(json!({"query": "launch"})).unwrap();
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({"query": "launch"})
+        );
+        let whole = json!({
+            "found": "matched", "beads": [], "arrows": [], "linked_omitted": 0,
+            "meaning": "not_asked", "words": "used",
+        });
+        let answer: RecallAnswer = serde_json::from_value(whole.clone()).unwrap();
+        assert_eq!(answer.left_out, None);
+        assert_eq!(serde_json::to_value(&answer).unwrap(), whole);
+        let cut = RecallAnswer {
+            left_out: Some(RecallLeftOut {
+                matches: 2,
+                linked: 7,
+            }),
+            ..answer
+        };
+        assert_eq!(
+            serde_json::to_value(&cut).unwrap()["left_out"],
+            json!({"matches": 2, "linked": 7})
         );
     }
 

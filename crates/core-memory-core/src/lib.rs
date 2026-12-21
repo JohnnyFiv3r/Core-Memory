@@ -20,6 +20,7 @@
 //! through [`store::Store`], [`model::ModelTransport`] and
 //! [`model::EmbedTransport`].
 
+pub mod answer;
 pub mod clock;
 pub mod compress;
 pub mod content;
@@ -40,6 +41,7 @@ pub mod tool;
 pub mod tool_reader;
 pub mod vocab;
 
+pub use answer::AnswerForm;
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use embed::{CompiledEmbedder, EmbedReport, EmbedRound, EmbedderConfig};
 pub use engine::{Engine, EngineConfig, Limits, ScopeGrants, StartupError};
