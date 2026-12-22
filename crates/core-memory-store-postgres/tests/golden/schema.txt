@@ -31,6 +31,7 @@ table beads
   seq bigint not null
   may: engine select insert
   row security: on; policies: engine (all to core_memory_engine)
+  trigger beads_erase_match_reads AFTER UPDATE REFERENCING NEW TABLE AS erased_beads FOR EACH STATEMENT EXECUTE FUNCTION core_memory.match_reads_go_with_their_beads()
   trigger beads_no_delete BEFORE DELETE FOR EACH ROW EXECUTE FUNCTION core_memory.refuse_change()
   trigger beads_no_truncate BEFORE TRUNCATE FOR EACH STATEMENT EXECUTE FUNCTION core_memory.refuse_change()
   trigger beads_only_erase BEFORE UPDATE FOR EACH ROW EXECUTE FUNCTION core_memory.beads_only_erase()
@@ -256,6 +257,26 @@ table judge_reads
   index judge_reads_new_idx (new_beads)
   primary key judge_reads_pkey (call_id)
   unique judge_reads_workspace_id_seq_key (workspace_id, seq)
+
+table match_reads
+  workspace_id text not null
+  seq bigint not null
+  bead_id uuid not null
+  scope text not null
+  call_id uuid not null
+  question_key bytea not null
+  binding_id text not null
+  binding_rev bytea not null
+  answer text not null
+  read_at timestamp with time zone not null
+  may: engine select insert
+  row security: on; policies: engine (all to core_memory_engine)
+  trigger match_reads_fixed BEFORE UPDATE FOR EACH ROW EXECUTE FUNCTION core_memory.refuse_change()
+  trigger match_reads_live BEFORE INSERT FOR EACH ROW EXECUTE FUNCTION core_memory.stored_only_for_live_beads('bead_id')
+  trigger match_reads_no_truncate BEFORE TRUNCATE FOR EACH STATEMENT EXECUTE FUNCTION core_memory.refuse_change()
+  trigger match_reads_only_erase BEFORE DELETE FOR EACH ROW EXECUTE FUNCTION core_memory.deleted_only_when_a_bead_is_erased('bead_id')
+  unique match_reads_bead_id_question_key_binding_rev_key (bead_id, question_key, binding_rev)
+  primary key match_reads_pkey (workspace_id, seq)
 
 table name_links
   workspace_id text not null
@@ -644,6 +665,9 @@ function hold_schema() returns void
   may call: no role
 function lock_workspace(target_workspace text) returns void
   runs as its owner; search_path=pg_catalog, pg_temp
+  may call: no role
+function match_reads_go_with_their_beads() returns trigger
+  runs as its caller; search_path=pg_catalog, pg_temp
   may call: no role
 function name_links_carry_scopes() returns trigger
   runs as its caller; search_path=pg_catalog, pg_temp

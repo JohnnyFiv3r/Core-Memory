@@ -141,7 +141,7 @@ fn select_as(
     may: &ScopeGrants,
 ) -> Result<SelectAnswer, SelectError> {
     let query = SelectQuery::from_request(request, may)?;
-    w.engine.select(&mut w.store, None, &query)
+    Ok(w.engine.select(&mut w.store, None, None, &query)?.answer)
 }
 
 fn select(w: &mut World, sql: &str) -> SelectAnswer {
@@ -426,7 +426,7 @@ fn what_is_erased_after_a_search_is_not_among_its_rows() {
     )
     .unwrap();
     let found = [w.engine.search(&mut w.store, None, search).unwrap()];
-    assert_eq!(w.store.select(&query, &found).unwrap().rows.len(), 2);
+    assert_eq!(w.store.select(&query, &found, &[]).unwrap().rows.len(), 2);
     w.db.connect()
         .execute(
             "SELECT core_memory.erase_event($1, 'user_request', 'test')",
@@ -434,7 +434,7 @@ fn what_is_erased_after_a_search_is_not_among_its_rows() {
         )
         .unwrap();
     assert_eq!(
-        json!(w.store.select(&query, &found).unwrap().rows),
+        json!(w.store.select(&query, &found, &[]).unwrap().rows),
         json!([[kept]])
     );
 }
@@ -903,7 +903,7 @@ fn a_query_is_stopped_after_the_time_one_search_may_take() {
                           || h.text ILIKE '%snow%'";
     let query = SelectQuery::from_request(&request(endless), &ScopeGrants::All).unwrap();
     let started = std::time::Instant::now();
-    match w.engine.select(&mut store, None, &query) {
+    match w.engine.select(&mut store, None, None, &query) {
         Err(SelectError::Refused(refusal)) => {
             assert_eq!(refusal.code(), "too_slow");
             assert!(refusal.to_string().contains("Start from memory_search"));
@@ -913,7 +913,13 @@ fn a_query_is_stopped_after_the_time_one_search_may_take() {
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
     let query = SelectQuery::from_request(&request("SELECT 1"), &ScopeGrants::All).unwrap();
     assert_eq!(
-        json!(w.engine.select(&mut store, None, &query).unwrap().rows),
+        json!(
+            w.engine
+                .select(&mut store, None, None, &query)
+                .unwrap()
+                .answer
+                .rows
+        ),
         json!([[1]])
     );
 }
@@ -951,7 +957,7 @@ fn a_query_without_its_searches_matches_is_not_run() {
     )
     .unwrap();
     assert!(matches!(
-        w.store.select(&query, &[]),
+        w.store.select(&query, &[], &[]),
         Err(SelectError::Store(_))
     ));
 }

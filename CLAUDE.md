@@ -64,8 +64,12 @@ a line the engine wrote.
 
 A caller may also ask in SQL: `select` runs one `SELECT` of the caller's
 own over three tables, the statements, a judge's links and what a search
-finds, in the scopes it may recall from. It reads and keeps nothing, and
-asks no model but the embedder of its searches.
+finds, in the scopes it may recall from. It changes nothing that is stored.
+It asks no model but the embedder of its searches and, where the caller
+writes `sem_match(statement_id, 'question')` and an operator has configured
+a matcher, a model that reads the statements the rest of the `WHERE`
+leaves and says yes, no or unsure of each. A host may ask the same of
+statements it names (`/v1/match`).
 
 PostgreSQL is the only store and the system of record. The engine owns the
 `core_memory` schema. A host such as memoriesQL runs the engine against its
@@ -294,6 +298,13 @@ operator's, never the engine's: no code here finds, ranks or proposes one.
   shown, so the same statements come out the same whether one read took
   them or several. Two beads one group already holds are let be.
 - A bead a judge makes holds no text: it is a group, and IDs.
+- What a matcher answers is not a relationship and not a fact about a
+  statement. It is one reader's yes, no or unsure to one caller's question,
+  and it picks that caller's rows. No type, verdict, edge or standing is
+  taken from it, no judge is shown it, and recall does not read it. A
+  statement that was not read is counted with why it was not. It is never a
+  no, and a query where not one was read is refused, not answered with no
+  rows.
 
 ### 5. One store, one transaction
 
@@ -334,6 +345,11 @@ operator's, never the engine's: no code here finds, ranks or proposes one.
   are derived from text: both go when either bead is erased. Edges stay,
   as IDs, so what an erased statement replaced or withdrew does not become
   current again. So does a row of `revisions`, for the same reason.
+- What a matcher answered of a bead (`match_reads`) was read in its text,
+  so it goes when the bead is erased, in the statement that marks it. Its
+  row holds one of three words and a hash of the question under the
+  workspace's key. The question itself is stored nowhere and logged
+  nowhere.
 - A table that holds what was read in, or judged of, an event or a bead
   takes a new row only while that event or bead is live, whoever writes
   it. An erase would not reach the row again.
@@ -439,6 +455,16 @@ Tests fail if a function or a store call takes another lock first.
   logged. Only vectors of scopes that allow the destination now are
   compared, so a scope that takes its consent back is no longer searched
   by meaning.
+- A matcher's call goes through `Store::permit_match`, on a judge's terms:
+  each bead is decided on its own, the receipt names every bead shown, and
+  a tool call is shown as what a model wrote about it. A caller's scopes
+  bind it as well: a statement outside them is as one that is not stored,
+  whatever was answered of it before. An answer is stored only for beads
+  the receipt names, that are live and in an active scope.
+- A caller, not the operator, says how much a matcher reads. So it is off
+  unless a config names one, its binding must have a budget, a question of
+  more statements than the setting allows is refused before anything is
+  sent, and no call is made again behind the caller's back.
 - A vector never makes a relationship. Recall ranks by it; no edge, verdict
   or type is written from a distance (see invariant 4).
 - Nothing a model writes about a chunk is stored. A type is a key of the

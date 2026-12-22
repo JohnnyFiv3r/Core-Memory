@@ -17,11 +17,12 @@ use sha2::Sha256;
 use uuid::Uuid;
 
 use crate::event::EventKey;
-use crate::hash::FieldHasher;
+use crate::hash::{FieldHasher, Sha256Digest};
 
 const EVENT_ID_DOMAIN: &str = "core-memory/event-id/v2";
 const CHUNK_ID_DOMAIN: &str = "core-memory/chunk-id/v2";
 const GROUP_BEAD_DOMAIN: &str = "core-memory/group-bead-id/v1";
+const QUESTION_DOMAIN: &str = "core-memory/question-key/v1";
 
 /// The secret that keys a workspace's derived IDs. It is created with the
 /// workspace, never changes and never leaves the store and the engine.
@@ -43,6 +44,16 @@ impl IdKey {
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
+
+    /// The hash a store keeps of a question asked of its statements, in
+    /// place of the question: HMAC-SHA-256 under this key. The same
+    /// question of one workspace is found by it, and it says nothing of the
+    /// question to anyone without the key.
+    pub fn question_key(&self, question: &str) -> Sha256Digest {
+        let mut h = FieldHasher::new(QUESTION_DOMAIN);
+        h.str(question);
+        Sha256Digest(keyed(self, h.finish()))
+    }
 }
 
 impl fmt::Debug for IdKey {
@@ -58,13 +69,17 @@ fn uuid_from_digest(digest: [u8; 32]) -> Uuid {
 }
 
 fn keyed_uuid(id_key: &IdKey, digest: [u8; 32]) -> Uuid {
+    uuid_from_digest(keyed(id_key, digest))
+}
+
+fn keyed(id_key: &IdKey, digest: [u8; 32]) -> [u8; 32] {
     // HMAC accepts keys of any length; a 32-byte key cannot fail.
     let mut mac = match <Hmac<Sha256> as KeyInit>::new_from_slice(id_key.as_bytes()) {
         Ok(mac) => mac,
         Err(_) => unreachable!("HMAC takes keys of any length"),
     };
     mac.update(&digest);
-    uuid_from_digest(mac.finalize().into_bytes().into())
+    mac.finalize().into_bytes().into()
 }
 
 macro_rules! derived_id {

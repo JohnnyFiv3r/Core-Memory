@@ -5,18 +5,25 @@
 //! written: the engine reads it, admits only what it knows, and runs a
 //! query of its own that says the same. Every value a row holds is a
 //! stored text, a source's own word, a judge's reading or a time, or is
-//! computed from them by the caller's own query. No model is called to
-//! answer one, but for the vector of a search by meaning.
+//! computed from them by the caller's own query.
+//!
+//! Two things in a query may have a model called: `memory_search` has one
+//! turn its words into a vector, where the engine searches by meaning, and
+//! `sem_match` has one read statements and answer a question of each,
+//! where the engine is set up for it.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::matching::MatchTally;
 use crate::recall::{RecallFound, RecallMeaning, RecallSearch, RecallWords};
 
 /// Longest query, in bytes.
 pub const SELECT_MAX_SQL_BYTES: usize = 16_384;
 /// Most searches one query may make. The same search written twice is one.
 pub const SELECT_MAX_SEARCHES: usize = 8;
+/// Most times one query may write `sem_match`.
+pub const SELECT_MAX_MATCHES: usize = 4;
 /// Most rows one answer returns.
 pub const SELECT_MAX_ROWS: u32 = 1_000;
 /// Characters an answer takes at most when the request does not say. An
@@ -62,6 +69,11 @@ pub struct SelectAnswer {
     /// written in it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub searches: Vec<SelectSearched>,
+    /// What each `sem_match` of the query came to, in the order they are
+    /// asked. A statement counted in `unsure` or in `unread` has neither
+    /// true nor false in the query, and is among no rows that need one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<MatchTally>,
 }
 
 /// What an answer leaves out.

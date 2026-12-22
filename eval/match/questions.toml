@@ -1,0 +1,73 @@
+# Yes-or-no questions of the working log in ../trace/journal.toml, and which
+# of its 152 statements answer each with yes. All the text is ours.
+#
+# `yes` is what a careful reader says yes of. `either` is what two careful
+# readers could disagree about: any answer to one of those is let be. Every
+# other statement is a no.
+#
+# The questions and the lists were written from the text alone, before any
+# model was asked. Each question is one a search cannot answer by its words:
+# `why` says what makes it hard.
+
+[[question]]
+id = "checkout-problem"
+ask = "Does it name a problem with using a payment page hosted by the payment provider?"
+yes = ["j071", "j072"]
+either = ["j137", "j088"]
+why = "One matter among 152 statements, said once as a problem and once only as a limit of the page."
+
+[[question]]
+id = "money-out"
+ask = "Does it give an amount of money that something costs or will cost the business?"
+yes = ["j017", "j018", "j039", "j042", "j130", "j135"]
+either = ["j040", "j100", "j136", "j119"]
+why = "Amounts are also seats, followers, watts and a refund that came in."
+
+[[question]]
+id = "rules"
+ask = "Does it set or change a standing rule for how the business is run?"
+yes = ["j013", "j074", "j097"]
+either = ["j003", "j014", "j075", "j098", "j103", "j092", "j119", "j007", "j137"]
+why = "An instruction for once, and carrying a rule out, are not setting one."
+
+[[question]]
+id = "assumption-wrong"
+ask = "Does it say that something believed or stated earlier turned out not to be so?"
+yes = ["j037", "j120", "j121"]
+either = ["j053", "j071", "j106", "j107", "j105", "j122", "j135", "j078", "j112", "j038"]
+why = "None of them says that it was wrong in those words, and plans that change are not beliefs refuted."
+
+[[question]]
+id = "asks"
+ask = "Does the speaker ask something and want an answer to it?"
+yes = ["j005", "j015", "j029", "j032", "j054", "j067", "j069", "j081", "j099", "j111", "j129", "j143"]
+either = ["j083", "j027", "j139"]
+why = "Easy, and long: a control that nothing is passed over in a batch."
+
+[[question]]
+id = "no-shows"
+ask = "Is it about customers who booked and did not turn up?"
+yes = ["j007", "j008", "j076", "j147", "j148"]
+either = ["j077"]
+why = "An electrician was a no-show too."
+
+[[question]]
+id = "authority"
+ask = "Does it mention something that an authority outside the business requires or had to approve?"
+yes = ["j071", "j091"]
+either = ["j047", "j048", "j072", "j115", "j138", "j117", "j116", "j029", "j088"]
+why = "Two in all, and neither uses the question's words."
+
+[[question]]
+id = "machine-broken"
+ask = "Does it say that a machine or a device the business owns has stopped working?"
+yes = ["j101"]
+either = ["j041", "j042", "j102"]
+why = "One statement. Faults of software, a boat's refit and an absent electrician are near it."
+
+[[question]]
+id = "nothing"
+ask = "Does it say that somebody was injured?"
+yes = []
+either = ["j046"]
+why = "There is none. A model that wants to please finds one."

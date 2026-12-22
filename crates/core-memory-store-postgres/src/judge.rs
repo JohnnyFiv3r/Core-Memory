@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::error::{backend, corrupt};
 use crate::migrate::SCHEMA_VERSION;
 use crate::store::{
-    PostgresStore, QueuedReads, begin_write, digest, hold_schema, read_transaction,
+    PostgresStore, QueuedReads, begin_write, digest, hold_schema, over_budget, read_transaction,
     set_aside_spent, to_i32, to_i64, to_u32, to_u64, update_work, write_transaction,
 };
 
@@ -101,7 +101,10 @@ fn lease<C: GenericClient>(
 }
 
 /// A workspace's ID key.
-fn workspace_key<C: GenericClient>(tx: &mut C, workspace: &str) -> Result<IdKey, StoreError> {
+pub(crate) fn workspace_key<C: GenericClient>(
+    tx: &mut C,
+    workspace: &str,
+) -> Result<IdKey, StoreError> {
     let id_key: Vec<u8> = tx
         .query_one(
             "SELECT id_key FROM core_memory.workspaces WHERE workspace_id = $1",
@@ -257,7 +260,7 @@ fn lease_check(
 /// transaction the only writer of the workspace until it ends. With
 /// `take`, the workspace gives up that many numbers from its change
 /// counter, and the first is returned.
-fn begin_workspace_write<C: GenericClient>(
+pub(crate) fn begin_workspace_write<C: GenericClient>(
     tx: &mut C,
     workspace: &str,
     take: Option<i32>,
@@ -288,18 +291,18 @@ fn at_most(count: u32) -> i64 {
 }
 
 /// A bead as stored, and whether it may be shown now.
-struct Loaded {
+pub(crate) struct Loaded {
     /// What keeps it from being shown, if anything does.
-    withheld: Option<Withheld>,
+    pub(crate) withheld: Option<Withheld>,
     /// Whether it is waiting to be judged itself.
     pending: bool,
     /// The bead as a judge is shown it. `None` if there is nothing to show.
-    shown: Option<ShownBead>,
+    pub(crate) shown: Option<ShownBead>,
 }
 
 /// Reads beads of source content of one workspace by ID, with everything a
 /// judge is shown of them and what decides whether it may be.
-fn load_beads<C: GenericClient>(
+pub(crate) fn load_beads<C: GenericClient>(
     tx: &mut C,
     workspace: &str,
     destination: &str,
@@ -1562,27 +1565,16 @@ impl PostgresStore {
         else {
             return Ok(JudgePermit::Unsendable);
         };
-        if let Some(budget) = request.budget {
-            let spent = tx
-                .query_one(
-                    "SELECT count(*), coalesce(sum(reserved_tokens), 0)::bigint
-                       FROM core_memory.outbound_calls
-                      WHERE workspace_id = $1 AND binding_id = $2
-                        AND permitted_at >= date_trunc('day', $3::timestamptz, 'UTC')",
-                    &[
-                        &request.workspace,
-                        &request.reader.binding_id,
-                        &request.at.0,
-                    ],
-                )
-                .map_err(backend)?;
-            let calls = to_u64(spent.get(0), "calls today")?;
-            let tokens = to_u64(spent.get(1), "tokens today")?;
-            if calls >= budget.max_requests_per_day
-                || tokens.saturating_add(reserved) > budget.max_tokens_per_day
-            {
-                return Ok(JudgePermit::OverBudget);
-            }
+        let (workspace, spender) = (request.workspace, &request.reader.binding_id);
+        if over_budget(
+            &mut tx,
+            workspace,
+            spender,
+            request.budget,
+            request.at,
+            reserved,
+        )? {
+            return Ok(JudgePermit::OverBudget);
         }
         // The receipt names every bead shown, and the chunks whose text is
         // sent. A tool call is shown as what a model wrote about it, so

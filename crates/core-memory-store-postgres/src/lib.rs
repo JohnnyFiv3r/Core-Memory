@@ -13,6 +13,7 @@ mod connect;
 mod embed;
 mod error;
 mod judge;
+mod matching;
 pub mod migrate;
 mod pool;
 mod recall;

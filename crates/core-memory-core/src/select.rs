@@ -6,21 +6,30 @@
 //! statements and links of the scopes the caller may recall from, in one
 //! read on one snapshot.
 //!
+//! A question it asks with `sem_match` is answered between the two (see
+//! [`crate::matcher`]): the store says which statements the rest of the
+//! query leaves for it, a model reads those, and the query is then run over
+//! what it said. Each question is a read of its own, so a statement that is
+//! stored meanwhile has no answer and is in no row that needs one.
+//!
 //! A refusal says what to write instead. It may name a part of the query,
 //! so it goes to the caller that wrote it and to no log.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use core_memory_contract::{
-    RECALL_MAX_CHARS, RECALL_MIN_CHARS, RecallFound, RecallMeaning, RecallWords, SELECT_CHARS,
-    SELECT_MAX_ROWS, SearchAnswer, SelectAnswer, SelectLeftOut, SelectRequest, SelectSearched,
+    BeadId, MatchTally, MatchUnread, MatchedStatement, RECALL_MAX_CHARS, RECALL_MIN_CHARS,
+    RecallFound, RecallMeaning, RecallWords, SELECT_CHARS, SELECT_MAX_ROWS, SearchAnswer,
+    SelectAnswer, SelectLeftOut, SelectRequest, SelectSearched,
 };
 
 use crate::admit::{AdmittedSelect, admit};
 use crate::answer::{AnswerForm, many, on_one_line};
 use crate::engine::{Engine, ScopeGrants};
 use crate::error::StoreError;
-use crate::model::EmbedTransport;
+use crate::matcher::{MatchQuery, counted, nothing_read, too_many};
+use crate::model::{EmbedTransport, ModelTransport};
 use crate::recall::{MeaningLeg, RecallRefusal, Search, SearchQuery, Sources, scopes_of, ways};
 use crate::store::Store;
 
@@ -67,6 +76,15 @@ memory_search('words' [, depth [, 'any' or 'all']]): what a search finds.
   The words are written in the query, 200 matches deep unless it says
   otherwise and 2,000 at most.
 
+sem_match(statement_id, 'question'): whether a statement answers a yes-or-no
+question. A model reads each statement and says; null if it cannot. It costs
+a model call for every 20 statements or so, once for each question, and works
+where whoever runs the engine has set a model for it.
+  It is asked in a WHERE, of the statements the rest of that WHERE leaves.
+  Narrow them first, by a memory_search, type, status, role or time: more
+  than 200 are refused. A LIMIT narrows only where it is in a WITH of its own.
+  Ask one thing, in full, as you would ask a person who sees one message.
+
 A query may have WITH (RECURSIVE too), JOIN, UNION, GROUP BY, HAVING,
 windows, subqueries, ORDER BY, LIMIT and OFFSET. It only reads, and it is
 stopped after the time one search may take.
@@ -81,6 +99,14 @@ How a statement came about and what became of it:
   SELECT l.says, o.said_at, o.role, o.status, o.text
   FROM links AS l JOIN statements AS o ON o.statement_id = l.other_id
   WHERE l.statement_id = '...' ORDER BY o.said_at
+
+What was said for a reason no word would find:
+  SELECT s.said_at, s.role, s.text
+  FROM memory_search('supplier') AS m
+  JOIN statements AS s USING (statement_id)
+  WHERE s.kind = 'chunk' AND sem_match(s.statement_id,
+        'Does it give a reason for dropping a supplier?')
+  ORDER BY s.said_at
 
 What there is:
   SELECT type, status, count(*) FROM statements GROUP BY 1, 2 ORDER BY 3 DESC";
@@ -104,15 +130,46 @@ pub struct SelectQuery {
 pub struct SelectRefusal {
     code: &'static str,
     message: String,
-    forbidden: bool,
+    fault: Fault,
+}
+
+/// Where a refusal's reason lies, which says what a caller can do about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// In the request: another one may be answered.
+    Request,
+    /// In the caller's grants.
+    Grants,
+    /// In neither, and only for now: the same request may be answered in a
+    /// moment.
+    Passing,
+    /// In neither, and not only for now: in how the engine is set up, or in
+    /// a budget that is spent.
+    Standing,
 }
 
 impl SelectRefusal {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self::by(Fault::Request, code, message)
+    }
+
+    /// The refusal of a request that is not at fault, and that may be
+    /// answered if it is made again.
+    pub(crate) fn passing(code: &'static str, message: impl Into<String>) -> Self {
+        Self::by(Fault::Passing, code, message)
+    }
+
+    /// The refusal of a request that is not at fault, and that would be
+    /// refused again if it were made again at once.
+    pub(crate) fn standing(code: &'static str, message: impl Into<String>) -> Self {
+        Self::by(Fault::Standing, code, message)
+    }
+
+    fn by(fault: Fault, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
-            forbidden: false,
+            fault,
         }
     }
 
@@ -123,26 +180,30 @@ impl SelectRefusal {
 
     /// Whether the caller's grants refused it, rather than its request.
     pub fn is_forbidden(&self) -> bool {
-        self.forbidden
+        self.fault == Fault::Grants
     }
 
     /// Whether the request is not at fault, and the same one may be
     /// answered later.
     pub fn is_passing(&self) -> bool {
-        self.code == NOT_READ_NOW
+        self.fault == Fault::Passing
+    }
+
+    /// Whether the request is not at fault, and asking again at once would
+    /// change nothing.
+    pub fn is_standing(&self) -> bool {
+        self.fault == Fault::Standing
     }
 }
 
-/// The engine had no thread to read a query on.
-pub(crate) const NOT_READ_NOW: &str = "not_read_now";
-
 impl From<RecallRefusal> for SelectRefusal {
     fn from(refusal: RecallRefusal) -> Self {
-        Self {
-            code: refusal.code(),
-            message: refusal.to_string(),
-            forbidden: refusal.is_forbidden(),
-        }
+        let fault = if refusal.is_forbidden() {
+            Fault::Grants
+        } else {
+            Fault::Request
+        };
+        Self::by(fault, refusal.code(), refusal.to_string())
     }
 }
 
@@ -175,20 +236,40 @@ impl SelectQuery {
     }
 }
 
+/// A query's answer, and what whoever runs the engine should know of how
+/// it came about.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Selected {
+    pub answer: SelectAnswer,
+    /// What went wrong with calls to the matcher, each once, by code.
+    pub problems: Vec<&'static str>,
+}
+
 impl Engine {
-    /// Answers a query: makes its searches, then has the store run it.
+    /// Answers a query: makes its searches, has a model answer its
+    /// questions, then has the store run it.
     ///
     /// Each search is one [`Engine::search`], on the same terms: its words
     /// go to the embedder only where a scope that is searched holds that
     /// embedder's vectors and allows its destination now, and nowhere when
     /// the caller asked for the words only. A statement that is erased
     /// between a search and the read is in no row.
+    ///
+    /// Each question is one [`Engine::match_statements`], over the
+    /// statements the rest of its `WHERE` leaves. One that would be asked
+    /// of too many is refused, and so is one that no statement was read
+    /// for: no rows would look like a no.
     pub fn select(
         &self,
         store: &mut dyn Store,
         ask: Option<&dyn EmbedTransport>,
+        matcher: Option<&dyn ModelTransport>,
         query: &SelectQuery,
-    ) -> Result<SelectAnswer, SelectError> {
+    ) -> Result<Selected, SelectError> {
+        if !query.admitted.matches.is_empty() {
+            // Before anything is searched for a query that would not run.
+            self.matching(matcher)?;
+        }
         let mut found: Vec<SearchAnswer> = Vec::with_capacity(query.admitted.searches.len());
         for search in &query.admitted.searches {
             found.push(self.search(
@@ -207,7 +288,77 @@ impl Engine {
                 },
             )?);
         }
-        let mut answer = store.select(query, &found)?;
+        let mut matched: Vec<Vec<MatchedStatement>> = Vec::new();
+        let mut matches: Vec<MatchTally> = Vec::new();
+        let mut problems: Vec<&'static str> = Vec::new();
+        // By question, so that one asked twice gets one answer of each
+        // statement, and one that could not be read is not asked for again.
+        let mut said: BTreeMap<&str, BTreeMap<BeadId, MatchedStatement>> = BTreeMap::new();
+        for asked in &query.admitted.matches {
+            let most = self.matching(matcher)?.0.settings.max_statements;
+            let of = store.select_candidates(query, &found, &matched, most)?;
+            if of.total > u64::from(most) {
+                return Err(too_many(of.total, most).into());
+            }
+            let known = said.entry(&asked.question).or_default();
+            let statements: Vec<BeadId> = of
+                .statements
+                .iter()
+                .filter(|statement| !known.contains_key(statement))
+                .copied()
+                .collect();
+            // Answered already, by a question of this query's own.
+            let before = of
+                .statements
+                .iter()
+                .filter_map(|statement| known.get(statement))
+                .filter(|statement| statement.answer.is_some())
+                .count();
+            let mut made = MatchTally::default();
+            let mut went_wrong = Vec::new();
+            if !statements.is_empty() {
+                let asking = MatchQuery {
+                    question: asked.question.clone(),
+                    statements,
+                    scopes: query.scopes.clone(),
+                };
+                let read = self.match_statements(store, matcher, &asking)?;
+                made = read.answer.tally;
+                went_wrong = read.problems;
+                for problem in &went_wrong {
+                    if !problems.contains(problem) {
+                        problems.push(problem);
+                    }
+                }
+                known.extend(
+                    read.answer
+                        .statements
+                        .into_iter()
+                        .map(|statement| (statement.statement_id, statement)),
+                );
+            }
+            let answers: Vec<MatchedStatement> = of
+                .statements
+                .iter()
+                .filter_map(|statement| known.get(statement).copied())
+                .collect();
+            let tally = MatchTally {
+                reused: made
+                    .reused
+                    .saturating_add(u32::try_from(before).unwrap_or(u32::MAX)),
+                calls: made.calls,
+                input_tokens: made.input_tokens,
+                output_tokens: made.output_tokens,
+                ..counted(&answers)
+            };
+            if let Some(refusal) = nothing_read(&tally, &went_wrong) {
+                return Err(refusal.into());
+            }
+            matched.push(answers);
+            matches.push(tally);
+        }
+        let mut answer = store.select(query, &found, &matched)?;
+        answer.matches = matches;
         answer.searches = found
             .iter()
             .map(|search| SelectSearched {
@@ -218,7 +369,7 @@ impl Engine {
                 words: search.words,
             })
             .collect();
-        Ok(answer)
+        Ok(Selected { answer, problems })
     }
 }
 
@@ -312,6 +463,9 @@ fn rows_as_text(answer: &SelectAnswer) -> String {
             let _ = write!(out, "\nSearch {}: {note}.", n + 1);
         }
     }
+    for (n, tally) in answer.matches.iter().enumerate() {
+        let _ = write!(out, "\nMatch {}: {}.", n + 1, asked_of(tally));
+    }
     for row in &answer.rows {
         out.push('\n');
         out.push_str(&row_line(row));
@@ -381,10 +535,40 @@ fn searched(search: &SelectSearched) -> Option<String> {
     ))
 }
 
+/// What a model answered to one question, in numbers. Always said: a
+/// statement that was not read is in no row, and nothing else shows it.
+fn asked_of(tally: &MatchTally) -> String {
+    let mut out = format!(
+        "asked of {}: {} yes, {} no",
+        many(tally.statements as usize, "statement", "statements"),
+        tally.yes,
+        tally.no
+    );
+    if tally.unsure > 0 {
+        let _ = write!(out, ", {} the model could not say", tally.unsure);
+    }
+    for group in &tally.unread {
+        let why = match group.why {
+            MatchUnread::NotAllowed => "their scope does not allow the model",
+            MatchUnread::NothingToRead => "tool calls no model has described, or erased",
+            MatchUnread::OverBudget => "the day's budget for the model is spent",
+            MatchUnread::ModelUnavailable => "the model did not answer, ask again",
+            MatchUnread::ModelRefused => "the model would not read them",
+            MatchUnread::ReplyInvalid => "the model left them out, ask again",
+            MatchUnread::ModelMisconfigured => {
+                "the model cannot be used until its binding is mended"
+            }
+        };
+        let _ = write!(out, ", {} not read ({why})", group.statements);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use core_memory_contract::MatchUnreadCount;
     use serde_json::{Value, json};
 
     use super::*;
@@ -395,6 +579,7 @@ mod tests {
             rows,
             left_out: None,
             searches: Vec::new(),
+            matches: Vec::new(),
         }
     }
 
@@ -417,7 +602,7 @@ mod tests {
             admit(&part[at..]).unwrap();
             shown += 1;
         }
-        assert_eq!(shown, 3);
+        assert_eq!(shown, 4);
     }
 
     #[test]
@@ -518,6 +703,45 @@ mod tests {
             .unwrap();
         assert_eq!(text.lines().count(), 2, "{text:?}");
         assert!(!text.contains(['\u{2028}', '\u{1b}', '\r']), "{text:?}");
+    }
+
+    /// A statement that was not read is in no row, so the text always says
+    /// how many there were and why.
+    #[test]
+    fn text_says_what_a_question_was_asked_of() {
+        let mut given = answer(vec![vec![json!(1), json!("a")]]);
+        given.matches = vec![
+            MatchTally {
+                statements: 1,
+                yes: 1,
+                ..MatchTally::default()
+            },
+            MatchTally {
+                statements: 40,
+                yes: 3,
+                no: 30,
+                unsure: 2,
+                unread: vec![
+                    MatchUnreadCount {
+                        why: MatchUnread::NotAllowed,
+                        statements: 4,
+                    },
+                    MatchUnreadCount {
+                        why: MatchUnread::ModelUnavailable,
+                        statements: 1,
+                    },
+                ],
+                ..MatchTally::default()
+            },
+        ];
+        assert_eq!(
+            AnswerForm::Text.write_rows(&given).unwrap(),
+            "1 row. Each is [n, text].\n\
+             Match 1: asked of 1 statement: 1 yes, 0 no.\n\
+             Match 2: asked of 40 statements: 3 yes, 30 no, 2 the model could not say, 4 not read \
+             (their scope does not allow the model), 1 not read (the model did not answer, ask \
+             again).\n[1,\"a\"]"
+        );
     }
 
     #[test]

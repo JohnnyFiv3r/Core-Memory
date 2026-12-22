@@ -124,6 +124,7 @@ back unless it is given `recall`.
 | `POST /v1/recall` | `{"query": "..."}`. The stored text that holds the words, with what a judge said of it. JSON, or plain text with `Accept: text/plain`. See [Recalling](#recalling). |
 | `POST /v1/search` | `{"query": "...", "depth": 500}`. The beads that match, as IDs, up to 2000 deep. See [Searching for IDs](#searching-for-ids). |
 | `POST /v1/select` | `{"sql": "SELECT ..."}`. The rows of a query of the caller's own over the stored statements. JSON, or plain text with `Accept: text/plain`. See [Asking in SQL](#asking-in-sql). |
+| `POST /v1/match` | `{"question": "...", "statements": ["..."]}`. What a model answers to a yes-or-no question of each statement named, or why it did not. See [Asking a question of statements](#asking-a-question-of-statements). |
 | `GET /v1/ready` | 503 with the kind of problem: `store_unavailable`, `store_refused` (the database will not let the engine in as it is configured) or `schema_mismatch`. |
 | `GET /v1/health` | 200 while the process is up. |
 | `GET /v1/openapi.json` | OpenAPI 3.1, generated from the contract types. |
@@ -1604,6 +1605,145 @@ A program with a database login of its own reads the views instead, in
 SQL that nothing limits: see
 [Selecting over memory](#selecting-over-memory).
 
+### Asking a question of statements
+
+Some questions no word finds and no column holds: which of these forty
+messages gives a reason for dropping the supplier? Add a matcher, and a
+query can have a model read them and keep those it says yes of:
+
+```toml
+[matcher]
+binding = "small"
+
+[[binding]]
+id = "small"
+provider = "anthropic"                # or "openai", or "openai-compatible" for a local server
+endpoint = "https://api.anthropic.com"
+model = "<a pinned model snapshot>"
+max_output_tokens = 4096
+api_key_env = "ANTHROPIC_API_KEY"     # the variable that holds the key; never the key itself
+budget = { max_requests_per_day = 500, max_tokens_per_day = 2000000 }
+```
+
+It may be the binding your reader uses, and then shares its budget. The
+budget is required here: whoever may recall may ask, so it is what bounds
+the bill. As for a reader, a scope's text is sent only once the scope
+allows it:
+
+```bash
+core-memory check                                 # prints the matcher, its model and its destination
+core-memory scope allow acme --binding small      # consent, for this scope and this destination
+```
+
+Then ask, in the `WHERE` of a query:
+
+```bash
+core-memory select --text - <<'SQL'
+SELECT s.said_at, s.role, s.text
+  FROM memory_search('supplier') AS m
+  JOIN statements AS s USING (statement_id)
+ WHERE s.role = 'user'
+   AND sem_match(s.statement_id, 'Does it give a reason for dropping a supplier?')
+ ORDER BY s.said_at
+SQL
+```
+
+The answer says what each question came to, before the rows:
+
+```
+Match 1: asked of 41 statements: 3 yes, 36 no, 2 the model could not say.
+```
+
+As JSON the same is in `matches`, with the calls made and the tokens the
+provider counted:
+
+```json
+"matches": [{"statements": 41, "yes": 3, "no": 36, "unsure": 2, "reused": 0,
+             "calls": 3, "input_tokens": 5210, "output_tokens": 610}]
+```
+
+Things to know:
+
+- **Narrow first.** The model reads every statement the rest of the
+  `WHERE` leaves: here, those the search found that a user wrote. More
+  than `max_statements` (200) is refused with the number, and nothing is
+  sent. A `LIMIT` is applied after the `WHERE`, so it narrows nothing
+  unless it stands in a `WITH` of its own.
+- **Ask one thing, in full,** as you would ask a person who sees one
+  message and nothing around it. The model is told who wrote it and when,
+  not what was said before it.
+- **`sem_match` is true for yes, false for no, and null for the rest**, so
+  `NOT sem_match(…)` gives the ones it said no of and not the ones it could
+  not answer. A statement that was not read is counted under `unread` with
+  why: `not_allowed` (its scope does not allow the model), `nothing_to_read`
+  (a tool call no model has described), `over_budget`, `model_unavailable`,
+  `model_refused`, `reply_invalid` or `model_misconfigured`. If not one
+  could be read the query is refused, because no rows would say that
+  nothing matches. The refusal names what went wrong with the calls:
+  `endpoint_untrusted`, for one, is a certificate the engine was not told
+  to trust (`[models] ca_file`), and `binding_rejected` a key or a model
+  the provider turned down.
+- **An answer is paid for once.** The same question, word for word, of the
+  same statement is answered from what was said before (`reused`), until
+  the model or the binding's settings change. So `OFFSET` reads on, and a
+  count after a list costs nothing. The engine keeps the answer and a keyed
+  hash of the question, never the question. Erasing a statement erases its
+  answers.
+- **It is a model's reading, and it picks rows.** Nothing else in the
+  engine is taken from it: not a type, a link or a status, and a recall
+  never uses it.
+- **It takes as long as the model does.** `max_statements` of 200 is ten
+  calls, four at a time. The time one search may take
+  (`store.search_timeout_ms`) covers the database's part and not the
+  model's; the binding's `timeout_ms` bounds each call. Nothing is tried
+  again for you: a statement whose call failed is counted, and asking again
+  asks only about those. Over HTTP, 16 requests have their questions asked
+  at once and the next waits for its turn, so a slow model holds up no
+  event.
+- **Where it may stand.** In the `WHERE` of the query, of a `WITH`, of a
+  table in `FROM` or of an arm of a `UNION`, up to four times in one query.
+  Its question is written there, in quotes. Elsewhere it is refused, with
+  what to write instead.
+
+The settings, with what they are unless given:
+
+```toml
+[matcher]
+binding = "small"
+max_statements = 200      # most statements one question may be asked of; at most 1000
+batch_size = 20           # statements in one call
+max_batch_bytes = 49152   # bytes of statements in one call; a longer one is sent alone
+workers = 4               # calls made at once for one question
+```
+
+**Of statements you name.** A program that finds statements its own way
+asks about those, by ID, over HTTP. The token needs `recall`:
+
+```bash
+curl -s localhost:7600/v1/match -H "Authorization: Bearer $TOKEN" \
+    -d '{"question": "Does it give a reason for dropping a supplier?",
+         "statements": ["7c0f…", "e41a…"]}'
+```
+
+```json
+{"statements": [{"statement_id": "7c0f…", "answer": "yes"},
+                {"statement_id": "e41a…", "unread": "model_unavailable"}],
+ "tally": {"statements": 2, "yes": 1, "no": 0, "unsure": 0,
+           "unread": [{"why": "model_unavailable", "statements": 1}],
+           "reused": 0, "calls": 2, "input_tokens": 480, "output_tokens": 40}}
+```
+
+Every statement named comes back, in the order named, with an `answer`
+(`yes`, `no`, `unsure`) or why it is `unread`. That is an answer even where
+none could be read. An ID the token may not recall from is
+`nothing_to_read`, as one that is not stored is.
+
+What a refusal of `/v1/select` or `/v1/match` means is in its status: 400,
+the request is at fault and its message says how to mend it; 403, a scope
+or a token's `recall` is missing; 409, whoever runs the engine has
+something to set (`no_matcher`, `match_not_allowed`, `match_over_budget`,
+`match_misconfigured`); 503 with `Retry-After`, ask again.
+
 ### Searching some sources only
 
 Every event carries the name of its source, `source_ns`. A recall or a
@@ -2014,10 +2154,10 @@ own, and a pair an operator named. Both are IDs and outlast an erasure.
 Under the policies above a role is shown a judge's read through a verdict
 it may read, so a read whose every verdict was erased leaves that role's
 list, though its row is still there. What a model read or a judge said
-(`chunk_read`, `tool_outcome`, `verdict`) exists only while its event
-does, so no state is checked for it. The tables of the engine's own
-accounts, `outbound_calls`, `call_resolutions` and `chunk_vectors`, have a
-`seq` and page the same way, for a role that is granted them.
+(`chunk_read`, `tool_outcome`, `verdict`) exists only while its event does,
+so no state is checked for it. The tables of the engine's own accounts,
+`outbound_calls`, `call_resolutions`, `chunk_vectors` and `match_reads`,
+have a `seq` and page the same way, for a role that is granted them.
 
 Three tables have no `seq`, and take their order from the row they belong
 to: `chunks` and `chunk_text` from their event, and `chunk_read_spans`
@@ -2104,11 +2244,11 @@ from the logins of the others.
 Every row the engine writes for a workspace has a `seq`: in `events`,
 `beads`, `erasures`, `revisions`, `chunk_reads`, `tool_outcomes`,
 `judge_reads`, `verdicts`, `edges`, `name_links`, `nominations`,
-`outbound_calls`, `call_resolutions` and `chunk_vectors`. Within a
-workspace, rows commit in `seq` order, so a reader that pages by
-`workspace_id = $1 AND seq > $2` never misses a row.
-[Following what is stored](#following-what-is-stored) has the query and
-says what has no `seq`.
+`outbound_calls`, `call_resolutions`, `chunk_vectors` and `match_reads`.
+Within a workspace, rows commit in `seq` order, so a reader that pages by
+`workspace_id = $1 AND seq > $2` never misses a row. [Following what is
+stored](#following-what-is-stored) has the query and says what has no
+`seq`.
 
 What became of each model call is in one more view,
 `core_memory.call_outcomes`, with a row for each call: the receipt
@@ -2791,6 +2931,15 @@ config is unchanged reads everything it read before, and `passed_over` is
 then always `0`. It needs a reader of chunks to give the types: with none,
 nothing can be passed over. Nothing is stored for it, so there is no
 migration here either.
+
+Migration 10 adds what a [matcher](#asking-a-question-of-statements) needs:
+the `match_reads` table, and `match` as a purpose a receipt may have. It
+reads `outbound_calls` once to re-check a rule, rewrites nothing, and
+changes no table, view or function that was there before. An engine with no
+`[matcher]` writes neither. A program that reads `purpose` from
+`outbound_calls` or `call_outcomes` meets `match` once one is configured. A
+`match` call has no work in the queue: it is made while its caller waits,
+so one that never said how it ended owes nothing.
 
 Migration 9 adds what is needed to say
 [what became of a call](#what-became-of-a-call): the `call_resolutions`

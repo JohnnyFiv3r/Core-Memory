@@ -23,7 +23,11 @@ For each SourceEvent the engine:
 
 Consumers read its tables or its export, or ask it to [recall](#recall): a
 query for the stored text that holds some words, with what a judge said of
-it, which keeps nothing of its own.
+it, which keeps nothing of its own. A caller may also
+[ask in SQL](#a-query-of-the-callers-own), and have a model answer a
+question of the statements a query comes down to
+([A question of statements](#a-question-of-statements)), if a matcher is
+configured and each statement's scope allows it.
 
 ## One store: PostgreSQL
 
@@ -101,6 +105,7 @@ All tables are in the `core_memory` schema.
 | `edges` | A relationship from one bead to another: its arrow and the arrow's type, the two IDs, `seq`. | Kept. They hold IDs. |
 | `pending_chains` | An arrow a judge gave that waits for its check: one that replaces or withdraws, or a contradiction. IDs only. | Deleted. |
 | `name_links` | Two names for one entity, each as a byte range of its own chunk, with the scope of each chunk's bead, `seq`. | Deleted, for a link with an erased bead. |
+| `match_reads` | What a model answered to a caller's question of one statement: `yes`, `no` or `unsure`, with a keyed hash of the question and the binding's revision, `seq` (see [A question of statements](#a-question-of-statements)). The question is not in it. | Deleted, in the statement that marks its bead erased. |
 | `nominations` | One row for each request to have the judge read a pair an operator named: the workspace, the operator's name for the request, the two bead IDs, the ID its read's receipt takes, `seq` (see [A pair an operator names](#a-pair-an-operator-names)). No text. | Kept. It holds two IDs and a name. |
 | `work` | What is still owed: chunks and tool calls to be read, beads to be judged, arrows to be checked, chunks to be given a vector, and the pair of a nomination while it is read. IDs, attempts, when to try next and a problem code. No text. | Deleted. |
 
@@ -130,26 +135,35 @@ identifiers two beads share, and a name link's ranges say where a name
 stands. Both are deleted with either bead, and `columns` is kept out of the
 planner's statistics.
 
+What a model answered to a caller's question (`match_reads`) was read in
+the text too. It is one of three words, and it is deleted when its
+statement is erased. The question is a caller's text, and may repeat a
+source's. So the row holds a hash of it, made with the workspace's secret
+key: the same question is found again, and nobody who reads the table can
+try a guess against it or see that two workspaces were asked the same.
+
 Rows are immutable. Triggers refuse updates and deletes on `events`,
 `chunks`, `chunk_text`, `beads`, `pins`, `erasures`, `outbound_calls`,
 `outbound_results`, `call_resolutions`, `chunk_reads`, `chunk_read_spans`,
-`tool_outcomes`, `judge_reads`, `verdicts`, `arrows`, `edges`, `name_links`
-and `nominations`, and refuse `TRUNCATE` on every table above. The one exception is an erase, and the
-triggers allow exactly what an erase does: an event or a bead goes from
-live to erased and keeps its engine-side columns; text, reads, spans and
-tool outcomes are deleted only for an event that was just erased; and a
-verdict or a name link is deleted only when one of its beads is erased. A
-scope keeps its name and workspace. The triggers stop mistakes, including
+`tool_outcomes`, `judge_reads`, `verdicts`, `arrows`, `edges`,
+`name_links`, `match_reads` and `nominations`, and refuse `TRUNCATE` on
+every table above. The one exception is an erase, and the triggers allow
+exactly what an erase does: an event or a bead goes from live to erased and
+keeps its engine-side columns; text, reads, spans and tool outcomes are
+deleted only for an event that was just erased; and a verdict, a name link
+or an answer to a question is deleted only when one of its beads is erased.
+A scope keeps its name and workspace. The triggers stop mistakes, including
 the table owner's. They are not a defence against the owner, who can drop
 them.
 
 The same tables refuse a new row about what was erased, whoever writes it:
 a read or a tool outcome only for an event that is live, and a verdict, an
-edge, a held arrow or a name link only for beads that are live and
-of the row's own workspace. An erase would not reach such a row again. A
-name link's ranges lie inside the text of their chunks. A nomination is
-taken only for two live beads of source content of its workspace, and a
-receipt says it read a pair only for a nomination and its two beads.
+edge, a held arrow, a name link or an answer to a question only for beads
+that are live and of the row's own workspace. An erase would not reach such
+a row again. A name link's ranges lie inside the text of their chunks. A
+nomination is taken only for two live beads of source content of its
+workspace, and a receipt says it read a pair only for a nomination and its
+two beads.
 
 The graph keeps its shape in the table too. An edge joins two beads of its
 own workspace and points at a bead of source content, and its arrow is one
@@ -340,15 +354,16 @@ engine, and has no way into the store of its own.
 
 ## Erasing
 
-`core_memory.erase_event(event_id, reason, actor)` erases one whole message.
-In one transaction it deletes the event's text and facets, the vectors made
-from that text, what a model read in it and the work still queued for it, clears the event's key fields,
-hashes and metadata, marks its beads erased, and writes the journal. It
-also deletes what a judge computed from the message's content: see
-[what an erase does to relationships](#what-an-erase-does-to-relationships). IDs, ranges and links
-stay as the tombstone. Offering the event again is refused, and so is any
-later row about it: the tables that hold what a model read or a judge said
-take rows only for an event, or for beads, that are live.
+`core_memory.erase_event(event_id, reason, actor)` erases one whole
+message. In one transaction it deletes the event's text and facets, the
+vectors made from that text, what a model read in it or answered of it, and
+the work still queued for it, clears the event's key fields, hashes and
+metadata, marks its beads erased, and writes the journal. It also deletes
+what a judge computed from the message's content: see [what an erase does
+to relationships](#what-an-erase-does-to-relationships). IDs, ranges and
+links stay as the tombstone. Offering the event again is refused, and so is
+any later row about it: the tables that hold what a model read or a judge
+said take rows only for an event, or for beads, that are live.
 
 `core_memory.erase_events(event_ids, reason, actor)` erases a list of
 messages in one call and returns one row for each distinct ID: `erased`,
@@ -585,6 +600,14 @@ and 2.6.0 released migrations 6 and 7. 2.6.1, 2.6.2 and 2.7.0 added none,
 database created by a build from before 2.0.0 must be recreated, not
 migrated.
 
+Migration 10 adds `match_reads` and lets the receipts hold a call that
+answers a question (see [A question of statements](#a-question-of-statements)).
+It adds one function and one trigger on `beads`, by which an erase takes the
+answers with it, and re-checks one constraint on `outbound_calls`, which
+reads that table once. No table, view, column or function a host already
+reads is changed: `purpose` in `outbound_calls` and `call_outcomes` may be
+`match`, for an engine with a `[matcher]` and no other.
+
 Migration 9 adds `call_resolutions`, the view `call_outcomes` and the
 governance function `resolve_call` (see
 [A call that never said how it ended](#a-call-that-never-said-how-it-ended)).
@@ -636,6 +659,9 @@ is: a `[tool_reader]` section. A model judges how beads relate once a judge
 is: a `[judge]` section, described under [Relationships](#relationships).
 A model gives each chunk a vector once an embedder is: an `[embedder]`
 section, described under [Finding the meaning](#finding-the-meaning).
+A model answers a caller's question of statements once a matcher is: a
+`[matcher]` section, described under
+[A question of statements](#a-question-of-statements).
 Without any of them the engine calls no model, and everything else works
 the same.
 
@@ -1093,7 +1119,8 @@ one token. What a model wrote
 about a tool call is in `tool_outcomes` and nowhere else. Of what a judge
 wrote, nothing is kept as text at all: a verdict is one of a fixed set of
 words, an arrow is a key of a fixed directory, and a name is a range of a
-chunk.
+chunk. A question a caller asks of statements is in none of them, and what
+a model answered is one of three words.
 
 ### Paying with a ChatGPT plan
 
@@ -2779,6 +2806,74 @@ is taken out unless the caller wrote it, and text a source sent may not be
 cast to a number or a time at all, because PostgreSQL would write the first
 one that is neither into its own log. The refusal goes to its caller. The
 engine logs none of it, nor the query, nor a row.
+
+### A question of statements
+
+A search finds statements by their words or their nearness in meaning, and
+SQL counts and joins them by what is recorded of them. Neither can say
+which of forty messages about a supplier give a reason for dropping it. A
+model that reads each of them can. So a query may hold
+`sem_match(statement_id, 'question')`: true, false or null. It is off
+unless the config has a `[matcher]`, which names a binding.
+
+**It is asked of what the rest of the query leaves.** A question cannot run
+inside the database, and asking it of every statement would cost what the
+store holds. So the engine takes it out. The `WHERE` it stands in is cut at
+its `AND`s; the parts that ask nothing, and the questions before this one,
+become a query of their own that finds the statements this one is for. The
+model reads those, and the answers go back into the caller's query as a
+table of ID and answer. That is why a question may stand only in the
+`WHERE` of a `SELECT` that can be run by itself (the query, a `WITH`, a
+table in `FROM`, an arm of a `UNION`), and not in a select list, an `ON`, a
+`HAVING`, or a query that leans on the row outside it. Both queries are the
+engine's own, written from the same closed lists; the question is a value
+in neither.
+
+**A part would look like the whole.** A question that would be asked of
+more statements than `max_statements` (200) is refused with their number,
+before anything is sent. Reading the first 200 would give an answer that
+looks complete and is not. For the same reason a statement with no answer
+is null and not false, `matches` in the answer counts each kind by why, and
+a query where not one statement could be read is refused with the reason: no
+rows would say that nothing matches.
+
+**It is a model call like the others.** `Store::permit_match` does for a
+batch what a judge's permit does: under the workspace's lock it leaves out
+every statement whose scope is not active or has not granted the
+destination, checks the day's budget and commits the receipt, and only then
+gives the text. A tool call is shown as what a model wrote about it. No
+connection and no lock is held while the model answers. Two things differ,
+because a caller is waiting. Nothing is queued, and nothing is tried again:
+a call that fails leaves its statements unread, and asking again asks only
+about those. The HTTP service asks for a bounded number of requests at
+once, because each holds a thread while the model answers and events are
+admitted on threads of the same pool. And where no call of those made at once got through, the rest
+are not made. One statement a model declines does not cost the others their
+answers: its batch is cut in two until it stands alone, a bounded number of
+times.
+
+**A caller decides what it costs.** Every other model call follows from
+what an operator configured and what a source sent. Here whoever may recall
+may ask, as often as they like. So a matcher's binding must have a
+`budget`, and the engine refuses a config where it has none.
+
+**An answer is kept, and is nothing but an answer.** The next page of a
+query, or the same count next week, would otherwise pay again and might get
+other rows. `match_reads` keeps the word a model gave, under the statement,
+a keyed hash of the question and the revision of the binding, which covers
+the model and the instructions. Another model or another wording has not
+been asked. Two callers that ask at once are both given the first answer
+stored, so that the next page of either agrees with this one. An answer is
+given again only to a caller that may recall from the statement's scope,
+whatever consent the scope has since taken back: nothing is sent for it.
+Nothing else reads the table. A matcher sees one statement and one
+question at a time, so it can say nothing of how two relate, and what it
+says is never a type, a verdict or a standing.
+
+`POST /v1/match` asks a question of statements the caller names, for a host
+that finds them itself. It answers for every one of them, in the order they
+were named, and refuses only a request that is at fault or an engine with
+no matcher: there the caller sees which were read.
 
 ### Standing alone
 

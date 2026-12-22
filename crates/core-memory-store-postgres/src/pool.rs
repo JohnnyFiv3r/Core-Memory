@@ -9,14 +9,16 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use core_memory_contract::{
-    Checkpoint, ChunkId, EventId, RecallAnswer, SearchAnswer, SelectAnswer, Sha256Digest, Timestamp,
+    BeadId, Checkpoint, ChunkId, EventId, MatchReply, MatchedStatement, RecallAnswer, SearchAnswer,
+    SelectAnswer, Sha256Digest, Timestamp,
 };
 use core_memory_core::store::{
     AdmissionCommit, AdmissionWrite, CallFinish, CallFinished, Change, CheckpointAdvance,
     CheckpointState, EmbedBatch, EmbedFinish, JudgeBatch, JudgeClaim, JudgePermit,
-    JudgePermitRequest, JudgeSettle, JudgmentFinish, JudgmentFinished, LeasedToolCall,
-    MeaningReady, NominationClaim, NominationClaimed, NominationRecord, Permit, PermitRequest,
-    PinKind, PinResult, Purpose, ReadBatch, ScopeInfo, Store, StoredEvent, WorkCounts, WorkUpdate,
+    JudgePermitRequest, JudgeSettle, JudgmentFinish, JudgmentFinished, LeasedToolCall, MatchAsked,
+    MatchCandidates, MatchFinish, MatchPermit, MatchPermitRequest, MatchPlan, MeaningReady,
+    NominationClaim, NominationClaimed, NominationRecord, Permit, PermitRequest, PinKind,
+    PinResult, Purpose, ReadBatch, ScopeInfo, Store, StoredEvent, WorkCounts, WorkUpdate,
 };
 use core_memory_core::{
     RecallQuery, ScopeGrants, SearchQuery, SelectError, SelectQuery, Sources, StoreError,
@@ -191,8 +193,42 @@ impl Store for PoolStore<'_> {
         &mut self,
         query: &SelectQuery,
         found: &[SearchAnswer],
+        matched: &[Vec<MatchedStatement>],
     ) -> Result<SelectAnswer, SelectError> {
-        self.checkout()?.select(query, found)
+        self.checkout()?.select(query, found, matched)
+    }
+
+    fn select_candidates(
+        &mut self,
+        query: &SelectQuery,
+        found: &[SearchAnswer],
+        matched: &[Vec<MatchedStatement>],
+        most: u32,
+    ) -> Result<MatchCandidates, SelectError> {
+        self.checkout()?
+            .select_candidates(query, found, matched, most)
+    }
+
+    fn plan_match(
+        &mut self,
+        asked: &MatchAsked<'_>,
+        statements: &[BeadId],
+    ) -> Result<MatchPlan, StoreError> {
+        self.checkout()?.plan_match(asked, statements)
+    }
+
+    fn permit_match(
+        &mut self,
+        request: &MatchPermitRequest<'_>,
+    ) -> Result<MatchPermit, StoreError> {
+        self.checkout()?.permit_match(request)
+    }
+
+    fn finish_match(
+        &mut self,
+        finish: &MatchFinish<'_>,
+    ) -> Result<Vec<(BeadId, MatchReply)>, StoreError> {
+        self.checkout()?.finish_match(finish)
     }
 
     fn claim_reads(

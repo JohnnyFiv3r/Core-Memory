@@ -1,0 +1,64 @@
+# A question of statements
+
+`sem_match` has a model say of each statement whether it answers a
+question with yes. This asks whether it says so of the right ones, and what
+that costs.
+
+`questions.toml` holds nine questions of the working log in
+[`../trace/journal.toml`](../trace/journal.toml), 152 statements written
+for these tests, with the statements that answer each. They were written
+from the text alone, before any model was asked. A statement two careful
+readers could disagree about is listed as such, and any answer to it is let
+be.
+
+Each question is asked of the whole log, eight calls of a model for each,
+72 in all. To run it, make an empty database and a `core-memory.toml` with
+a `[matcher]` (see
+[Asking a question of statements](../../docs/guide.md#asking-a-question-of-statements)),
+then:
+
+```bash
+export CORE_MEMORY_DATABASE_URL=postgresql://…
+python3 eval/trace/journal_to_events.py eval/trace/journal.toml journal events.jsonl
+core-memory migrate
+core-memory scope add journal --workspace eval
+core-memory scope allow journal --binding <the matcher's binding>
+core-memory ingest --input events.jsonl
+python3 eval/match/ask.py eval/match/questions.toml eval/trace/journal.toml core-memory core-memory.toml
+```
+
+It prints, for each question, how many of its statements were found, which
+were missed, which were wrong, and the calls and tokens the provider
+counted. The store keeps every answer, so a second run costs nothing and
+says the same. To ask again, use a new database.
+
+## What two runs came to
+
+One run each, December 2026, with two sizes of one hosted model. The
+smaller costs $0.20 for a million tokens in and $1.25 for a million out,
+the larger $0.75 and $4.50:
+
+| Question | Smaller: found | wrong | unsure | Larger: found | wrong | unsure |
+|---|---|---|---|---|---|---|
+| `checkout-problem` | 1 of 2 | 0 | 1 | 1 of 2 | 1 | 0 |
+| `money-out` | 6 of 6 | 3 | 1 | 6 of 6 | 2 | 0 |
+| `rules` | 3 of 3 | 3 | 1 | 2 of 3 | 6 | 0 |
+| `assumption-wrong` | 1 of 3 | 1 | 1 | 3 of 3 | 9 | 1 |
+| `asks` | 12 of 12 | 1 | 0 | 12 of 12 | 1 | 0 |
+| `no-shows` | 5 of 5 | 1 | 1 | 5 of 5 | 5 | 0 |
+| `authority` | 2 of 2 | 0 | 0 | 2 of 2 | 3 | 0 |
+| `machine-broken` | 1 of 1 | 0 | 2 | 1 of 1 | 1 | 1 |
+| `nothing` | none to find | 0 | 0 | none to find | 0 | 0 |
+| in all | 31 of 34 | 9 | 7 | 32 of 34 | 28 | 2 |
+
+Each run made 72 calls, with 96,551 tokens in and about 13,300 out: 3.6
+cents for the smaller and 13.2 for the larger, or 0.4 and 1.5 cents for a
+question of 152 statements. Each question took about four seconds.
+
+Read it as a filter that finds most of what it is asked for and lets some
+through that it should not. A larger model is not a safer choice by
+itself: here it found one statement more, gave three times as many that it
+should not have, and seldom said that it was unsure. Neither did well at
+`assumption-wrong`, the question that asks for the most judgment. One run
+of each is not enough to rank two models that are close, so try the one
+you mean to use. The expected answers were not changed after the runs.

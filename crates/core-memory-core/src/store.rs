@@ -13,10 +13,10 @@
 use core_memory_contract::{
     Arrow, BeadId, BeadRecord, CallId, CatalogRef, Checkpoint, CheckpointReceipt, ChunkFacets,
     ChunkId, ChunkReadRecord, ChunkRecord, ChunkerRef, CompressorRef, Direction, EdgeRecord,
-    ErasureRecord, EventDetails, EventId, EventKey, EventRecord, IdKey, NameLinkRecord,
-    PairColumns, ProfileRef, ReadDecision, ReadSpan, ReaderRef, RecallAnswer, RevisionRecord,
-    SearchAnswer, SelectAnswer, Sha256Digest, TimeBasis, Timestamp, ToolCallDetails,
-    ToolOutcomeRecord, ToolStatus, Verdict, VerdictNote, VerdictRecord,
+    ErasureRecord, EventDetails, EventId, EventKey, EventRecord, IdKey, MatchReply,
+    MatchedStatement, NameLinkRecord, PairColumns, ProfileRef, ReadDecision, ReadSpan, ReaderRef,
+    RecallAnswer, RevisionRecord, SearchAnswer, SelectAnswer, Sha256Digest, TimeBasis, Timestamp,
+    ToolCallDetails, ToolOutcomeRecord, ToolStatus, Verdict, VerdictNote, VerdictRecord,
 };
 
 use crate::engine::ScopeGrants;
@@ -282,6 +282,9 @@ pub enum Purpose {
     PairRead,
     /// Turning chunks into vectors, for recall by meaning.
     Embed,
+    /// Asking a caller's yes-or-no question of statements. A caller waits
+    /// for it, so nothing is ever queued for it.
+    Match,
 }
 
 impl Purpose {
@@ -293,6 +296,7 @@ impl Purpose {
             Purpose::SecondRead => "second_read",
             Purpose::PairRead => "pair_read",
             Purpose::Embed => "embed",
+            Purpose::Match => "match",
         }
     }
 
@@ -304,6 +308,7 @@ impl Purpose {
             Purpose::SecondRead,
             Purpose::PairRead,
             Purpose::Embed,
+            Purpose::Match,
         ]
         .into_iter()
         .find(|purpose| purpose.as_str() == name)
@@ -937,6 +942,120 @@ pub enum JudgePermit {
     Unsendable,
 }
 
+/// A question for statements of the scopes a caller may recall from, and
+/// who would answer it.
+#[derive(Clone, Copy)]
+pub struct MatchAsked<'a> {
+    /// The question. A store keeps a hash of it, under the workspace's key,
+    /// and never the question.
+    pub question: &'a str,
+    pub scopes: &'a ScopeGrants,
+    /// Where a statement's text would go.
+    pub destination: &'a str,
+    pub reader: &'a ReaderRef,
+}
+
+impl std::fmt::Debug for MatchAsked<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The question is the caller's, and may be words of a source's.
+        f.debug_struct("MatchAsked")
+            .field("scopes", &self.scopes)
+            .field("destination", &self.destination)
+            .field("reader", &self.reader)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a store knows of statements before a question is asked of them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MatchPlan {
+    /// Statements this reader has answered the same question of.
+    pub known: Vec<(BeadId, MatchReply)>,
+    /// Those a model can be asked about now, by workspace. Within one they
+    /// are in the order of their IDs.
+    pub ask: Vec<MatchWork>,
+    /// Those that may not be shown, or of which there is nothing to show.
+    /// A statement outside the caller's scopes is as one that is not
+    /// stored: an ID says nothing of whose it is.
+    pub withheld: Vec<(BeadId, Withheld)>,
+}
+
+/// Statements of one workspace to ask a question of, each with the bytes
+/// of what a model would be shown of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchWork {
+    pub workspace: String,
+    pub statements: Vec<(BeadId, u64)>,
+}
+
+/// Asks to show statements of one workspace to a model that answers a
+/// question of each.
+#[derive(Clone, Copy)]
+pub struct MatchPermitRequest<'a> {
+    pub asked: MatchAsked<'a>,
+    pub workspace: &'a str,
+    pub statements: &'a [BeadId],
+    /// What a call that shows these statements will send and may cost.
+    pub sending: &'a (dyn Fn(&[ShownBead]) -> Sending + Sync),
+    pub budget: Option<BudgetConfig>,
+    pub at: Timestamp,
+    /// Until when the call may be under way, as a [`PermitRequest`]'s
+    /// lease: a caller waits for it, and nothing is held.
+    pub until: Timestamp,
+    /// The header the call will carry its ID under, as on a
+    /// [`PermitRequest`].
+    pub request_id_header: Option<&'a str>,
+}
+
+impl std::fmt::Debug for MatchPermitRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MatchPermitRequest")
+            .field("asked", &self.asked)
+            .field("workspace", &self.workspace)
+            .field("statements", &self.statements)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The answer to a [`MatchPermitRequest`]. Only `Granted` wrote a receipt,
+/// and only `Granted` hands out text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MatchPermit {
+    /// The receipt is committed. `shown` is what to send, in the order it
+    /// was asked for: each belongs to an active scope that has granted the
+    /// destination. `withheld` are the others.
+    Granted {
+        call_id: CallId,
+        shown: Vec<ShownBead>,
+        withheld: Vec<(BeadId, Withheld)>,
+    },
+    /// None of the statements may be shown.
+    NothingToAsk(Vec<(BeadId, Withheld)>),
+    /// The binding's budget for the day is spent in this workspace.
+    OverBudget,
+}
+
+/// How a call that asked a question ended, and what it answered.
+#[derive(Debug, Clone, Copy)]
+pub struct MatchFinish<'a> {
+    pub asked: MatchAsked<'a>,
+    pub workspace: &'a str,
+    pub call_id: CallId,
+    pub result: CallResult,
+    pub usage: Option<Usage>,
+    pub answers: &'a [(BeadId, MatchReply)],
+    pub at: Timestamp,
+}
+
+/// The statements a query would ask a question of.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MatchCandidates {
+    /// The first of them by ID, at most as many as were asked for.
+    pub statements: Vec<BeadId>,
+    /// How many there are.
+    pub total: u64,
+}
+
 /// A verdict to store for one pair.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerdictWrite {
@@ -1412,8 +1531,10 @@ pub trait Store {
     fn search(&mut self, query: &SearchQuery) -> Result<SearchAnswer, StoreError>;
 
     /// Runs a caller's query over the statements and links of the scopes it
-    /// names, and over what each of its searches found: `found` holds an
-    /// answer for each search of the query, in order.
+    /// names, over what each of its searches found, and over what a model
+    /// answered for each question it asks: `found` holds an answer for each
+    /// search of the query, and `matched` the statements' for each
+    /// question, both in order.
     ///
     /// It is one read-only statement, held to the time one search may take.
     /// The rows are the first of what the query gives, at most 1,000 and no
@@ -1424,7 +1545,21 @@ pub trait Store {
         &mut self,
         query: &SelectQuery,
         found: &[SearchAnswer],
+        matched: &[Vec<MatchedStatement>],
     ) -> Result<SelectAnswer, SelectError>;
+
+    /// The statements a query comes down to for its question number
+    /// `matched.len()`, from 0, once those before it are answered: those
+    /// the question is to be asked of. At most `most` are named, and all
+    /// are counted. The same read as [`Store::select`] makes, on the same
+    /// terms.
+    fn select_candidates(
+        &mut self,
+        query: &SelectQuery,
+        found: &[SearchAnswer],
+        matched: &[Vec<MatchedStatement>],
+        most: u32,
+    ) -> Result<MatchCandidates, SelectError>;
 
     // ---- model calls ----
 
@@ -1538,6 +1673,33 @@ pub trait Store {
         &mut self,
         finish: &JudgmentFinish<'_>,
     ) -> Result<JudgmentFinished, StoreError>;
+
+    // ---- asking a question of statements ----
+
+    /// What is known of statements before a question is asked of them. One
+    /// read, on one snapshot. It writes nothing.
+    fn plan_match(
+        &mut self,
+        asked: &MatchAsked<'_>,
+        statements: &[BeadId],
+    ) -> Result<MatchPlan, StoreError>;
+
+    /// Decides which statements may be shown to the model, and if any may,
+    /// writes the call's receipt and reads what is shown, in one
+    /// transaction. A statement is shown only while its scope is one of the
+    /// caller's, is active and has granted the destination.
+    fn permit_match(&mut self, request: &MatchPermitRequest<'_>)
+    -> Result<MatchPermit, StoreError>;
+
+    /// Records how such a call ended and stores what it answered, in one
+    /// transaction: only of statements its receipt names, that are live, in
+    /// a scope that is active. The end of a call is recorded once. Returns
+    /// what is stored of those statements now. That is another answer than
+    /// this call's where one that was made meanwhile was stored first.
+    fn finish_match(
+        &mut self,
+        finish: &MatchFinish<'_>,
+    ) -> Result<Vec<(BeadId, MatchReply)>, StoreError>;
 
     /// How much work of a kind is queued.
     fn work_counts(&mut self, purpose: Purpose) -> Result<WorkCounts, StoreError>;
