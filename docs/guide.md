@@ -1716,6 +1716,14 @@ Things to know:
   row. The model may still have picked the wrong words, and it gives one run
   of them for each statement: the first, where a statement gives several
   answers far apart.
+- **Ask for words of statements that are likely to hold them,** and list the
+  text beside the words before you group or count by them. In a run over 152
+  short messages of our own, a small hosted model found nearly every answer
+  there was. It also gave words of twice as many messages that held none,
+  and often gave the whole sentence where a name or a number was asked for
+  ([`eval/match`](../eval/match/README.md)). A narrow question about one
+  plain thing, such as which boat, did far better than an open one, such as
+  what went wrong.
 - **Words are text as someone wrote it.** `Acme`, `ACME Ltd` and `them` are
   three groups. A price cannot be cast to a number, as no text of a source
   can: PostgreSQL would write the first that is none into its log. List

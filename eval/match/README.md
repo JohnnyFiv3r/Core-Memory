@@ -16,11 +16,11 @@ be.
 the words that answer each. An answer is right if it holds the words it
 must and nothing beyond the ones it may. It is counted apart where the
 statement does give an answer and it was cut another way, and wrong where
-the statement gives none. No model has been asked these yet.
+the statement gives none.
 
 Each question is asked of the whole log, eight calls of a model for each,
-72 in all for either file. To run it, make an empty database and a `core-memory.toml` with
-a `[matcher]` (see
+72 in all for either file. To run it, make an empty database and a
+`core-memory.toml` with a `[matcher]` (see
 [Asking a question of statements](../../docs/guide.md#asking-a-question-of-statements)),
 then:
 
@@ -40,9 +40,11 @@ were missed, which were wrong, and the calls and tokens the provider
 counted. The store keeps every answer, so a second run costs nothing and
 says the same. To ask again, use a new database.
 
-## What two runs came to
+## What the runs came to
 
-`questions.toml`, one run each, December 2026, with two sizes of one hosted model. The
+### `questions.toml`
+
+One run each, December 2026, with two sizes of one hosted model. The
 smaller costs $0.20 for a million tokens in and $1.25 for a million out,
 the larger $0.75 and $4.50:
 
@@ -70,3 +72,35 @@ should not have, and seldom said that it was unsure. Neither did well at
 `assumption-wrong`, the question that asks for the most judgment. One run
 of each is not enough to rank two models that are close, so try the one
 you mean to use. The expected answers were not changed after the runs.
+
+### `words.toml`
+
+One run, December 2026, with the smaller of the two. "With more" is an
+answer that holds the right words in a longer run than asked for, most
+often the whole sentence:
+
+| Question | Right | with more | missed | Words where there is no answer |
+|---|---|---|---|---|
+| `cost` | 4 of 6 | 2 | 0 | 6 |
+| `person` | 3 of 4 | 1 | 0 | 11 |
+| `boat` | 5 of 7 | 0 | 2 | 0 |
+| `deadline` | 2 of 5 | 2 | 1 | 13 |
+| `cause` | 1 of 4 | 3 | 0 | 21 |
+| `no-show-share` | 0 of 4 | 3 | 1 | 1 |
+| `capacity` | 1 of 1 | 0 | 0 | 3 |
+| `where` | 1 of 5 | 4 | 0 | 9 |
+| `nothing` | none to find | 0 | 0 | 0 |
+| in all | 17 of 36 | 15 | 4 | 64 |
+
+It made 72 calls, with 100,143 tokens in and 14,097 out: 3.8 cents, or 0.4
+for a question of 152 statements, in four to six seconds each. One more
+answer was not in its statement and was thrown away.
+
+This is weaker than `sem_match`. The model pointed at 32 of the 36
+statements that answer, and also gave words of 64 that do not, so two of
+every three values it gave were no answer. It did well where the question
+names one plain thing (`boat`) and where nothing answers (`nothing`), and
+badly where a statement holds something of the right kind that is no
+answer: a "him" for a name, any day for a deadline. Ask it of statements
+that are likely to answer, and read what it gives beside the statement. The
+expected answers were not changed after the run.
