@@ -751,6 +751,15 @@ and `core-memory read run`, `read status`, `read queue` and `serve` work for
 it as they do for readers. A memory of a scope that has not allowed the
 judge is not shown to it, and the others are still judged.
 
+Another model, or an engine that asks in another way, is another judge: a
+judgment records the revision of the one that made it (`binding_rev`). What
+an earlier judge read stays judged, with its links, and new memories are
+read by the new one. To have the older ones read again as well, run
+`core-memory read queue <scope> --reread`, which costs what the first
+reading did. After 2.10.0 this is so for a judge at `anthropic` or
+`openai-compatible`: the engine now asks it to name a related memory before
+the arrow to it ([why](architecture.md#the-order-of-a-reply)).
+
 ### Messages the judge need not read
 
 Much of a conversation states nothing: a greeting, a thanks, an

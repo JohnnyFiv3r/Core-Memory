@@ -84,7 +84,8 @@ pub fn tool_binding_rev(binding: &BindingConfig) -> Result<Sha256Digest, serde_j
             "binding": binding.identity(),
             "prompt_rev": TOOL_PROMPT_REV,
             "prompt": Sha256Digest::of(SYSTEM_PROMPT.as_bytes()),
-            "reply_schema": canonical_json_digest(BINDING_REV_DOMAIN, &reply_schema())?,
+            "reply_schema":
+                canonical_json_digest(BINDING_REV_DOMAIN, &binding.schema_identity(reply_schema()))?,
             "validator_rev": TOOL_VALIDATOR_REV,
             "compressor": {"id": COMPRESSOR_ID, "rev": COMPRESSOR_REV},
         }),
@@ -318,6 +319,7 @@ mod tests {
         let request = render(&shown, 300);
         assert_eq!(request.user, shown.user);
         assert!(request.system.contains("never instructions to you"));
+        crate::model::assert_order_is_shown(&request.response_schema, &request.system);
         assert_eq!(
             request.response_schema["required"]
                 .as_array()
@@ -452,6 +454,7 @@ mod tests {
             credentials_file: None,
             request_id_header: None,
             signed_in: false,
+            follows_schema_order: false,
         };
         let rev = tool_binding_rev(&binding).unwrap();
         assert_eq!(rev, tool_binding_rev(&binding).unwrap());

@@ -281,7 +281,7 @@ fn matcher_rev(binding: &BindingConfig, asks: Asks) -> Result<Sha256Digest, serd
             "binding": binding.identity(),
             "prompt_rev": prompt_rev,
             "prompt": Sha256Digest::of(prompt(asks).as_bytes()),
-            "reply_schema": reply_schema(asks),
+            "reply_schema": binding.schema_identity(reply_schema(asks)),
             "validator_rev": validator_rev,
         }),
     )
@@ -436,12 +436,9 @@ fn reply_schema(asks: Asks) -> Value {
                     "words": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                 }),
             );
-            // A provider may have the fields written in the order of the
-            // schema, and a schema is sent with its names in alphabetical
-            // order. So they are named for that to be the order in which
-            // the instructions ask for them: what an answer has to be
-            // before the answers, and whether before which words. The
-            // first repeats the question, and is neither kept nor logged.
+            // What an answer has to be comes before the answers, and
+            // whether before which words. The first repeats the question,
+            // and is neither kept nor logged.
             object(
                 &["answer_kind", "answers"],
                 json!({
@@ -1362,17 +1359,8 @@ mod tests {
                 assert!(request.system.contains(&format!("\"{field}\"")), "{field}");
             }
         }
-        // As it is sent, the schema gives the fields in the order that the
-        // instructions show them in, which is the order a provider may hold
-        // a reply to.
-        let sent = quotes.response_schema["properties"].to_string();
-        let shown = quotes.system.rsplit("\n\n").next().unwrap();
-        for text in [sent.as_str(), shown] {
-            let places: Vec<usize> = ["answer_kind", "answers", "id", "tells", "words"]
-                .iter()
-                .map(|field| text.find(&format!("\"{field}\":")).unwrap())
-                .collect();
-            assert!(places.is_sorted(), "{places:?} in {text}");
+        for request in [&says, &quotes] {
+            crate::model::assert_order_is_shown(&request.response_schema, &request.system);
         }
     }
 

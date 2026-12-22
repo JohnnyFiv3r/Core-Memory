@@ -443,6 +443,12 @@ Tests fail if a function or a store call takes another lock first.
 - Every call goes through the `ModelTransport` trait, or `EmbedTransport`
   for an embedding: one request, with no hidden retry or fallback. Core has
   no code for any one provider.
+- A reply shape's `required` lists its fields in the order the instructions'
+  example shows them, and a test holds the two together. That is the order
+  they are sent in to a provider that writes a reply in the order of its
+  schema, so it decides what a model settles first. Such a binding is
+  marked `follows_schema_order` from what its adapter says, and the order
+  is part of its revision.
 - An embedding call is permitted and receipted as a read is, and a vector
   is stored on a read's terms: only for a chunk its call's receipt names,
   whose text still exists and whose scope is still active. A call that

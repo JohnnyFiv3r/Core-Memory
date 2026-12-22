@@ -27,6 +27,9 @@ pub const API_VERSION: &str = "2026-10-21";
 pub const DEFAULT_ENDPOINT: &str = "https://api.anthropic.com";
 /// The provider name bindings use for this adapter.
 pub const PROVIDER: &str = "anthropic";
+/// The API writes a reply's fields in the order its schema lists them, so a
+/// binding of this provider is marked `follows_schema_order`.
+pub const FOLLOWS_SCHEMA_ORDER: bool = true;
 
 /// `none` is not an effort the API knows: it turns thinking off, which the
 /// API takes at effort `low`, and only from some models.
@@ -257,9 +260,11 @@ impl ModelTransport for AnthropicTransport {
         .into_iter()
         .chain(request_id.iter().map(|(name, id)| (*name, id.as_str())))
         .collect();
-        let reply = self
-            .client
-            .post_json(&url, &headers, &Self::body(binding, request))?;
+        let reply = self.client.post_json_text(
+            &url,
+            &headers,
+            &binding.body_text(&Self::body(binding, request)),
+        )?;
         if !(200..300).contains(&reply.status) {
             return Err(status_error(PROVIDER, &reply, too_long));
         }
@@ -563,6 +568,42 @@ mod tests {
         let sent = AnthropicTransport::body(&binding("https://api.anthropic.com"), &request());
         assert!(sent.get("thinking").is_none());
         assert_eq!(sent["output_config"]["effort"], "low");
+    }
+
+    /// A model writes the fields of its reply in the order of the schema,
+    /// so that has to be the order they are asked for in.
+    #[test]
+    fn a_reply_is_asked_for_in_the_order_its_schema_requires() {
+        let (url, server) = serve_once(
+            200,
+            &[],
+            r#"{"content": [{"type": "text", "text": "{}"}], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}}"#,
+        );
+        let request = ModelRequest {
+            response_schema: json!({
+                "type": "object",
+                "required": ["to", "arrow"],
+                "properties": {"arrow": {"type": "string"}, "to": {"type": "string"}},
+            }),
+            ..request()
+        };
+        let marked = BindingConfig {
+            follows_schema_order: FOLLOWS_SCHEMA_ORDER,
+            ..binding(&url)
+        };
+        AnthropicTransport::new("sk-test", Duration::from_secs(5))
+            .send(&marked, &request, None)
+            .unwrap();
+        let sent = server.join().unwrap().body;
+        assert!(
+            sent.contains(r#""properties":{"to":{"type":"string"},"arrow":{"type":"string"}}"#),
+            "{sent}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&sent).unwrap(),
+            AnthropicTransport::body(&marked, &request)
+        );
     }
 
     #[test]

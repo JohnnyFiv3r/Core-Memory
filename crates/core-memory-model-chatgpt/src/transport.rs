@@ -360,10 +360,10 @@ impl ModelTransport for ChatGptTransport {
         let secrets = [token.expose()];
         let reply = self
             .client
-            .post_json(
+            .post_json_text(
                 &self.endpoints.responses_url(),
                 &[("authorization", &auth), ("accept", "text/event-stream")],
-                &responses::body(binding, request),
+                &binding.body_text(&responses::body(binding, request)),
             )
             .map_err(|e| scrub_error(e, &secrets))?;
         if !(200..300).contains(&reply.status) {
