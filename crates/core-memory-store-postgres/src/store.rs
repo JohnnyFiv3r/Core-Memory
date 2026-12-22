@@ -5,19 +5,20 @@ use std::collections::BTreeMap;
 use core_memory_contract::{
     Abstention, BeadId, CallId, CatalogRef, Checkpoint, CheckpointReceipt, ChunkFacets, ChunkId,
     ChunkReadRecord, ChunkRecord, ChunkerRef, CompressorRef, ErasureRecord, EventDetails, EventId,
-    EventKey, EventRecord, IdKey, MatchReply, MatchedStatement, ProfileRef, ReadDecision, ReadSpan,
-    ReaderRef, RecallAnswer, RevisionRecord, SearchAnswer, SelectAnswer, Sha256Digest, SpanKind,
-    TimeBasis, Timestamp, ToolCallDetails, ToolOutcomeRecord, ToolStatus, TypeRef,
+    EventKey, EventRecord, IdKey, ProfileRef, ReadDecision, ReadSpan, ReaderRef, RecallAnswer,
+    RevisionRecord, SearchAnswer, SelectAnswer, Sha256Digest, SpanKind, TimeBasis, Timestamp,
+    ToolCallDetails, ToolOutcomeRecord, ToolStatus, TypeRef,
 };
 use core_memory_core::model::BudgetConfig;
 use core_memory_core::store::{
-    AdmissionCommit, AdmissionWrite, BeadsOf, CallFinish, CallFinished, Change, CheckpointAdvance,
-    CheckpointState, EmbedBatch, EmbedFinish, ExportedEvent, JudgeBatch, JudgeClaim, JudgePermit,
-    JudgePermitRequest, JudgeSettle, JudgmentFinish, JudgmentFinished, LeasedChunk, LeasedToolCall,
-    MatchAsked, MatchCandidates, MatchFinish, MatchPermit, MatchPermitRequest, MatchPlan,
-    MeaningReady, NominationClaim, NominationClaimed, NominationRecord, Permit, PermitRequest,
-    PermittedChunk, PinKind, PinResult, Purpose, ReadBatch, ScopeInfo, ScopeState, Sending, Store,
-    StoredEvent, WorkCounts, WorkItem, WorkNext, WorkUpdate,
+    AdmissionCommit, AdmissionWrite, Answered, AnsweredStatement, BeadsOf, CallFinish,
+    CallFinished, Change, CheckpointAdvance, CheckpointState, EmbedBatch, EmbedFinish,
+    ExportedEvent, JudgeBatch, JudgeClaim, JudgePermit, JudgePermitRequest, JudgeSettle,
+    JudgmentFinish, JudgmentFinished, LeasedChunk, LeasedToolCall, MatchAsked, MatchCandidates,
+    MatchFinish, MatchPermit, MatchPermitRequest, MatchPlan, MeaningReady, NominationClaim,
+    NominationClaimed, NominationRecord, Permit, PermitRequest, PermittedChunk, PinKind, PinResult,
+    Purpose, ReadBatch, ScopeInfo, ScopeState, Sending, Store, StoredEvent, WorkCounts, WorkItem,
+    WorkNext, WorkUpdate,
 };
 use core_memory_core::{
     RecallQuery, ScopeGrants, SearchQuery, SelectError, SelectQuery, Sources, StoreError,
@@ -1217,9 +1218,9 @@ impl Store for PostgresStore {
         &mut self,
         query: &SelectQuery,
         found: &[SearchAnswer],
-        matched: &[Vec<MatchedStatement>],
+        answered: &[Vec<AnsweredStatement>],
     ) -> Result<SelectAnswer, SelectError> {
-        match self.read_select(query, found, matched) {
+        match self.read_select(query, found, answered) {
             Err(SelectError::Store(e)) => self.settled(Err(e)).map_err(SelectError::Store),
             answer => answer,
         }
@@ -1229,10 +1230,10 @@ impl Store for PostgresStore {
         &mut self,
         query: &SelectQuery,
         found: &[SearchAnswer],
-        matched: &[Vec<MatchedStatement>],
+        answered: &[Vec<AnsweredStatement>],
         most: u32,
     ) -> Result<MatchCandidates, SelectError> {
-        match self.read_candidates(query, found, matched, most) {
+        match self.read_candidates(query, found, answered, most) {
             Err(SelectError::Store(e)) => self.settled(Err(e)).map_err(SelectError::Store),
             candidates => candidates,
         }
@@ -1258,7 +1259,7 @@ impl Store for PostgresStore {
     fn finish_match(
         &mut self,
         finish: &MatchFinish<'_>,
-    ) -> Result<Vec<(BeadId, MatchReply)>, StoreError> {
+    ) -> Result<Vec<(BeadId, Answered)>, StoreError> {
         let finished = self.write_finish_match(finish);
         self.settled(finished)
     }

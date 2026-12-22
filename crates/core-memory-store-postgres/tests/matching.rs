@@ -1,6 +1,7 @@
 //! Matching against PostgreSQL: a model answers a caller's question of
-//! stored statements, on the terms every model call is made on, and what it
-//! answered picks rows and is nothing else.
+//! stored statements, by yes or no or with their own words, on the terms
+//! every model call is made on, and what it answered is part of that
+//! caller's rows and is nothing else.
 
 #![cfg(feature = "postgres-tests")]
 #![allow(clippy::unwrap_used)]
@@ -18,7 +19,9 @@ use core_memory_contract::{
 use core_memory_core::model::{
     FnTransport, ModelRequest, ModelResponse, ScriptedTransport, TransportError, Usage,
 };
-use core_memory_core::store::{MatchAsked, MatchFinish, MatchPermit, MatchPermitRequest, Store};
+use core_memory_core::store::{
+    Answered, Asks, MatchAsked, MatchFinish, MatchPermit, MatchPermitRequest, Store,
+};
 use core_memory_core::{
     Clock, MatchQuery, Matched, ModelTransport, RecallQuery, ScopeGrants, SelectError, SelectQuery,
     SelectRefusal, Selected,
@@ -627,6 +630,7 @@ fn a_caller_asks_only_of_scopes_it_may_recall_from() {
     let permit = {
         let matcher = w.engine.matcher().unwrap().clone();
         let asked = MatchAsked {
+            asks: Asks::YesOrNo,
             question: "Is it about plants?",
             scopes: &may,
             destination: &matcher.destination,
@@ -932,6 +936,7 @@ fn an_answer_is_stored_once_and_only_for_what_the_receipt_names() {
     let beads = supplier(&mut w);
     let matcher = w.engine.matcher().unwrap().clone();
     let asked = MatchAsked {
+        asks: Asks::YesOrNo,
         question: WHY,
         scopes: &ScopeGrants::All,
         destination: &matcher.destination,
@@ -960,8 +965,13 @@ fn an_answer_is_stored_once_and_only_for_what_the_receipt_names() {
         }
     };
     let call_id = permit(&mut w.store, &beads[..2]);
-    let answers: Vec<(BeadId, MatchReply)> =
-        beads.iter().map(|bead| (*bead, MatchReply::Yes)).collect();
+    let all = |reply: MatchReply| -> Vec<(BeadId, Answered)> {
+        beads
+            .iter()
+            .map(|bead| (*bead, Answered::Said(reply)))
+            .collect()
+    };
+    let answers = all(MatchReply::Yes);
     let finish = MatchFinish {
         asked,
         workspace: "w1",
@@ -976,7 +986,7 @@ fn an_answer_is_stored_once_and_only_for_what_the_receipt_names() {
         stored.sort_by_key(|(bead, _)| *bead);
         stored
     };
-    let mut both: Vec<(BeadId, MatchReply)> = answers[..2].to_vec();
+    let mut both = answers[..2].to_vec();
     both.sort_by_key(|(bead, _)| *bead);
     assert_eq!(finished(&finish), both);
     // Told again, as after an answer that was lost on its way back.
@@ -989,14 +999,14 @@ fn an_answer_is_stored_once_and_only_for_what_the_receipt_names() {
     // Two callers ask the same at once. The first answer stored is the one
     // that is kept.
     let second = permit(&mut w.store, &beads[..3]);
-    let no: Vec<(BeadId, MatchReply)> = beads[..3].iter().map(|b| (*b, MatchReply::No)).collect();
+    let no = all(MatchReply::No)[..3].to_vec();
     let late = MatchFinish {
         call_id: second,
         answers: &no,
         ..finish
     };
     // It is told what is kept, and not what it said itself.
-    let mut kept: Vec<(BeadId, MatchReply)> = vec![answers[0], answers[1], no[2]];
+    let mut kept = vec![answers[0], answers[1], no[2]];
     kept.sort_by_key(|(bead, _)| *bead);
     let mut stored = w.store.finish_match(&late).unwrap();
     stored.sort_by_key(|(bead, _)| *bead);
@@ -1346,4 +1356,435 @@ fn calls_are_made_at_once() {
         (matched.answer.tally.calls, matched.answer.tally.no),
         (4, 4)
     );
+}
+
+/// A model that answers each statement with what `finds` gives for its
+/// text, and counts the calls it is sent.
+struct Quotes {
+    finds: fn(&str) -> Value,
+    calls: AtomicUsize,
+}
+
+impl Quotes {
+    fn new(finds: fn(&str) -> Value) -> Self {
+        Self {
+            finds,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl std::fmt::Debug for Quotes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Quotes")
+    }
+}
+
+impl ModelTransport for Quotes {
+    fn send(
+        &self,
+        _: &core_memory_core::model::BindingConfig,
+        request: &ModelRequest,
+        call: Option<core_memory_contract::CallId>,
+    ) -> Result<ModelResponse, TransportError> {
+        assert!(call.is_some(), "a call carries its receipt's ID");
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let user: Value = serde_json::from_str(&request.user).unwrap();
+        let answers: Vec<Value> = user["statements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| json!({"id": s["id"], "words": (self.finds)(s["text"].as_str().unwrap())}))
+            .collect();
+        Ok(ModelResponse {
+            text: json!({"answers": answers}).to_string(),
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 10,
+                ..Usage::default()
+            },
+        })
+    }
+}
+
+const WHO: &str = "Which supplier is it about?";
+
+/// Four statements, of which three name a supplier.
+fn orders(w: &mut World) -> [BeadId; 4] {
+    [
+        say(w, "1", 0, "Größe geprüft – 12 Stühle bei Müller bestellt."),
+        say(w, "2", 5, "Weber's invoice is paid."),
+        say(w, "3", 10, "Two more tables from Müller, please."),
+        say(w, "4", 15, "The office plants need water."),
+    ]
+}
+
+/// The supplier a statement names.
+fn names() -> Quotes {
+    Quotes::new(|text| {
+        ["Müller", "Weber"]
+            .into_iter()
+            .find(|name| text.contains(name))
+            .map_or(Value::Null, |name| json!(name))
+    })
+}
+
+/// Each row has the words of its own statement, wherever in it they stand,
+/// and the answer says of how many there are none. Asked again, the same
+/// words come back without a call, and nowhere are they stored but in the
+/// statement.
+#[test]
+fn words_are_read_from_the_statement_that_holds_them() {
+    let mut w = world();
+    orders(&mut w);
+    let model = names();
+    let sql = format!(
+        "SELECT sem_extract(statement_id, '{WHO}') AS supplier, length(text) FROM statements
+          ORDER BY said_at"
+    );
+    let first = select(&mut w, &model, &sql);
+    assert_eq!(first.columns, ["supplier", "length"]);
+    let words = json!([["Müller", 46], ["Weber", 24], ["Müller", 36], [null, 29]]);
+    assert_eq!(json!(first.rows), words);
+    assert!(first.matches.is_empty());
+    let [tally] = first.extracts.as_slice() else {
+        panic!("one question: {:?}", first.extracts);
+    };
+    assert_eq!((tally.statements, tally.found, tally.none), (4, 3, 1));
+    assert_eq!((tally.reused, tally.calls), (0, 1));
+    assert_eq!((tally.input_tokens, tally.output_tokens), (100, 10));
+
+    let again = select(&mut w, &model, &sql);
+    assert_eq!(json!(again.rows), words);
+    let tally = &again.extracts[0];
+    assert_eq!((tally.found, tally.none, tally.reused), (3, 1, 4));
+    assert_eq!((tally.calls, model.calls()), (0, 1));
+
+    let stored: Vec<String> =
+        w.db.connect()
+            .query("SELECT t::text FROM core_memory.match_reads AS t", &[])
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+    assert_eq!(stored.len(), 4);
+    for row in &stored {
+        assert!(!row.contains("ller") && !row.contains("Weber"), "{row}");
+    }
+    let purpose = "SELECT count(*) FROM core_memory.outbound_calls WHERE purpose = 'match'";
+    assert_eq!(w.count(purpose), 1);
+}
+
+/// What a query does with a column of its own, it does with the words of a
+/// question.
+#[test]
+fn words_can_be_grouped_sorted_filtered_and_changed() {
+    let mut w = world();
+    orders(&mut w);
+    let model = names();
+    let who = format!("sem_extract(statement_id, '{WHO}')");
+    for (sql, gives) in [
+        (
+            format!("SELECT {who} AS s, count(*) FROM statements GROUP BY 1 ORDER BY 2 DESC, 1"),
+            json!([["Müller", 2], ["Weber", 1], [null, 1]]),
+        ),
+        (
+            format!("SELECT {who} AS s, count(*) FROM statements GROUP BY s ORDER BY s"),
+            json!([["Müller", 2], ["Weber", 1], [null, 1]]),
+        ),
+        (
+            format!(
+                "WITH t AS (SELECT {who} AS s, said_at FROM statements)
+                 SELECT s, max(said_at)::date FROM t WHERE s IS NOT NULL GROUP BY s
+                  HAVING count(*) > 1"
+            ),
+            json!([["Müller", "2026-10-26"]]),
+        ),
+        (
+            format!("SELECT DISTINCT upper({who}) FROM statements WHERE {who} ILIKE 'web%'"),
+            json!([["WEBER"]]),
+        ),
+        (
+            format!("SELECT count(*) FROM statements WHERE {who} = 'Müller'"),
+            json!([[2]]),
+        ),
+        (
+            format!("SELECT sem_extract FROM (SELECT {who} FROM statements) t ORDER BY 1 LIMIT 1"),
+            json!([["Müller"]]),
+        ),
+        (
+            format!("SELECT count({who}), string_agg({who}, '+' ORDER BY said_at) FROM statements"),
+            json!([[3, "Müller+Weber+Müller"]]),
+        ),
+    ] {
+        assert_eq!(rows(&mut w, &model, &sql), gives, "{sql}");
+    }
+    assert_eq!(model.calls(), 1, "the question is one, however it is used");
+}
+
+/// A question in the list is asked only of the rows that are left, and one
+/// answered by yes or no in the list is a column like another.
+#[test]
+fn a_question_in_the_list_is_asked_only_of_the_rows_that_are_left() {
+    let mut w = world();
+    supplier(&mut w);
+    let model = gives_a_reason();
+    let answer = select(
+        &mut w,
+        &model,
+        &format!(
+            "SELECT left(text, 7), sem_match(statement_id, '{WHY}') FROM statements
+              WHERE text ILIKE '%drop%' ORDER BY said_at"
+        ),
+    );
+    assert_eq!(answer.columns, ["left", "sem_match"]);
+    assert_eq!(
+        json!(answer.rows),
+        json!([["We drop", true], ["Drop th", null]])
+    );
+    assert_eq!(
+        model.shown(),
+        [[
+            "Drop them, for the reason above.",
+            "We dropped Acme because every order came late."
+        ]]
+    );
+    assert_eq!((answer.matches[0].yes, answer.matches[0].unsure), (1, 1));
+
+    // In a query of both kinds the words are asked for only where the
+    // answer was yes, and the two take nothing from each other.
+    let both = FnTransport(|request: &ModelRequest| {
+        let user: Value = serde_json::from_str(&request.user).unwrap();
+        let shown = user["statements"].as_array().unwrap().clone();
+        let words = request.system.contains("\"words\"");
+        assert_eq!(shown.len(), if words { 1 } else { 4 });
+        let answers: Vec<Value> = shown
+            .iter()
+            .map(|s| match words {
+                true => json!({"id": s["id"], "words": "every order came late"}),
+                false => {
+                    let says = s["text"].as_str().unwrap().contains("because");
+                    json!({"id": s["id"], "answer": if says { "yes" } else { "no" }})
+                }
+            })
+            .collect();
+        Ok(ModelResponse {
+            text: json!({"answers": answers}).to_string(),
+            usage: Usage::default(),
+        })
+    });
+    let question = "Why was the supplier dropped?";
+    let answer = select(
+        &mut w,
+        &both,
+        &format!(
+            "SELECT sem_extract(statement_id, '{question}') AS why FROM statements
+              WHERE sem_match(statement_id, '{question}')"
+        ),
+    );
+    assert_eq!(json!(answer.rows), json!([["every order came late"]]));
+    assert_eq!((answer.matches.len(), answer.extracts.len()), (1, 1));
+}
+
+/// A model that makes words up has not read the statement: null is not
+/// taken for its having no answer, nothing is stored, and it can be asked
+/// again.
+#[test]
+fn words_that_are_not_in_the_statement_are_no_answer() {
+    let mut w = world();
+    orders(&mut w);
+    let model = Quotes::new(|text| {
+        if text.contains("Weber") {
+            json!("Weber")
+        } else {
+            json!("Muller GmbH")
+        }
+    });
+    let sql = format!("SELECT sem_extract(statement_id, '{WHO}') FROM statements ORDER BY said_at");
+    let read = try_select(&mut w, Some(&model), &sql).unwrap();
+    assert_eq!(
+        json!(read.answer.rows),
+        json!([[null], ["Weber"], [null], [null]])
+    );
+    assert_eq!(read.problems, ["quote_not_found"]);
+    let tally = &read.answer.extracts[0];
+    assert_eq!((tally.found, tally.none), (1, 0));
+    assert_eq!(
+        tally.unread,
+        [MatchUnreadCount {
+            why: MatchUnread::ReplyInvalid,
+            statements: 3
+        }]
+    );
+    assert_eq!(w.count("SELECT count(*) FROM core_memory.match_reads"), 1);
+    let again = select(&mut w, &names(), &sql);
+    assert_eq!((again.extracts[0].found, again.extracts[0].reused), (3, 1));
+
+    // Where none was read there is no answer to give.
+    let refusal = refused(
+        &mut w,
+        Some(&Quotes::new(|_| json!("not there"))),
+        "SELECT sem_extract(statement_id, 'Who paid?') FROM statements",
+    );
+    assert_eq!(refusal.code(), "match_unavailable");
+    assert!(refusal.is_passing());
+}
+
+/// Words are a source's. What a model wrote of a tool call has none, and
+/// is not sent to be asked for them.
+#[test]
+fn a_tool_call_has_no_words_to_give() {
+    let mut w = world();
+    let (event, _) = w.accept(&tool_call(
+        "call-1",
+        "search",
+        json!({"q": "chairs"}),
+        "Müller has twelve.",
+        None,
+    ));
+    let sql = format!("SELECT kind, sem_extract(statement_id, '{WHO}') FROM statements ORDER BY 1");
+    let refusal = refused(&mut w, Some(&names()), &sql);
+    assert_eq!(refusal.code(), "match_nothing_to_read");
+    assert!(refusal.to_string().contains("kind = 'chunk'"), "{refusal}");
+    say(&mut w, "1", 0, "Weber's invoice is paid.");
+    let model = names();
+    let answer = select(&mut w, &model, &sql);
+    assert_eq!(
+        json!(answer.rows),
+        json!([["chunk", "Weber"], ["tool", null]])
+    );
+    assert_eq!(
+        answer.extracts[0].unread,
+        [MatchUnreadCount {
+            why: MatchUnread::NothingToRead,
+            statements: 1
+        }]
+    );
+    assert_eq!(
+        w.count(&format!(
+            "SELECT count(*) FROM core_memory.outbound_calls
+              WHERE '{}' = ANY (bead_ids)",
+            event.0
+        )),
+        0
+    );
+}
+
+/// What a statement said goes with it, and so does where in it something
+/// stood.
+#[test]
+fn words_go_with_the_statement_that_held_them() {
+    let mut w = world();
+    let (event, _) = admitted(&mut w, &said_in("acme", "1", 0, "Weber's invoice is paid."));
+    say(&mut w, "2", 5, "Two more tables from Müller, please.");
+    let model = names();
+    let sql = format!("SELECT sem_extract(statement_id, '{WHO}') FROM statements ORDER BY said_at");
+    assert_eq!(rows(&mut w, &model, &sql), json!([["Weber"], ["Müller"]]));
+    erase(&w, event);
+    assert_eq!(rows(&mut w, &model, &sql), json!([["Müller"]]));
+    assert_eq!(w.count("SELECT count(*) FROM core_memory.match_reads"), 1);
+
+    // One that goes while a model reads it is in no row.
+    let (event, _) = admitted(&mut w, &said_in("acme", "3", 9, "Weber called."));
+    let admin = Mutex::new(w.db.connect());
+    let model = FnTransport(|request: &ModelRequest| {
+        admin
+            .lock()
+            .unwrap()
+            .execute(
+                "SELECT core_memory.erase_event($1, 'user_request', 'owner')",
+                &[&event.0],
+            )
+            .unwrap();
+        let user: Value = serde_json::from_str(&request.user).unwrap();
+        assert_eq!(user["statements"].as_array().unwrap().len(), 1);
+        Ok(ModelResponse {
+            text: json!({"answers": [{"id": "S1", "words": "Weber"}]}).to_string(),
+            usage: Usage::default(),
+        })
+    });
+    assert_eq!(rows(&mut w, &model, &sql), json!([["Müller"]]));
+    assert_eq!(w.count("SELECT count(*) FROM core_memory.match_reads"), 1);
+}
+
+/// What is wrong with a query is said before a model reads anything for it.
+#[test]
+fn a_query_that_would_not_run_asks_nothing() {
+    let mut w = world();
+    orders(&mut w);
+    let model = names();
+    let who = format!("sem_extract(statement_id, '{WHO}')");
+    for sql in [
+        format!("SELECT {who}, count(*) FROM statements"),
+        format!("SELECT {who}, colour FROM statements"),
+        format!("SELECT {who} + 1 FROM statements"),
+        format!("SELECT type FROM statements WHERE {who}"),
+        format!("SELECT {who} AS s FROM statements GROUP BY type"),
+        format!("WITH t AS (SELECT {who} AS s FROM statements) SELECT s, colour FROM t"),
+    ] {
+        let refusal = refused(&mut w, Some(&model), &sql);
+        assert_eq!(refusal.code(), "sql_refused", "{sql}: {refusal}");
+    }
+    assert_eq!(model.calls(), 0);
+    assert_eq!(
+        w.count("SELECT count(*) FROM core_memory.outbound_calls"),
+        0
+    );
+}
+
+/// The place of words is stored with words and with nothing else.
+#[test]
+fn the_database_holds_a_place_for_words_and_for_nothing_else() {
+    let mut w = world();
+    orders(&mut w);
+    let model = names();
+    select(
+        &mut w,
+        &model,
+        &format!("SELECT sem_extract(statement_id, '{WHO}') FROM statements"),
+    );
+    let columns: Vec<String> =
+        w.db.connect()
+            .query(
+                "SELECT quote_ident(attname) FROM pg_catalog.pg_attribute
+                  WHERE attrelid = 'core_memory.match_reads'::regclass AND attnum > 0
+                    AND NOT attisdropped AND attname NOT IN ('answer', 'byte_start', 'byte_end',
+                                                             'question_key', 'seq')
+                  ORDER BY attnum",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+    let columns = columns.join(", ");
+    for (answer, start, end) in [
+        ("words", "NULL", "NULL"),
+        ("words", "0", "NULL"),
+        ("words", "3", "3"),
+        ("words", "-1", "3"),
+        ("none", "0", "3"),
+        ("yes", "0", "3"),
+        ("perhaps", "NULL", "NULL"),
+    ] {
+        let refused =
+            w.db.connect()
+                .batch_execute(&format!(
+                    "INSERT INTO core_memory.match_reads
+                     ({columns}, question_key, seq, answer, byte_start, byte_end)
+                 SELECT {columns}, sha256('another'), seq + 1000, '{answer}', {start}, {end}
+                   FROM core_memory.match_reads LIMIT 1"
+                ))
+                .unwrap_err();
+        let refused = refused.as_db_error().unwrap();
+        assert_eq!(
+            refused.code().code(),
+            "23514",
+            "{answer} {start} {end}: {refused}"
+        );
+    }
 }

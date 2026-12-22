@@ -826,22 +826,57 @@ fn no_function_is_called_by_naming_a_column() {
 fn a_refusal_holds_no_stored_text() {
     let mut w = world();
     bead(&mut w, &said("1", 0, "zebra \"crossing\" 99999999999"));
-    for sql in [
-        "SELECT x::int FROM (SELECT text AS x FROM statements) t",
-        "SELECT x::timestamptz FROM (SELECT text AS x FROM statements) t",
-        "SELECT x::int FROM (SELECT right(text, 11) AS x FROM statements) t",
-        "SELECT x::uuid FROM (SELECT text AS x FROM statements) t",
-        "SELECT x::bool FROM (SELECT text AS x FROM statements) t",
-        "SELECT 'a' ~ ('(' || text) FROM statements",
+    // The engine sees where a column of a query's own comes from, and has
+    // the database read no such text. It does not see through a UNION with
+    // values of the caller's, and there the database's words are what a
+    // caller could be shown.
+    let direct = |text: &str, to: &str| {
+        format!("SELECT x::{to} FROM (SELECT {text} AS x FROM statements) t")
+    };
+    let joined = |first: &str, text: &str, to: &str| {
+        format!(
+            "SELECT x::{to} FROM (SELECT '{first}' AS x UNION ALL SELECT {text} FROM statements) t"
+        )
+    };
+    let id = "00000000-0000-4000-8000-000000000000";
+    for (sql, code) in [
+        (direct("text", "int"), "not_admitted"),
+        (direct("right(text, 11)", "int"), "not_admitted"),
+        (direct("text", "timestamptz"), "not_admitted"),
+        (joined("1", "text", "int"), "sql_refused"),
+        (joined("2026-01-01", "text", "timestamptz"), "sql_refused"),
+        (joined("1", "right(text, 11)", "int"), "sql_refused"),
+        (joined(id, "text", "uuid"), "sql_refused"),
+        (joined("true", "text", "bool"), "sql_refused"),
+        (
+            "SELECT 'a' ~ ('(' || text) FROM statements".into(),
+            "sql_refused",
+        ),
     ] {
-        let refusal = refused(&mut w, sql);
-        assert_eq!(refusal.code(), "sql_refused", "{sql}");
+        let refusal = refused(&mut w, &sql);
+        assert_eq!(refusal.code(), code, "{sql}: {refusal}");
         let said = refusal.to_string();
         assert!(
             !said.contains("zebra") && !said.contains("99999") && !said.contains("crossing"),
             "{sql}: {said}"
         );
     }
+}
+
+/// A number is one whatever else in the query goes by its name.
+#[test]
+fn a_count_is_cast_under_a_name_that_stored_text_has_elsewhere() {
+    let mut w = world();
+    bead(&mut w, &said("1", 0, "zebra"));
+    bead(&mut w, &said("2", 1, "crossing"));
+    let answer = select(
+        &mut w,
+        "WITH raw AS (SELECT text AS value FROM statements), \
+              totals AS (SELECT count(*) AS value FROM raw) \
+         SELECT DISTINCT ON (value::int) value::int, (SELECT max(length(value)) FROM raw) \
+           FROM totals ORDER BY value::int",
+    );
+    assert_eq!(answer.rows, [[json!(2), json!(8)]]);
 }
 
 #[test]

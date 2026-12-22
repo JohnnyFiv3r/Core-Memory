@@ -836,7 +836,10 @@ fn ingest_stops_at_the_first_event_the_store_cannot_take() {
     assert_eq!(erase.status.code(), Some(75), "{}", stderr(&erase));
     holder.batch_execute("ROLLBACK").unwrap();
 
-    // Running it again stores everything, in the file's order.
+    // Running it again stores everything, in the file's order. It has the
+    // usual time for that: nothing is held now, and a busy machine takes
+    // longer than the short limit over an export.
+    std::fs::write(&config, text).unwrap();
     let outcomes = q.ok(&["ingest", "--input", "events.jsonl"]);
     assert!(
         outcomes

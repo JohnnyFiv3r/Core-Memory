@@ -26,8 +26,8 @@ pub use event::{
 pub use hash::{FieldHasher, Sha256Digest};
 pub use ids::{BeadId, CallId, ChunkId, EventId, IdKey};
 pub use matching::{
-    MATCH_MAX_QUESTION_BYTES, MATCH_MAX_STATEMENTS, MatchAnswer, MatchReply, MatchRequest,
-    MatchTally, MatchUnread, MatchUnreadCount, MatchedStatement,
+    ExtractTally, MATCH_MAX_QUESTION_BYTES, MATCH_MAX_STATEMENTS, MatchAnswer, MatchReply,
+    MatchRequest, MatchTally, MatchUnread, MatchUnreadCount, MatchedStatement,
 };
 pub use outcome::{
     Abstention, AdmissionOutcome, BusyCause, CheckpointReceipt, RefusalReason, TypeRef,
@@ -53,7 +53,7 @@ pub use relation::{
     JudgeRef, MadeBead, NameLinkRecord, PairColumns, Verdict, VerdictNote, VerdictRecord,
 };
 pub use select::{
-    SELECT_CHARS, SELECT_MAX_MATCHES, SELECT_MAX_ROWS, SELECT_MAX_SEARCHES, SELECT_MAX_SQL_BYTES,
+    SELECT_CHARS, SELECT_MAX_QUESTIONS, SELECT_MAX_ROWS, SELECT_MAX_SEARCHES, SELECT_MAX_SQL_BYTES,
     SelectAnswer, SelectLeftOut, SelectRequest, SelectSearched,
 };
 pub use timestamp::Timestamp;

@@ -9,16 +9,18 @@
 //!
 //! The question is never stored. A row has a hash of it, made with the
 //! workspace's secret key, so that the same question is found again and
-//! nobody who reads the table can try a guess against it.
+//! nobody who reads the table can try a guess against it. Nor are words that
+//! answer one: the row has where in the statement they stand.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use core_memory_contract::{BeadId, CallId, IdKey, MatchReply};
 use core_memory_core::StoreError;
 use core_memory_core::store::{
-    MatchAsked, MatchFinish, MatchPermit, MatchPermitRequest, MatchPlan, MatchWork, Purpose,
-    ScopeState, Sending, ShownContent, Withheld,
+    Answered, Asks, MatchAsked, MatchFinish, MatchPermit, MatchPermitRequest, MatchPlan, MatchWork,
+    Purpose, ScopeState, Sending, ShownContent, Withheld,
 };
+use postgres::Row;
 use uuid::Uuid;
 
 use crate::embed::named;
@@ -27,6 +29,16 @@ use crate::judge::{Loaded, begin_workspace_write, load_beads, workspace_key};
 use crate::store::{
     PostgresStore, over_budget, read_transaction, to_i64, to_u64, write_transaction,
 };
+
+/// The kinds of statement that have something to show to one who asks so. A
+/// tool call is shown as what a model wrote about it, which has no words of
+/// a source's to give.
+fn kinds(asks: Asks) -> &'static [&'static str] {
+    match asks {
+        Asks::YesOrNo => &["chunk", "tool"],
+        Asks::Words => &["chunk"],
+    }
+}
 
 impl PostgresStore {
     pub(crate) fn read_match_plan(
@@ -60,10 +72,10 @@ impl PostgresStore {
                          FROM core_memory.tool_outcomes AS x
                         WHERE x.event_id = b.event_id
                         ORDER BY x.seq DESC LIMIT 1) AS o ON b.kind = 'tool'
-                  WHERE b.bead_id = ANY ($1) AND b.state = 'live' AND b.kind IN ('chunk', 'tool')
+                  WHERE b.bead_id = ANY ($1) AND b.state = 'live' AND b.kind = ANY ($4)
                     AND ($2::text[] IS NULL OR b.scope = ANY ($2))
                   ORDER BY b.bead_id",
-                &[&ids, &scopes, &asked.destination],
+                &[&ids, &scopes, &asked.destination, &kinds(asked.asks)],
             )
             .map_err(backend)?;
 
@@ -86,7 +98,7 @@ impl PostgresStore {
         let stored: Vec<Uuid> = rows.iter().map(|row| row.get(0)).collect();
         let answered = tx
             .query(
-                "SELECT m.bead_id, m.answer
+                "SELECT m.bead_id, m.answer, m.byte_start, m.byte_end
                    FROM ROWS FROM (pg_catalog.unnest($1::uuid[]), pg_catalog.unnest($2::bytea[]))
                         AS q (bead_id, question_key)
                    JOIN core_memory.match_reads AS m
@@ -101,9 +113,9 @@ impl PostgresStore {
             .map_err(backend)?;
         tx.commit().map_err(backend)?;
 
-        let mut known: BTreeMap<Uuid, MatchReply> = BTreeMap::new();
+        let mut known: BTreeMap<Uuid, Answered> = BTreeMap::new();
         for row in &answered {
-            known.insert(row.get(0), stored_answer(row.get(1))?);
+            known.insert(row.get(0), stored_answer(row, asked.asks)?);
         }
         let mut seen: BTreeSet<Uuid> = BTreeSet::new();
         let mut ask: BTreeMap<&str, Vec<(BeadId, u64)>> = BTreeMap::new();
@@ -152,6 +164,7 @@ impl PostgresStore {
         request: &MatchPermitRequest<'_>,
     ) -> Result<MatchPermit, StoreError> {
         let MatchAsked {
+            asks,
             question: _,
             scopes,
             destination,
@@ -171,7 +184,11 @@ impl PostgresStore {
                     withheld: None,
                     shown: Some(bead),
                     ..
-                }) if scopes.allows(&bead.scope) => shown.push(bead),
+                }) if scopes.allows(&bead.scope)
+                    && (asks == Asks::YesOrNo || matches!(bead.content, ShownContent::Text(_))) =>
+                {
+                    shown.push(bead)
+                }
                 // One of a scope the caller may not recall from is as one
                 // that is not stored.
                 Some(Loaded {
@@ -251,7 +268,7 @@ impl PostgresStore {
     pub(crate) fn write_finish_match(
         &mut self,
         f: &MatchFinish<'_>,
-    ) -> Result<Vec<(BeadId, MatchReply)>, StoreError> {
+    ) -> Result<Vec<(BeadId, Answered)>, StoreError> {
         let take = match i32::try_from(f.answers.len()) {
             Ok(0) => None,
             Ok(n) => Some(n),
@@ -281,7 +298,21 @@ impl PostgresStore {
             let key = workspace_key(&mut tx, f.workspace)?;
             let key = question_key(&key, f.asked.question);
             let beads: Vec<Uuid> = f.answers.iter().map(|(bead, _)| bead.0).collect();
-            let said: Vec<&str> = f.answers.iter().map(|(_, said)| said.as_str()).collect();
+            let (mut said, mut starts, mut ends) = (Vec::new(), Vec::new(), Vec::new());
+            for (_, answer) in f.answers {
+                let (word, start, end) = match *answer {
+                    Answered::Said(reply) => (reply.as_str(), None, None),
+                    Answered::Words { start, end } => (
+                        WORDS,
+                        Some(to_i64(start, "where words start")?),
+                        Some(to_i64(end, "where words end")?),
+                    ),
+                    Answered::NoWords => (NO_WORDS, None, None),
+                };
+                said.push(word);
+                starts.push(start);
+                ends.push(end);
+            }
             // With no row recorded, the end of this call was before: an
             // earlier try committed, and its answer was lost on the way
             // back.
@@ -293,12 +324,13 @@ impl PostgresStore {
                 tx.execute(
                     "INSERT INTO core_memory.match_reads (
                          workspace_id, seq, bead_id, scope, call_id, question_key,
-                         binding_id, binding_rev, answer, read_at
+                         binding_id, binding_rev, answer, byte_start, byte_end, read_at
                      )
                      SELECT b.workspace_id, $2 + a.n - 1, b.bead_id, b.scope, o.call_id, $4,
-                            o.binding_id, o.binding_rev, a.said, $5
-                       FROM ROWS FROM (pg_catalog.unnest($6::uuid[]), pg_catalog.unnest($7::text[]))
-                            WITH ORDINALITY AS a (bead_id, said, n)
+                            o.binding_id, o.binding_rev, a.said, a.byte_start, a.byte_end, $5
+                       FROM ROWS FROM (pg_catalog.unnest($6::uuid[]), pg_catalog.unnest($7::text[]),
+                                       pg_catalog.unnest($8::int8[]), pg_catalog.unnest($9::int8[]))
+                            WITH ORDINALITY AS a (bead_id, said, byte_start, byte_end, n)
                        JOIN core_memory.outbound_calls AS o
                          ON o.call_id = $3 AND o.purpose = 'match' AND a.bead_id = ANY (o.bead_ids)
                        JOIN core_memory.beads AS b
@@ -313,13 +345,15 @@ impl PostgresStore {
                         &f.at.0,
                         &beads,
                         &said,
+                        &starts,
+                        &ends,
                     ],
                 )
                 .map_err(backend)?;
             }
             let rows = tx
                 .query(
-                    "SELECT m.bead_id, m.answer
+                    "SELECT m.bead_id, m.answer, m.byte_start, m.byte_end
                        FROM core_memory.match_reads AS m
                       WHERE m.bead_id = ANY ($1) AND m.question_key = $2 AND m.binding_rev = $3",
                     &[
@@ -330,7 +364,7 @@ impl PostgresStore {
                 )
                 .map_err(backend)?;
             for row in &rows {
-                stored.push((BeadId(row.get(0)), stored_answer(row.get(1))?));
+                stored.push((BeadId(row.get(0)), stored_answer(row, f.asked.asks)?));
             }
         }
         tx.commit().map_err(backend)?;
@@ -343,7 +377,28 @@ fn question_key(key: &IdKey, question: &str) -> Vec<u8> {
     key.question_key(question).as_bytes().to_vec()
 }
 
-/// The answer a row holds.
-fn stored_answer(name: &str) -> Result<MatchReply, StoreError> {
-    MatchReply::from_name(name).ok_or_else(|| corrupt(format!("unknown answer `{name}`")))
+/// What a row says where the statement gives an answer, and where it does
+/// not.
+const WORDS: &str = "words";
+const NO_WORDS: &str = "none";
+
+/// The answer a row holds, of a question that asks for this: the statement,
+/// the word, and where the words start and end.
+fn stored_answer(row: &Row, asks: Asks) -> Result<Answered, StoreError> {
+    let word: &str = row.get(1);
+    let at = |column: usize, what: &str| match row.get::<_, Option<i64>>(column) {
+        Some(at) => to_u64(at, what),
+        None => Err(corrupt(format!("no {what}"))),
+    };
+    match (asks, word) {
+        (Asks::Words, NO_WORDS) => Ok(Answered::NoWords),
+        (Asks::Words, WORDS) => Ok(Answered::Words {
+            start: at(2, "place where words start")?,
+            end: at(3, "place where words end")?,
+        }),
+        (Asks::YesOrNo, word) => MatchReply::from_name(word)
+            .map(Answered::Said)
+            .ok_or_else(|| corrupt(format!("unknown answer `{word}`"))),
+        (Asks::Words, word) => Err(corrupt(format!("unknown answer `{word}`"))),
+    }
 }

@@ -47,9 +47,9 @@ pub struct SidecarConfig {
     /// embedded.
     #[serde(default)]
     pub embedder: Option<EmbedderConfig>,
-    /// Has a model answer a caller's yes-or-no question of statements, as
-    /// `sem_match` in a `select` and `POST /v1/match` ask one. Without it
-    /// such a question is refused.
+    /// Has a model answer a caller's question of statements, as `sem_match`
+    /// and `sem_extract` in a `select` and `POST /v1/match` ask one. Without
+    /// it such a question is refused.
     #[serde(default)]
     pub matcher: Option<MatcherConfig>,
     /// The models the engine may call.

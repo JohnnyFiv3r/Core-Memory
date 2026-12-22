@@ -66,10 +66,13 @@ A caller may also ask in SQL: `select` runs one `SELECT` of the caller's
 own over three tables, the statements, a judge's links and what a search
 finds, in the scopes it may recall from. It changes nothing that is stored.
 It asks no model but the embedder of its searches and, where the caller
-writes `sem_match(statement_id, 'question')` and an operator has configured
-a matcher, a model that reads the statements the rest of the `WHERE`
-leaves and says yes, no or unsure of each. A host may ask the same of
-statements it names (`/v1/match`).
+writes a question and an operator has configured a matcher, a model that
+reads the statements the query comes down to. `sem_match(statement_id,
+'question')` has it say yes, no or unsure of each, and
+`sem_extract(statement_id, 'question')` point out the words of each that
+answer. Words are the statement's or they are none: what a model gives is
+looked for in the text, and only its place is kept. A host may ask a
+yes-or-no question of statements it names (`/v1/match`).
 
 PostgreSQL is the only store and the system of record. The engine owns the
 `core_memory` schema. A host such as memoriesQL runs the engine against its
@@ -347,9 +350,9 @@ operator's, never the engine's: no code here finds, ranks or proposes one.
   current again. So does a row of `revisions`, for the same reason.
 - What a matcher answered of a bead (`match_reads`) was read in its text,
   so it goes when the bead is erased, in the statement that marks it. Its
-  row holds one of three words and a hash of the question under the
-  workspace's key. The question itself is stored nowhere and logged
-  nowhere.
+  row holds what kind of answer it was, where in the text the words of one
+  stand, and a hash of the question under the workspace's key. The words
+  are not in it. The question itself is stored nowhere and logged nowhere.
 - A table that holds what was read in, or judged of, an event or a bead
   takes a new row only while that event or bead is live, whoever writes
   it. An erase would not reach the row again.

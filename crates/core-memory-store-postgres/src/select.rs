@@ -14,14 +14,13 @@
 use std::error::Error;
 
 use core_memory_contract::{
-    BeadId, MatchReply, MatchedBy, MatchedStatement, SELECT_MAX_ROWS, SearchAnswer, SelectAnswer,
-    SelectLeftOut,
+    BeadId, MatchReply, MatchedBy, SELECT_MAX_ROWS, SearchAnswer, SelectAnswer, SelectLeftOut,
 };
 use core_memory_core::admit::{
-    AdmittedSelect, LINKS_RELATION, MATCH_ANSWER, MATCH_ID, STATEMENTS_RELATION, Written,
-    match_relation, search_relation, unmarked,
+    ANSWER, ANSWER_ID, AdmittedSelect, LINKS_RELATION, STATEMENTS_RELATION, Written,
+    answer_relation, search_relation, unmarked,
 };
-use core_memory_core::store::MatchCandidates;
+use core_memory_core::store::{Answered, AnsweredStatement, Asks, MatchCandidates};
 use core_memory_core::{SelectError, SelectQuery, SelectRefusal, StoreError};
 use postgres::Transaction;
 use postgres::error::{DbError, SqlState};
@@ -31,7 +30,7 @@ use uuid::Uuid;
 use crate::embed::named;
 use crate::error::backend;
 use crate::recall::{DISPUTING, ender_of, limit_statements};
-use crate::store::{PostgresStore, read_transaction};
+use crate::store::{PostgresStore, read_transaction, to_i64};
 
 /// A value a caller quoted, sent as the text it wrote and read by the
 /// database as whatever stands beside it, as a quoted value is.
@@ -188,22 +187,92 @@ fn by_name(by: MatchedBy) -> &'static str {
 }
 
 /// What a model answered to one question, for the statements it is about.
-struct Answers {
-    statements: Vec<Uuid>,
-    said: Vec<Option<bool>>,
+enum Answers {
+    YesOrNo {
+        statements: Vec<Uuid>,
+        said: Vec<Option<bool>>,
+    },
+    /// Those that give one, with where the words stand.
+    Words {
+        statements: Vec<Uuid>,
+        starts: Vec<i64>,
+        ends: Vec<i64>,
+    },
 }
 
-/// The answers to a question, from two parameters of one length, the first
-/// of them numbered `first`. A statement a model could not say of, or did
-/// not read, has neither true nor false.
-fn answer_rows(first: usize) -> String {
-    format!(
-        "SELECT m.id AS {MATCH_ID}, m.said AS {MATCH_ANSWER}
-           FROM ROWS FROM (pg_catalog.unnest(${}::uuid[]), pg_catalog.unnest(${}::bool[]))
-                AS m (id, said)",
-        first,
-        first + 1
-    )
+impl Answers {
+    fn of(asks: Asks, answers: &[AnsweredStatement]) -> Result<Self, StoreError> {
+        let Asks::Words = asks else {
+            return Ok(Self::YesOrNo {
+                statements: answers.iter().map(|a| a.statement_id.0).collect(),
+                said: answers
+                    .iter()
+                    .map(|a| match a.answer {
+                        Ok(Answered::Said(MatchReply::Yes)) => Some(true),
+                        Ok(Answered::Said(MatchReply::No)) => Some(false),
+                        _ => None,
+                    })
+                    .collect(),
+            });
+        };
+        let (mut statements, mut starts, mut ends) = (Vec::new(), Vec::new(), Vec::new());
+        for answer in answers {
+            if let Ok(Answered::Words { start, end }) = answer.answer {
+                statements.push(answer.statement_id.0);
+                starts.push(to_i64(start, "where words start")?);
+                ends.push(to_i64(end, "where words end")?);
+            }
+        }
+        Ok(Self::Words {
+            statements,
+            starts,
+            ends,
+        })
+    }
+
+    /// The rows of [`answer_relation`], from parameters of one length, the
+    /// first of them numbered `first`, and those parameters.
+    fn rows(&self, first: usize) -> (String, Vec<&(dyn ToSql + Sync)>) {
+        match self {
+            // A statement a model could not say of, or did not read, has
+            // neither true nor false.
+            Self::YesOrNo { statements, said } => (
+                format!(
+                    "SELECT m.id AS {ANSWER_ID}, m.said AS {ANSWER}
+                       FROM ROWS FROM (pg_catalog.unnest(${}::uuid[]), pg_catalog.unnest(${}::bool[]))
+                            AS m (id, said)",
+                    first,
+                    first + 1
+                ),
+                vec![statements, said],
+            ),
+            // The words are read from the statement here, in the snapshot
+            // the query runs on: one that was erased since has none.
+            Self::Words {
+                statements,
+                starts,
+                ends,
+            } => (
+                format!(
+                    "SELECT m.id AS {ANSWER_ID},
+                            pg_catalog.convert_from(
+                                pg_catalog.substr(pg_catalog.convert_to(t.text, 'UTF8'),
+                                                  m.start_at::int4 + 1,
+                                                  (m.end_at - m.start_at)::int4),
+                                'UTF8') AS {ANSWER}
+                       FROM ROWS FROM (pg_catalog.unnest(${}::uuid[]), pg_catalog.unnest(${}::int8[]),
+                                       pg_catalog.unnest(${}::int8[]))
+                            AS m (id, start_at, end_at)
+                       JOIN core_memory.beads AS b ON b.bead_id = m.id AND b.state = 'live'
+                       JOIN core_memory.chunk_text AS t ON t.chunk_id = b.chunk_id",
+                    first,
+                    first + 1,
+                    first + 2
+                ),
+                vec![statements, starts, ends],
+            ),
+        }
+    }
 }
 
 /// What a query reads, as the values that are sent with it.
@@ -214,8 +283,12 @@ struct Reads {
 }
 
 impl Reads {
-    fn of(query: &SelectQuery, found: &[SearchAnswer], matched: &[Vec<MatchedStatement>]) -> Self {
-        Self {
+    fn of(
+        query: &SelectQuery,
+        found: &[SearchAnswer],
+        answered: &[Vec<AnsweredStatement>],
+    ) -> Result<Self, StoreError> {
+        Ok(Self {
             scopes: named(&query.scopes),
             searched: found
                 .iter()
@@ -226,21 +299,14 @@ impl Reads {
                     distances: answer.hits.iter().map(|hit| hit.distance).collect(),
                 })
                 .collect(),
-            answered: matched
+            answered: query
+                .admitted
+                .questions
                 .iter()
-                .map(|answers| Answers {
-                    statements: answers.iter().map(|a| a.statement_id.0).collect(),
-                    said: answers
-                        .iter()
-                        .map(|a| match a.answer {
-                            Some(MatchReply::Yes) => Some(true),
-                            Some(MatchReply::No) => Some(false),
-                            Some(MatchReply::Unsure) | None => None,
-                        })
-                        .collect(),
-                })
-                .collect(),
-        }
+                .zip(answered)
+                .map(|(question, answers)| Answers::of(question.asks, answers))
+                .collect::<Result<_, _>>()?,
+        })
     }
 
     /// The `WITH` that defines every relation a query may name, with a
@@ -275,8 +341,9 @@ impl Reads {
             ]);
         }
         for (n, answers) in self.answered.iter().enumerate() {
-            define(&match_relation(n), answer_rows(params.len() + 1));
-            params.extend([&answers.statements as &(dyn ToSql + Sync), &answers.said]);
+            let (rows, given) = answers.rows(params.len() + 1);
+            define(&answer_relation(n), rows);
+            params.extend(given);
         }
         if relations.is_empty() {
             String::new()
@@ -312,12 +379,12 @@ impl PostgresStore {
         &mut self,
         query: &SelectQuery,
         found: &[SearchAnswer],
-        matched: &[Vec<MatchedStatement>],
+        answered: &[Vec<AnsweredStatement>],
         most: u32,
     ) -> Result<MatchCandidates, SelectError> {
         let limits = self.search_limits();
         let admitted = &query.admitted;
-        let Some(asked) = admitted.matches.get(matched.len()) else {
+        let Some(asked) = admitted.questions.get(answered.len()) else {
             return Err(another_querys("answers"));
         };
         if found.len() != admitted.searches.len() {
@@ -325,13 +392,24 @@ impl PostgresStore {
         }
         let Written { sql, literals } = &asked.of;
         let values = quoted(&asked.of);
-        let reads = Reads::of(query, found, matched);
+        let reads = Reads::of(query, found, answered)?;
         let mut params: Vec<&(dyn ToSql + Sync)> =
             values.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
         let with = reads.relations(admitted, &mut params);
 
         let mut tx = read_transaction(self.client()?)?;
         under_limits(&mut tx, limits.search_ms)?;
+        if answered.is_empty() {
+            // The whole of the query is read before its first question is
+            // asked, as if nothing had been answered: one that names no
+            // such column, or that forgets a GROUP BY, sends no text.
+            let none = vec![Vec::new(); admitted.questions.len()];
+            let unanswered = Reads::of(query, found, &none)?;
+            let whole = quoted(&admitted.query);
+            let mut params = whole.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
+            let with = unanswered.relations(admitted, &mut params);
+            columns_of(&mut tx, &with, &admitted.query)?;
+        }
         let given = tx
             .prepare(&format!("{with}SELECT * FROM ({sql}) AS q"))
             .map_err(|e| refused(e, literals))?;
@@ -340,11 +418,17 @@ impl PostgresStore {
             .iter()
             .any(|column| *column.type_() != Type::UUID)
         {
+            let (code, called) = match asked.asks {
+                Asks::YesOrNo => ("bad_match", "sem_match"),
+                Asks::Words => ("bad_extract", "sem_extract"),
+            };
             return Err(SelectRefusal::new(
-                "bad_match",
-                "the first value of sem_match is a statement's ID, as in \
-                 sem_match(s.statement_id, 'question'): the model is shown the statement as it \
-                 is stored",
+                code,
+                format!(
+                    "the first value of {called} is a statement's ID, as in \
+                     {called}(s.statement_id, 'question'): the model is shown the statement as \
+                     it is stored"
+                ),
             )
             .into());
         }
@@ -353,9 +437,9 @@ impl PostgresStore {
         let rows = tx
             .query(
                 &format!(
-                    "{with}SELECT q.{MATCH_ID}, pg_catalog.count(*) OVER ()
+                    "{with}SELECT q.{ANSWER_ID}, pg_catalog.count(*) OVER ()
                        FROM ({sql}) AS q
-                      WHERE q.{MATCH_ID} IS NOT NULL
+                      WHERE q.{ANSWER_ID} IS NOT NULL
                       ORDER BY 1 LIMIT ${}::int8",
                     params.len()
                 ),
@@ -375,14 +459,14 @@ impl PostgresStore {
         &mut self,
         query: &SelectQuery,
         found: &[SearchAnswer],
-        matched: &[Vec<MatchedStatement>],
+        answered: &[Vec<AnsweredStatement>],
     ) -> Result<SelectAnswer, SelectError> {
         let limits = self.search_limits();
         let admitted = &query.admitted;
         if found.len() != admitted.searches.len() {
             return Err(another_querys("searches"));
         }
-        if matched.len() != admitted.matches.len() {
+        if answered.len() != admitted.questions.len() {
             return Err(another_querys("answers"));
         }
         let Written {
@@ -390,7 +474,7 @@ impl PostgresStore {
             literals,
         } = &admitted.query;
         let values = quoted(&admitted.query);
-        let reads = Reads::of(query, found, matched);
+        let reads = Reads::of(query, found, answered)?;
         let mut params: Vec<&(dyn ToSql + Sync)> =
             values.iter().map(|v| v as &(dyn ToSql + Sync)).collect();
         let with = reads.relations(admitted, &mut params);
@@ -398,23 +482,7 @@ impl PostgresStore {
         let mut tx = read_transaction(self.client()?)?;
         under_limits(&mut tx, limits.search_ms)?;
 
-        // What the query gives is asked first, by its names alone. It stands
-        // in a FROM, as it may start with a WITH of its own.
-        let asked = tx
-            .prepare(&format!("{with}SELECT * FROM ({asked_for}) AS q"))
-            .map_err(|e| refused(e, literals))?;
-        let columns: Vec<String> = asked
-            .columns()
-            .iter()
-            .map(|column| unmarked(column.name()))
-            .collect();
-        if columns.is_empty() || columns.len() > MOST_COLUMNS {
-            return Err(SelectRefusal::new(
-                "not_admitted",
-                format!("a query gives between 1 and {MOST_COLUMNS} columns"),
-            )
-            .into());
-        }
+        let columns = columns_of(&mut tx, &with, &admitted.query)?;
 
         // Each row comes as one array of JSON, and the text of those past
         // the cap stays in the database: a query over long statements would
@@ -478,8 +546,35 @@ impl PostgresStore {
             left_out,
             searches: Vec::new(),
             matches: Vec::new(),
+            extracts: Vec::new(),
         })
     }
+}
+
+/// What a query gives, by its names alone, without running it. One the
+/// database cannot run is refused here.
+fn columns_of(
+    tx: &mut Transaction<'_>,
+    with: &str,
+    query: &Written,
+) -> Result<Vec<String>, SelectError> {
+    // It stands in a FROM, as it may start with a WITH of its own.
+    let asked = tx
+        .prepare(&format!("{with}SELECT * FROM ({}) AS q", query.sql))
+        .map_err(|e| refused(e, &query.literals))?;
+    let columns: Vec<String> = asked
+        .columns()
+        .iter()
+        .map(|column| unmarked(column.name()))
+        .collect();
+    if columns.is_empty() || columns.len() > MOST_COLUMNS {
+        return Err(SelectRefusal::new(
+            "not_admitted",
+            format!("a query gives between 1 and {MOST_COLUMNS} columns"),
+        )
+        .into());
+    }
+    Ok(columns)
 }
 
 /// A query was given what belongs to another: a mistake of the engine's.

@@ -967,7 +967,9 @@ impl MatchingModel {
             .iter()
             .map(|s| {
                 let yes = s["text"].as_str().unwrap().contains("because");
-                json!({"id": s["id"], "answer": if yes { "yes" } else { "no" }})
+                // Each kind of question reads its own part of the answer.
+                json!({"id": s["id"], "answer": if yes { "yes" } else { "no" },
+                       "words": if yes { json!("every order came late") } else { Value::Null }})
             })
             .collect();
         let (line, answer) = if self.down.load(Ordering::SeqCst) {
@@ -1078,6 +1080,20 @@ fn a_question_is_asked_of_statements_on_a_recalls_terms() {
         json!([["We dropped Acme because every order came late."]])
     );
     assert_eq!(reply.body["matches"][0]["reused"], 2);
+    assert!(reply.body.get("extracts").is_none(), "{}", reply.body);
+    let reply = select(
+        "SELECT sem_extract(statement_id, 'Why?') AS why FROM statements
+          WHERE text <> 'The lamps are new.' ORDER BY said_at",
+    );
+    assert_eq!(
+        reply.body,
+        json!({
+            "columns": ["why"],
+            "rows": [["every order came late"], [null], [null]],
+            "extracts": [{"statements": 3, "found": 1, "none": 2, "reused": 0, "calls": 1,
+                          "input_tokens": 90, "output_tokens": 9}]
+        })
+    );
 
     // A model that is down for the moment is worth asking again.
     model.down.store(true, Ordering::SeqCst);

@@ -1,6 +1,8 @@
-//! Match: one yes-or-no question asked of each of many stored statements.
+//! Match and extract: one question asked of each of many stored statements.
 //!
-//! A model reads each statement as it is stored and answers of it alone.
+//! A model reads each statement as it is stored and answers of it alone: by
+//! yes or no (match), or with the words of it that give the answer
+//! (extract).
 //! What it answers picks rows for a caller that asked. It is no fact about
 //! the statement and no relationship between two, and nothing else the
 //! engine says of a statement is taken from it.
@@ -75,7 +77,8 @@ pub enum MatchUnread {
     ModelUnavailable,
     /// The model would not read it, or it did not fit.
     ModelRefused,
-    /// The model's reply gave no answer for it. Asked again, it may.
+    /// The model's reply gave no answer for it, or gave words as its own
+    /// that are not in it. Asked again, it may.
     ReplyInvalid,
     /// The model cannot be used until whoever runs the engine has looked at
     /// its binding: a key turned down, say, or a certificate not trusted.
@@ -143,6 +146,29 @@ impl MatchTally {
             .iter()
             .fold(0, |sum, group| sum.saturating_add(group.statements))
     }
+}
+
+/// What asking for the words that answer a question came to, in numbers.
+/// `found`, `none` and the counts of `unread` add up to `statements`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExtractTally {
+    /// Different statements the question was asked of.
+    pub statements: u32,
+    /// Those that give an answer, in words of their own.
+    pub found: u32,
+    /// Those a model read and found no answer in.
+    pub none: u32,
+    /// Those with no reading, by why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<MatchUnreadCount>,
+    /// Of the readings, those the engine had from the same question asked
+    /// before. They cost nothing.
+    pub reused: u32,
+    /// Model calls made.
+    pub calls: u32,
+    /// Tokens the provider counted for those calls.
+    pub input_tokens: u64,
+    pub output_tokens: u64,
 }
 
 /// Each statement's answer, in the order they were named, and the sums.
