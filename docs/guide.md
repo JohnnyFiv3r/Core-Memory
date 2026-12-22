@@ -1679,7 +1679,10 @@ Things to know:
   (a tool call no model has described), `over_budget`, `model_unavailable`,
   `model_refused`, `reply_invalid` or `model_misconfigured`. If not one
   could be read the query is refused, because no rows would say that
-  nothing matches.
+  nothing matches. The refusal names what went wrong with the calls:
+  `endpoint_untrusted`, for one, is a certificate the engine was not told
+  to trust (`[models] ca_file`), and `binding_rejected` a key or a model
+  the provider turned down.
 - **An answer is paid for once.** The same question, word for word, of the
   same statement is answered from what was said before (`reused`), until
   the model or the binding's settings change. So `OFFSET` reads on, and a

@@ -1092,6 +1092,20 @@ fn a_model_that_does_not_answer_is_not_asked_on_and_on() {
         2
     );
     assert_eq!(w.count("SELECT count(*) FROM core_memory.match_reads"), 0);
+    // A fault of the setup says which, for whoever mends it: here nothing
+    // was sent, and no key was turned down.
+    let untrusted = FnTransport(|_: &ModelRequest| {
+        Err(TransportError::Untrusted {
+            message: "UnknownIssuer".into(),
+        })
+    });
+    let refusal = refused(&mut w, Some(&untrusted), &sql);
+    assert_eq!(refusal.code(), "match_misconfigured");
+    assert!(refusal.is_standing());
+    assert!(
+        refusal.to_string().contains("(endpoint_untrusted)"),
+        "{refusal}"
+    );
 
     // With some read, the rest are counted, and the rows are those a model
     // said yes of.

@@ -727,8 +727,11 @@ pub(crate) fn too_many(statements: u64, most: u32) -> SelectRefusal {
 }
 
 /// The refusal of an answer that would rest on no reading at all: where
-/// not one statement could be read, no rows would look like a no.
-pub(crate) fn nothing_read(tally: &MatchTally) -> Option<SelectRefusal> {
+/// not one statement could be read, no rows would look like a no. It names
+/// the codes of what went wrong with the calls: a model that is out of
+/// reach, a key turned down and a certificate not trusted are mended in
+/// different places.
+pub(crate) fn nothing_read(tally: &MatchTally, problems: &[&str]) -> Option<SelectRefusal> {
     if tally.statements == 0 || tally.unread_in_all() < tally.statements {
         return None;
     }
@@ -773,14 +776,19 @@ pub(crate) fn nothing_read(tally: &MatchTally) -> Option<SelectRefusal> {
         ),
         MatchUnread::ModelMisconfigured => (
             "match_misconfigured",
-            "the provider turned the engine down. Whoever runs the engine has to look at the \
-             matcher's binding",
+            "the matcher's model cannot be used until whoever runs the engine has looked at its \
+             binding",
         ),
+    };
+    let codes = if problems.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", problems.join(", "))
     };
     Some(made(
         code,
         format!(
-            "a question was asked of {} statements and none was read: {message}",
+            "a question was asked of {} statements and none was read: {message}{codes}",
             tally.statements
         ),
     ))
@@ -1106,9 +1114,9 @@ mod tests {
     /// statement read, the rows are given and the rest counted.
     #[test]
     fn an_answer_that_rests_on_no_reading_is_refused_for_what_stopped_it() {
-        assert_eq!(nothing_read(&tally(&[], 0)), None);
+        assert_eq!(nothing_read(&tally(&[], 0), &[]), None);
         assert_eq!(
-            nothing_read(&tally(&[(MatchUnread::ModelUnavailable, 9)], 1)),
+            nothing_read(&tally(&[(MatchUnread::ModelUnavailable, 9)], 1), &[]),
             None
         );
         for (why, code, standing, passing) in [
@@ -1135,7 +1143,7 @@ mod tests {
                 false,
             ),
         ] {
-            let refusal = nothing_read(&tally(&[(why, 3)], 0)).unwrap();
+            let refusal = nothing_read(&tally(&[(why, 3)], 0), &[]).unwrap();
             assert_eq!(refusal.code(), code);
             assert_eq!(
                 (refusal.is_standing(), refusal.is_passing()),
@@ -1152,7 +1160,17 @@ mod tests {
             ],
             0,
         );
-        assert_eq!(nothing_read(&mixed).unwrap().code(), "match_over_budget");
+        assert_eq!(
+            nothing_read(&mixed, &[]).unwrap().code(),
+            "match_over_budget"
+        );
+        // The operator is told which of several faults it was.
+        let untrusted = tally(&[(MatchUnread::ModelMisconfigured, 3)], 0);
+        let refusal = nothing_read(&untrusted, &["endpoint_untrusted"]).unwrap();
+        assert!(
+            refusal.to_string().contains("(endpoint_untrusted)"),
+            "{refusal}"
+        );
     }
 
     #[test]

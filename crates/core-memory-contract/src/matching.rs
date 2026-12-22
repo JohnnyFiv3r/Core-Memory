@@ -77,8 +77,8 @@ pub enum MatchUnread {
     ModelRefused,
     /// The model's reply gave no answer for it. Asked again, it may.
     ReplyInvalid,
-    /// The provider turned the engine down: whoever runs the engine has to
-    /// look at the model's binding.
+    /// The model cannot be used until whoever runs the engine has looked at
+    /// its binding: a key turned down, say, or a certificate not trusted.
     ModelMisconfigured,
 }
 

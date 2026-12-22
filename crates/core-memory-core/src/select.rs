@@ -315,6 +315,7 @@ impl Engine {
                 .filter(|statement| statement.answer.is_some())
                 .count();
             let mut made = MatchTally::default();
+            let mut went_wrong = Vec::new();
             if !statements.is_empty() {
                 let asking = MatchQuery {
                     question: asked.question.clone(),
@@ -323,8 +324,9 @@ impl Engine {
                 };
                 let read = self.match_statements(store, matcher, &asking)?;
                 made = read.answer.tally;
-                for problem in read.problems {
-                    if !problems.contains(&problem) {
+                went_wrong = read.problems;
+                for problem in &went_wrong {
+                    if !problems.contains(problem) {
                         problems.push(problem);
                     }
                 }
@@ -349,7 +351,7 @@ impl Engine {
                 output_tokens: made.output_tokens,
                 ..counted(&answers)
             };
-            if let Some(refusal) = nothing_read(&tally) {
+            if let Some(refusal) = nothing_read(&tally, &went_wrong) {
                 return Err(refusal.into());
             }
             matched.push(answers);
@@ -553,7 +555,9 @@ fn asked_of(tally: &MatchTally) -> String {
             MatchUnread::ModelUnavailable => "the model did not answer, ask again",
             MatchUnread::ModelRefused => "the model would not read them",
             MatchUnread::ReplyInvalid => "the model left them out, ask again",
-            MatchUnread::ModelMisconfigured => "the model's provider turned the engine down",
+            MatchUnread::ModelMisconfigured => {
+                "the model cannot be used until its binding is mended"
+            }
         };
         let _ = write!(out, ", {} not read ({why})", group.statements);
     }

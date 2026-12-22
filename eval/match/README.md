@@ -31,3 +31,29 @@ It prints, for each question, how many of its statements were found, which
 were missed, which were wrong, and the calls and tokens the provider
 counted. The store keeps every answer, so a second run costs nothing and
 says the same. To ask again, use a new database.
+
+## What a run came to
+
+One run, December 2026, with a small hosted model at $0.20 for a million
+tokens in and $1.25 for a million out:
+
+| Question | Found | Wrong | Unsure |
+|---|---|---|---|
+| `checkout-problem` | 1 of 2 | 0 | 1 |
+| `money-out` | 6 of 6 | 3 | 1 |
+| `rules` | 3 of 3 | 3 | 1 |
+| `assumption-wrong` | 1 of 3 | 1 | 1 |
+| `asks` | 12 of 12 | 1 | 0 |
+| `no-shows` | 5 of 5 | 1 | 1 |
+| `authority` | 2 of 2 | 0 | 0 |
+| `machine-broken` | 1 of 1 | 0 | 2 |
+| `nothing` | none to find | 0 | 0 |
+| in all | 31 of 34 | 9 | 7 |
+
+72 calls, 96,551 tokens in and 13,327 out: 3.6 cents, or 0.4 cents for a
+question of 152 statements. Each question took about four seconds.
+
+Read it as a filter that finds most of what it is asked for and lets some
+through that it should not. It did worst at `assumption-wrong`, the
+question that asks for the most judgment. The expected answers were not
+changed after the run.
