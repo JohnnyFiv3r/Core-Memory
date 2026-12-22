@@ -968,7 +968,7 @@ impl MatchingModel {
             .map(|s| {
                 let yes = s["text"].as_str().unwrap().contains("because");
                 // Each kind of question reads its own part of the answer.
-                json!({"id": s["id"], "answer": if yes { "yes" } else { "no" }, "gives": yes,
+                json!({"id": s["id"], "answer": if yes { "yes" } else { "no" }, "tells": yes,
                        "words": if yes { json!("every order came late") } else { Value::Null }})
             })
             .collect();

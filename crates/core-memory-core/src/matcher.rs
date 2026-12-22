@@ -88,13 +88,13 @@ const EXTRACT_PROMPT: &str = r#"You read statements kept by a memory system for 
 
 The question is given under "question". It is asked of every statement on its own. If it is not worded as a question, as in "the price", ask what the statement says that is.
 
-First give "wanted": in a few words, what an answer has to be, such as "a person's name", "an amount of money", "the reason it was stopped". Every answer you then give has to be one.
+First give "answer_kind": in a few words, what an answer has to be, such as "a person's name", "an amount of money", "the reason it was stopped". Every answer you then give has to be one.
 
 Then give for each statement, in the order they are given:
-- "gives": true if someone who reads this statement and nothing else could answer the question from it, and false if not.
-- "words": null where "gives" is false. Where it is true, the answer itself, copied from the statement's text.
+- "tells": true if someone who reads this statement and nothing else could answer the question from it, and false if not.
+- "words": null where "tells" is false. Where it is true, the answer itself, copied from the statement's text.
 
-"gives" is false where a statement:
+"tells" is false where a statement:
 - has the kind of thing that is wanted, and says something else of it. A day on which something else happens is not the day that was asked for.
 - points to the answer and does not name it: "he", "it", "there", "the second one".
 - asks for the answer, or speaks of the same matter and leaves the answer out.
@@ -113,7 +113,7 @@ For example:
 
 Reply with JSON only, with exactly one answer for each statement, under its "id":
 
-{"wanted": "<what an answer has to be>", "answers": [{"id": "S1", "gives": true, "words": "<copied from S1>"}, {"id": "S2", "gives": false, "words": null}]}"#;
+{"answer_kind": "<what an answer has to be>", "answers": [{"id": "S1", "tells": true, "words": "<copied from S1>"}, {"id": "S2", "tells": false, "words": null}]}"#;
 
 /// Settings for matching, from the `[matcher]` config section.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -429,19 +429,23 @@ fn reply_schema(asks: Asks) -> Value {
         }
         Asks::Words => {
             let answer = object(
-                &["gives", "id", "words"],
+                &["id", "tells", "words"],
                 json!({
                     "id": {"type": "string"},
-                    "gives": {"type": "boolean"},
+                    "tells": {"type": "boolean"},
                     "words": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                 }),
             );
-            // What is wanted is for the model to have said before it reads
-            // on. It holds the question, so it is neither kept nor logged.
+            // A provider may have the fields written in the order of the
+            // schema, and a schema is sent with its names in alphabetical
+            // order. So they are named for that to be the order in which
+            // the instructions ask for them: what an answer has to be
+            // before the answers, and whether before which words. The
+            // first repeats the question, and is neither kept nor logged.
             object(
-                &["answers", "wanted"],
+                &["answer_kind", "answers"],
                 json!({
-                    "wanted": {"type": "string"},
+                    "answer_kind": {"type": "string"},
                     "answers": {"type": "array", "items": answer},
                 }),
             )
@@ -489,7 +493,7 @@ fn read_reply(asks: Asks, reply: &str, shown: &[ShownBead]) -> Reading {
                 .and_then(MatchReply::from_name)
                 .map(Answered::Said),
             Asks::Words => match (
-                item.get("gives").and_then(Value::as_bool),
+                item.get("tells").and_then(Value::as_bool),
                 item.get("words").and_then(Value::as_str).map(str::trim),
                 &shown[place].content,
             ) {
@@ -1269,7 +1273,7 @@ mod tests {
             )
         };
         let first = |words: Value| {
-            let read = read(json!([{"id": "S1", "gives": true, "words": words}]));
+            let read = read(json!([{"id": "S1", "tells": true, "words": words}]));
             assert_eq!(read.answers[1], None);
             (read.answers[0], read.misquoted)
         };
@@ -1290,10 +1294,10 @@ mod tests {
         // Whether it answers is what the model says of that, and not what
         // it writes beside it.
         for none in [
-            json!({"id": "S1", "gives": false, "words": null}),
-            json!({"id": "S1", "gives": false}),
-            json!({"id": "S1", "gives": false, "words": "Müller"}),
-            json!({"id": "S1", "gives": false, "words": "Muller"}),
+            json!({"id": "S1", "tells": false, "words": null}),
+            json!({"id": "S1", "tells": false}),
+            json!({"id": "S1", "tells": false, "words": "Müller"}),
+            json!({"id": "S1", "tells": false, "words": "Muller"}),
         ] {
             let read = read(json!([none]));
             assert_eq!(read.answers[0], Some(Answered::NoWords));
@@ -1315,9 +1319,9 @@ mod tests {
         }
         assert_eq!(
             read(json!([
-                {"id": "S1", "gives": true, "words": "Müller"},
-                {"id": "S1", "gives": true, "words": "Weber"},
-                {"id": "S2", "words": "Weber"}, {"id": "S3", "gives": true, "words": "Weber"}
+                {"id": "S1", "tells": true, "words": "Müller"},
+                {"id": "S1", "tells": true, "words": "Weber"},
+                {"id": "S2", "words": "Weber"}, {"id": "S3", "tells": true, "words": "Weber"}
             ])),
             Reading {
                 answers: vec![None, None],
@@ -1342,7 +1346,7 @@ mod tests {
         // Every field a schema names is asked for in the instructions.
         for (request, fields) in [
             (&says, ["answers", "id", "answer"].as_slice()),
-            (&quotes, &["wanted", "answers", "id", "gives", "words"]),
+            (&quotes, &["answer_kind", "answers", "id", "tells", "words"]),
         ] {
             let schema = &request.response_schema;
             let answer = &schema["properties"]["answers"]["items"];
@@ -1357,6 +1361,18 @@ mod tests {
                 assert!(named.contains(&&field.to_string()), "{field}");
                 assert!(request.system.contains(&format!("\"{field}\"")), "{field}");
             }
+        }
+        // As it is sent, the schema gives the fields in the order that the
+        // instructions show them in, which is the order a provider may hold
+        // a reply to.
+        let sent = quotes.response_schema["properties"].to_string();
+        let shown = quotes.system.rsplit("\n\n").next().unwrap();
+        for text in [sent.as_str(), shown] {
+            let places: Vec<usize> = ["answer_kind", "answers", "id", "tells", "words"]
+                .iter()
+                .map(|field| text.find(&format!("\"{field}\":")).unwrap())
+                .collect();
+            assert!(places.is_sorted(), "{places:?} in {text}");
         }
     }
 

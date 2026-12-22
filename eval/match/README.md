@@ -124,6 +124,12 @@ it gave words of 34 statements that hold no answer on `person`, `deadline`,
 after a no instead of null, it gave them of 11, and missed 7 answers of 18
 where it had missed 3. Those were one run each.
 
+After these runs two fields of the reply were renamed, so that a provider
+that writes fields in the order of the schema writes them in the order
+asked for. On those four questions the renamed reply gave 9 right, 4 with
+more, 5 missed and 12 words where there is no answer. The run in the table
+gave 11, 4, 3 and 12. The other fourteen were not asked again.
+
 Use it where the question names one plain thing: an amount, a name, a day,
 how long. It is still weak where an answer is a clause (`cause`, `reason`)
 or a place (`where`), so read those beside the statement. The expected
