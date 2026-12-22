@@ -54,6 +54,14 @@ after it: what a judge said replaced a match follows it, the version a
 source replaced a match with stands in for it, and arrows are followed,
 whichever source sent them.
 
+A recall's answer is sent as JSON, for a program, or as text, for a model
+or a person. Both are written from the whole answer by the core
+(`answer.rs`), and a request may cap either at a number of characters.
+Whole beads are then left out, never part of one, and the answer counts
+them. Without a cap JSON is whole and text takes at most 20,000. Text says
+nothing the answer does not, and no line of a statement's text can pass for
+a line the engine wrote.
+
 PostgreSQL is the only store and the system of record. The engine owns the
 `core_memory` schema. A host such as memoriesQL runs the engine against its
 own database, governs it through SQL functions, and reads its tables.

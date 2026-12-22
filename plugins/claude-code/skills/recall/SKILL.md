@@ -13,7 +13,7 @@ be found there: only what was said about them.
 ## Looking something up
 
 ```bash
-core-memory recall --scope "${CORE_MEMORY_SCOPE:-claude-code}" -- nightly export page size
+core-memory recall --text --scope "${CORE_MEMORY_SCOPE:-claude-code}" -- nightly export page size
 ```
 
 The query is plain words. A statement that holds any of them matches, and
@@ -32,23 +32,35 @@ rather than a description of it.
 
 ## Reading the answer
 
-The answer is one JSON object. `found` is `matched` or `no_match`. Each
-entry of `beads` is one statement:
+The first line says how many statements matched and which match is best.
+The statements follow, oldest first, each with a line of its own and then
+what was said, word for word, set in by two spaces:
 
-- `chunks[].text` is what was said, verbatim. A long statement is several
-  chunks, in `ordinal` order.
-- `event.actor.role` says who said it: `user` or `assistant`.
-- `time_at` is when it was said.
-- `current: false` with `ended_with` means a judge model read a later
-  statement as replacing (`repl`) or withdrawing (`withdraws`) this one.
-  `ended_by` is that later statement, and the answer holds both.
-- `current: false` with `revised: true` means the statement was edited or
-  sent again. That is a fact, not a reading: go by the later version.
-- `disputed: true` means a judge read another current statement as
-  contradicting it. Say so rather than choosing one of the two.
-- `via` says whether the statement matched the query, follows a match as
-  what replaced it (`successor`), or was reached along a relationship, and
-  `arrows` lists those relationships.
+- `[3]*` is the statement's number, with `*` if it matched the query. The
+  others follow a match or are related to one.
+- `user` or `assistant` says who said it.
+- `read as replaced by [5]` or `read as withdrawn by [5]`: a judge model
+  read the later statement as ending this one. Read both.
+- `its source replaced it with [5]`: the statement was edited or sent
+  again. That is a fact, not a reading: go by the later version.
+- `disputed`: a judge read another current statement as contradicting it.
+  Say so rather than choosing one of the two.
+- `may be replaced by [5], not checked yet`: a first reading that has not
+  been confirmed.
+
+The lines at the end say how the judge related the statements to each
+other.
+
+The answer is kept to 20,000 characters, which is what you are shown whole.
+When statements were left out, the second line counts them. Narrow the
+words first; `--limit` does not help, because the matches already fill the
+answer.
+
+If the command does not know `--text`, it is older than this skill. Leave
+`--text` out and add `--limit 4`: the answer is then JSON, with the
+statements under `beads`, what was said in `chunks[].text`, and `ended_by`
+naming the later statement where one was replaced. Tell the user that
+`core-memory` can be upgraded.
 
 ## What a relationship is worth
 

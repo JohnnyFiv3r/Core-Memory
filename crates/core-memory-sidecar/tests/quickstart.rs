@@ -198,6 +198,33 @@ fn recall_prints_the_text_that_holds_the_words() {
     );
     assert_eq!(q.ok(&["recall", "zeppelin"])[0]["found"], "no_match");
 
+    // As text, the same statement with who said it and when, for a reader.
+    let read = |args: &[&str]| {
+        let output = q.run(args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let text = read(&["recall", "--text", "Northwind", "renewal"]);
+    assert!(
+        text.starts_with("1 match, each word for word.\n\n[1]* 20"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(
+            "\n  {\"Amount\":48000,\"Id\":\"006Ak000002XyZa\",\"Name\":\"Northwind renewal\",\
+             \"StageName\":\"Closed Won\"}\n"
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        read(&["recall", "--text", "zeppelin"]),
+        "Nothing in memory matches the query.\n"
+    );
+    // A cap holds for JSON as well, and one too small to be of use is
+    // refused.
+    let capped = &q.ok(&["recall", "Northwind", "--max-chars", "1000"])[0];
+    assert!(capped.to_string().chars().count() <= 1_000, "{capped}");
+
     // A question in plain language finds the text that holds any of its
     // words, the chunk that holds the most of them first. Asked for all
     // of them, nothing holds them together.
@@ -328,6 +355,10 @@ fn recall_prints_the_text_that_holds_the_words() {
         ),
         (&["recall", "Northwind", "--limit", "0"], "limit must be"),
         (&["recall", "Northwind", "--follow", "3"], "follow must be"),
+        (
+            &["recall", "Northwind", "--max-chars", "999"],
+            "max_chars must be",
+        ),
     ] {
         let refused = q.run(args);
         assert_eq!(refused.status.code(), Some(1), "{args:?}");

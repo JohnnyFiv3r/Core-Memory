@@ -166,6 +166,7 @@ fn request(query: &str) -> RecallRequest {
         search: None,
         sources: None,
         except_sources: None,
+        max_chars: None,
     }
 }
 

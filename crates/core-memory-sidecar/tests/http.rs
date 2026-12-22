@@ -697,6 +697,102 @@ fn a_token_recalls_only_from_the_scopes_it_may_recall_from() {
 }
 
 #[test]
+fn a_recall_is_sent_as_text_or_kept_to_a_length_when_the_request_asks() {
+    let s = Server::new();
+    for i in 1..=6 {
+        let text = format!(
+            "Launch note {i}. {}",
+            "It says more of the same. ".repeat(20)
+        );
+        assert_eq!(
+            s.post(WRITER, event(&i.to_string(), &text)).status,
+            StatusCode::OK
+        );
+    }
+    let recall = |accept: Option<&str>, body: Value| {
+        let mut request = request("POST", "/v1/recall", Some(READER), Some(body));
+        if let Some(accept) = accept {
+            request
+                .headers_mut()
+                .insert(header::ACCEPT, accept.parse().unwrap());
+        }
+        s.send(request)
+    };
+
+    // JSON unless text is asked for before it, and as it was before there
+    // was a choice: whole, and saying nothing of what was left out.
+    let query = json!({"query": "launch"});
+    let whole = recall(None, query.clone());
+    assert_eq!(whole.body["beads"].as_array().unwrap().len(), 6);
+    assert_eq!(whole.body.get("left_out"), None);
+    for accept in [
+        "*/*",
+        "application/json",
+        "application/json, text/plain, */*",
+        "image/png",
+    ] {
+        let reply = recall(Some(accept), query.clone());
+        assert_eq!(reply.headers[header::CONTENT_TYPE], "application/json");
+        assert_eq!(reply.body, whole.body, "{accept}");
+    }
+
+    for accept in ["text/plain", "Text/Plain; charset=utf-8, */*;q=0.1"] {
+        let reply = recall(Some(accept), query.clone());
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(
+            reply.headers[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        let text = reply.body.as_str().unwrap();
+        assert!(
+            text.starts_with("6 matches, each word for word, oldest first. Best match first: "),
+            "{text}"
+        );
+        assert!(text.ends_with(".\n"), "{text}");
+        for i in 1..=6 {
+            assert_eq!(text.matches(&format!("  Launch note {i}. ")).count(), 1);
+        }
+    }
+
+    // A cap counts what is sent, in either form.
+    let capped = json!({"query": "launch", "max_chars": 2500});
+    let reply = recall(None, capped.clone());
+    let kept = reply.body["beads"].as_array().unwrap().len();
+    assert!(reply.body.to_string().chars().count() <= 2_500);
+    assert!((1..6).contains(&kept), "{kept}");
+    assert_eq!(
+        reply.body["left_out"],
+        json!({"matches": 6 - kept, "linked": 0})
+    );
+    let reply = recall(Some("text/plain"), capped);
+    let text = reply.body.as_str().unwrap();
+    assert!(text.trim_end().chars().count() <= 2_500);
+    let shown = text.matches("  Launch note ").count();
+    assert!(
+        kept < shown && shown < 6,
+        "text holds more in the same room: {shown}, {kept}"
+    );
+    assert!(
+        text.contains(&format!("Left out for want of room: {} match", 6 - shown)),
+        "{text}"
+    );
+
+    // What is refused is refused in JSON, whatever was asked for.
+    for max_chars in [0, 999, 1_000_001] {
+        assert_eq!(
+            recall(
+                Some("text/plain"),
+                json!({"query": "launch", "max_chars": max_chars})
+            )
+            .outcome(),
+            (StatusCode::BAD_REQUEST, "bad_max_chars")
+        );
+    }
+    let nothing = recall(Some("text/plain"), json!({"query": "zeppelin"}));
+    assert_eq!(nothing.body, "Nothing in memory matches the query.\n");
+}
+
+#[test]
 fn a_store_that_is_gone_makes_the_server_busy_and_not_ready() {
     let mut s = Server::new();
     let ready = s.get("/v1/ready", None);

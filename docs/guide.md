@@ -121,7 +121,7 @@ back unless it is given `recall`.
 | `POST /v1/events` | Admit one SourceEvent. The body is the typed outcome. An accepted event is committed before the answer is sent. |
 | `POST /v1/events/batch` | `{"events": [...]}`. One outcome per event, in order. Read each one. |
 | `GET /v1/checkpoints?scope=&key=` | A reader's stored position. |
-| `POST /v1/recall` | `{"query": "..."}`. The stored text that holds the words, with what a judge said of it. See [Recalling](#recalling). |
+| `POST /v1/recall` | `{"query": "..."}`. The stored text that holds the words, with what a judge said of it. JSON, or plain text with `Accept: text/plain`. See [Recalling](#recalling). |
 | `POST /v1/search` | `{"query": "...", "depth": 500}`. The beads that match, as IDs, up to 2000 deep. See [Searching for IDs](#searching-for-ids). |
 | `GET /v1/ready` | 503 with the kind of problem: `store_unavailable`, `store_refused` (the database will not let the engine in as it is configured) or `schema_mismatch`. |
 | `GET /v1/health` | 200 while the process is up. |
@@ -1322,10 +1322,80 @@ bead's event key, and what a judge said of it:
 
 At most 50 matches (10 unless asked), 100 beads reached along arrows and
 1 MiB of text come in one answer; a bead past the text limit comes without
-its text, marked `text_omitted`.
+its text, marked `text_omitted`. An agent often needs far less: see
+[For an agent to read](#for-an-agent-to-read).
 
 Recall reads paused and revoked scopes too: they stop capture, not reading.
 Erasing a message removes it from recall in the same transaction.
+
+### For an agent to read
+
+```bash
+core-memory recall --text why did the vouchers slip
+```
+
+JSON is for a program. With `--text` the same answer comes as plain text,
+for a model or a person to read:
+
+```text
+2 matches (*) and 1 related statement, each word for word, oldest first. Best match first: [2], [1].
+
+[1]* 2026-05-11 09:39Z user Maya; read as replaced by [2]
+  The gift vouchers have to be on sale by 14 June.
+
+[2]* 2026-05-15 09:33Z user Maya
+  The vouchers slip to the 17th. The printer can't deliver the cards before then.
+
+[3] 2026-05-15 09:36Z assistant Kit; type goal
+  Moved the launch date.
+
+Relationships, as a judge model read them when the later of the two was stored (a reading, not a fact):
+[2] causes [3]
+```
+
+- Statements come oldest first and are numbered. `*` marks a match, and
+  the first line says which match ranks best. The others follow a match or
+  were reached along arrows.
+- A statement's own line says when it was said, by whom, its type where a
+  reader gave one, and its scope where the answer holds more than one. It
+  also says how the statement stands: `read as replaced by [2]` is a
+  judge's reading, `its source replaced it with [2]` is what the source
+  said, `disputed` means a judge read another current statement as
+  contradicting it, and `may be replaced by [4], not checked yet` waits for
+  its check.
+- The text is as it was stored, set in by two spaces. Nothing the engine
+  writes is set in, so a statement that quotes an answer, or is written to
+  look like one, does not pass for one. A control character other than a
+  tab or a line break is spelled out, as in JSON, and blank space at the
+  end is not printed.
+- IDs, ranks and distances are left out. Ask for JSON to get them.
+
+**Length.** The tool that runs a command for an agent often keeps back an
+output past some length and shows the agent only its start. So text takes
+at most 20,000 characters unless `--max-chars` says otherwise, from 1,000
+to 1,000,000. The answer is cut at whole statements and never inside one:
+room goes to the matches in their order and then to what they lead to, and
+one that does not fit is passed over for those after it that do. The
+second line then says how many were left out:
+
+```text
+Left out for want of room: 3 matches and 5 related statements. Use words that narrow the search, or raise max_chars.
+```
+
+`--max-chars` caps JSON as well, which is whole without it. What was left
+out is counted there under `left_out`, as `matches` and `linked`.
+
+Over HTTP the cap is `max_chars` in the request, and text is sent to a
+caller whose `Accept` header names `text/plain` before it names JSON or
+`*/*`:
+
+```bash
+curl -s localhost:7600/v1/recall -H "Authorization: Bearer $TOKEN" \
+    -H "Accept: text/plain" -d '{"query": "vouchers", "max_chars": 8000}'
+```
+
+A program in Rust calls `Engine::recall`, which gives the answer whole,
+then `AnswerForm::fit` and `AnswerForm::write`.
 
 ### What a judge's arrow is worth
 
