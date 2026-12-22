@@ -15,14 +15,15 @@ use core_memory_contract::{
     ChunkId, ChunkReadRecord, ChunkRecord, ChunkerRef, CompressorRef, Direction, EdgeRecord,
     ErasureRecord, EventDetails, EventId, EventKey, EventRecord, IdKey, NameLinkRecord,
     PairColumns, ProfileRef, ReadDecision, ReadSpan, ReaderRef, RecallAnswer, RevisionRecord,
-    SearchAnswer, Sha256Digest, TimeBasis, Timestamp, ToolCallDetails, ToolOutcomeRecord,
-    ToolStatus, Verdict, VerdictNote, VerdictRecord,
+    SearchAnswer, SelectAnswer, Sha256Digest, TimeBasis, Timestamp, ToolCallDetails,
+    ToolOutcomeRecord, ToolStatus, Verdict, VerdictNote, VerdictRecord,
 };
 
 use crate::engine::ScopeGrants;
 use crate::error::StoreError;
 use crate::model::{BudgetConfig, Usage};
 use crate::recall::{RecallQuery, SearchQuery, Sources};
+use crate::select::{SelectError, SelectQuery};
 
 /// Whether a scope takes new events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1409,6 +1410,21 @@ pub trait Store {
     /// no arrow is followed and no text is read. One read, on one
     /// snapshot. It writes nothing.
     fn search(&mut self, query: &SearchQuery) -> Result<SearchAnswer, StoreError>;
+
+    /// Runs a caller's query over the statements and links of the scopes it
+    /// names, and over what each of its searches found: `found` holds an
+    /// answer for each search of the query, in order.
+    ///
+    /// It is one read-only statement, held to the time one search may take.
+    /// The rows are the first of what the query gives, at most 1,000 and no
+    /// more than fill `max_chars`, and `left_out` says what they are not.
+    /// A query the database cannot run, or not in that time, is refused
+    /// with what to change.
+    fn select(
+        &mut self,
+        query: &SelectQuery,
+        found: &[SearchAnswer],
+    ) -> Result<SelectAnswer, SelectError>;
 
     // ---- model calls ----
 

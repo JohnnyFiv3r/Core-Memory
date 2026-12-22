@@ -585,7 +585,7 @@ fn spell(out: &mut String, c: char) {
 }
 
 /// A name a source gave, on one line whatever it holds.
-fn on_one_line(name: &str) -> String {
+pub(crate) fn on_one_line(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
         if acts(c) {
@@ -629,7 +629,7 @@ fn set_in(out: &mut String, text: &str) {
     }
 }
 
-fn many(n: usize, one: &str, more: &str) -> String {
+pub(crate) fn many(n: usize, one: &str, more: &str) -> String {
     if n == 1 {
         format!("1 {one}")
     } else {

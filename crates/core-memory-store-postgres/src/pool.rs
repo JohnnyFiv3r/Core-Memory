@@ -9,7 +9,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use core_memory_contract::{
-    Checkpoint, ChunkId, EventId, RecallAnswer, SearchAnswer, Sha256Digest, Timestamp,
+    Checkpoint, ChunkId, EventId, RecallAnswer, SearchAnswer, SelectAnswer, Sha256Digest, Timestamp,
 };
 use core_memory_core::store::{
     AdmissionCommit, AdmissionWrite, CallFinish, CallFinished, Change, CheckpointAdvance,
@@ -18,7 +18,9 @@ use core_memory_core::store::{
     MeaningReady, NominationClaim, NominationClaimed, NominationRecord, Permit, PermitRequest,
     PinKind, PinResult, Purpose, ReadBatch, ScopeInfo, Store, StoredEvent, WorkCounts, WorkUpdate,
 };
-use core_memory_core::{RecallQuery, ScopeGrants, SearchQuery, Sources, StoreError};
+use core_memory_core::{
+    RecallQuery, ScopeGrants, SearchQuery, SelectError, SelectQuery, Sources, StoreError,
+};
 
 use crate::connect::{ConnectConfig, Connector};
 use crate::store::PostgresStore;
@@ -183,6 +185,14 @@ impl Store for PoolStore<'_> {
 
     fn search(&mut self, query: &SearchQuery) -> Result<SearchAnswer, StoreError> {
         self.checkout()?.search(query)
+    }
+
+    fn select(
+        &mut self,
+        query: &SelectQuery,
+        found: &[SearchAnswer],
+    ) -> Result<SelectAnswer, SelectError> {
+        self.checkout()?.select(query, found)
     }
 
     fn claim_reads(

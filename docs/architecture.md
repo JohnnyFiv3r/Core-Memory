@@ -2713,9 +2713,76 @@ The engine's role reads every row and applies the scopes itself, so its
 search uses the index; a reader's own query would read every chunk it may
 read.
 
+### A query of the caller's own
+
+`core-memory select` and `POST /v1/select` run one `SELECT` that the caller
+wrote. Agents write SQL well and ask for it: a list, a count, a span of
+time or a walk along links is one query, where it takes many recalls or
+cannot be asked by one at all. The search alone does not give them that. It
+answers with IDs for a caller that has a database login of its own, with
+grants and policies someone set up, and an agent has none.
+
+**The query is read and written again.** Running a stranger's SQL safely is
+usually left to the database: a role that may read three views and nothing
+else. That needs a second login on every install, a password for it, and
+views with the caller's scopes in them, and it still lets the query call
+any function the server has. So what the caller wrote is never sent.
+`core-memory-core::admit` parses it and writes a query of its own that says
+the same, from closed lists: names in quotation marks, the functions and
+types it knows with their schema before them, numbers as their digits, and
+every quoted value as a parameter. A part it does not know is refused. What
+runs holds nothing the module could not have written, whatever the parser
+made of the text and whatever PostgreSQL would have.
+
+- A name in `FROM` is one of three tables or a `WITH` of the query's own.
+  Each is written as a name with a space in it that only the query defines,
+  so no table of the store, and no catalog, can be named.
+- `s.f` is also `f(s)` to PostgreSQL, for any function that takes a row. A
+  name of the caller's that no table has is therefore written with a mark
+  before it, a control character, which no query may hold and no function's
+  name has. It is taken out of the answer and of what the database says.
+- The parser's structures are taken apart field by field, so a clause a
+  later version of it adds breaks the build and is not passed over.
+- A query is read on a stack of its own, and its length, its words, its
+  levels and its columns are bounded.
+
+The engine's own login runs it, inside the read-only transaction every read
+has, under the time one search may take. No migration and no grant is
+needed, and a host's roles are not touched.
+
+**The tables are views over what recall reads.** `statements` has the
+messages and tool calls of the scopes the caller may recall from, with what
+the source declared (who, when, where), the type a reader gave and what
+became of each, by recall's rules: a judge's arrow or a source's later
+version, and disputes that are still open. What ended a statement in a
+scope the caller may not read is not named: the statement is `ended`, and
+no more is said. `links` has the judge's arrows from both ends, in the
+directory's words, with no group in it: the members of a group are linked
+to each other, since a group holds nothing to read. They are defined in the
+query and not in the schema, so they may gain a column without a migration.
+An arrow that waits for its check is in neither. Recall gives it marked as
+proposed, and a table has nowhere to say so that a query would not skip.
+
+**A search is a table, made first.** `memory_search('words')` is taken out
+of the query, made as `/v1/search` makes one, and handed back as rows. It
+could not run inside: the index cannot be used under the filter, and only
+the engine can ask an embedder for a vector, which it does with no
+transaction open. That is why its words are written in the query and are
+not a column's. What each search came to is in the answer, because a query
+over one that found nothing, or could not look, gives the same no rows.
+
+**What a refusal may say.** An agent mends a query from the message, so a
+refusal names the part at fault and what to write instead, and where the
+database refused it, passes on the database's words. They may hold what the
+caller wrote and never what is stored: a value the database could not read
+is taken out unless the caller wrote it, and text a source sent may not be
+cast to a number or a time at all, because PostgreSQL would write the first
+one that is neither into its own log. The refusal goes to its caller. The
+engine logs none of it, nor the query, nor a row.
+
 ### Standing alone
 
-Recall, search and the three views are the engine's own, under its own
+Recall, search, select and the views are the engine's own, under its own
 names, tokens and grants. They work the same whether the engine runs by
 itself, beside an application, or inside a host's database, and a host's
 needs are met by surfaces anyone running the engine can use. A search

@@ -242,6 +242,7 @@ fn requests_need_a_valid_token() {
         ("POST", "/v1/events/batch"),
         ("GET", "/v1/checkpoints?scope=acme&key=k"),
         ("POST", "/v1/recall"),
+        ("POST", "/v1/select"),
     ] {
         let reply = s.call(method, uri, None, Some(json!({"events": []})));
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{uri}");
@@ -793,6 +794,112 @@ fn a_recall_is_sent_as_text_or_kept_to_a_length_when_the_request_asks() {
 }
 
 #[test]
+fn a_callers_own_query_is_answered_on_a_recalls_terms() {
+    let s = Server::new();
+    for (i, said) in ["The launch is on Thursday.", "The hall is booked."]
+        .iter()
+        .enumerate()
+    {
+        let reply = s.post(WRITER, event(&i.to_string(), said));
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+    let select = |token: &str, accept: &str, body: Value| {
+        let mut request = request("POST", "/v1/select", Some(token), Some(body));
+        request
+            .headers_mut()
+            .insert(header::ACCEPT, accept.parse().unwrap());
+        s.send(request)
+    };
+    let sql = "SELECT s.status, s.text FROM memory_search('launch') AS m
+                 JOIN statements AS s USING (statement_id)";
+    let reply = select(READER, "*/*", json!({"sql": sql}));
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply.body,
+        json!({
+            "columns": ["status", "text"],
+            "rows": [["current", "The launch is on Thursday."]],
+            "searches": [{
+                "found": "matched", "hits": 1, "matched": 1,
+                "meaning": "not_configured", "words": "used",
+            }],
+        })
+    );
+    let reply = select(READER, "text/plain", json!({"sql": sql}));
+    assert_eq!(
+        reply.headers[header::CONTENT_TYPE],
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(
+        reply.body,
+        "1 row. Each is [status, text].\n[\"current\",\"The launch is on Thursday.\"]\n"
+    );
+
+    // What is at fault is the query, and the answer says what to write. It
+    // is JSON whatever was asked for.
+    for (sql, code, says) in [
+        ("DELETE FROM statements", "not_admitted", "only a SELECT"),
+        (
+            "SELECT * FROM core_memory.events",
+            "unknown_table",
+            "three tables",
+        ),
+        (
+            "SELECT pg_read_file('x')",
+            "unknown_function",
+            "one of these",
+        ),
+        (
+            "SELECT txt FROM statements",
+            "sql_refused",
+            "\"txt\" does not exist",
+        ),
+    ] {
+        let reply = select(READER, "text/plain", json!({"sql": sql}));
+        assert_eq!(reply.outcome(), (StatusCode::BAD_REQUEST, code), "{sql}");
+        let said = reply.body["error"]["message"].as_str().unwrap();
+        assert!(said.contains(says), "{sql}: {said}");
+    }
+    for (token, body, outcome) in [
+        (
+            READER,
+            json!({"sql": "SELECT 1", "scopes": ["elsewhere"]}),
+            (StatusCode::FORBIDDEN, "scope_not_granted"),
+        ),
+        (
+            WRITER,
+            json!({"sql": "SELECT 1"}),
+            (StatusCode::FORBIDDEN, "recall_not_granted"),
+        ),
+        (
+            READER,
+            json!({"sql": "SELECT 1", "max_chars": 1}),
+            (StatusCode::BAD_REQUEST, "bad_max_chars"),
+        ),
+        (
+            READER,
+            json!({"sql": "SELECT 1", "params": []}),
+            (StatusCode::BAD_REQUEST, "malformed"),
+        ),
+    ] {
+        let reply = select(token, "*/*", body);
+        assert_eq!(reply.outcome(), outcome, "{}", reply.body);
+    }
+
+    // As deep as a query can be, on the stack a request's handler has.
+    let deep = format!("SELECT {}1{}", "(".repeat(5_000), ")".repeat(5_000));
+    assert_eq!(
+        select(READER, "*/*", json!({"sql": deep})).status,
+        StatusCode::BAD_REQUEST
+    );
+    let deep = format!("SELECT * FROM {}links{}", "(".repeat(45), ")".repeat(45));
+    assert_eq!(
+        select(READER, "*/*", json!({"sql": deep})).status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[test]
 fn a_store_that_is_gone_makes_the_server_busy_and_not_ready() {
     let mut s = Server::new();
     let ready = s.get("/v1/ready", None);
@@ -854,6 +961,17 @@ fn a_store_that_is_gone_makes_the_server_busy_and_not_ready() {
         (StatusCode::SERVICE_UNAVAILABLE, "store_unavailable")
     );
     assert_eq!(recall.headers[header::RETRY_AFTER], "2");
+    let select = s.call(
+        "POST",
+        "/v1/select",
+        Some(READER),
+        Some(json!({"sql": "SELECT count(*) FROM statements"})),
+    );
+    assert_eq!(
+        select.outcome(),
+        (StatusCode::SERVICE_UNAVAILABLE, "store_unavailable")
+    );
+    assert_eq!(select.headers[header::RETRY_AFTER], "2");
     // By now the engine has tried to connect again and been told there is
     // no such database. Callers are still asked to come back, and whoever
     // runs the engine is told that waiting will not help.
@@ -1061,6 +1179,7 @@ fn describes_itself() {
         "/v1/events/batch",
         "/v1/checkpoints",
         "/v1/recall",
+        "/v1/select",
         "/v1/ready",
     ] {
         assert!(doc.body["paths"][path].is_object(), "{path}");

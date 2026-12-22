@@ -212,7 +212,7 @@ fn has_control(text: &str) -> bool {
 }
 
 /// The words a request asks for, trimmed, or why they are refused.
-fn words(query: &str) -> Result<&str, RecallRefusal> {
+pub(crate) fn words(query: &str) -> Result<&str, RecallRefusal> {
     let query = query.trim();
     if query.is_empty() {
         return Err(RecallRefusal::EmptyQuery);
@@ -228,7 +228,10 @@ fn words(query: &str) -> Result<&str, RecallRefusal> {
 
 /// The scopes a request searches: those it names, if the caller may
 /// recall from each, or every scope the caller may recall from.
-fn scopes_of(named: &Option<Vec<String>>, may: &ScopeGrants) -> Result<ScopeGrants, RecallRefusal> {
+pub(crate) fn scopes_of(
+    named: &Option<Vec<String>>,
+    may: &ScopeGrants,
+) -> Result<ScopeGrants, RecallRefusal> {
     match named {
         None => match may {
             ScopeGrants::Only(none) if none.is_empty() => Err(RecallRefusal::NothingGranted),
@@ -287,7 +290,7 @@ fn sources_of(
 
 /// The ways a request asks to be searched, and the search by meaning it
 /// has until an engine with an embedder says otherwise.
-fn ways(search: Option<RecallSearch>) -> (Search, MeaningLeg) {
+pub(crate) fn ways(search: Option<RecallSearch>) -> (Search, MeaningLeg) {
     let search = match search {
         None => Search::Both,
         Some(RecallSearch::Words) => Search::Words,

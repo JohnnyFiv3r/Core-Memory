@@ -29,12 +29,12 @@ use axum::routing::{get, post};
 use core_memory_contract::schema::Contract;
 use core_memory_contract::{
     AdmissionOutcome, BusyCause, FieldError, RecallRequest, RefusalReason, SearchRequest,
-    Sha256Digest, SourceEvent,
+    SelectRequest, Sha256Digest, SourceEvent,
 };
 use core_memory_core::store::Store;
 use core_memory_core::{
-    AnswerForm, EmbedTransport, Engine, EngineError, RecallQuery, RecallRefusal, ScopeGrants,
-    SearchQuery, StoreError,
+    AnswerForm, EmbedTransport, Engine, EngineError, RecallQuery, ScopeGrants, SearchQuery,
+    SelectError, SelectQuery, SelectRefusal, StoreError,
 };
 use core_memory_store_postgres::{CheckoutError, PostgresPool, SCHEMA_VERSION};
 use schemars::JsonSchema;
@@ -320,6 +320,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/checkpoints", get(get_checkpoint))
         .route("/v1/recall", post(post_recall))
         .route("/v1/search", post(post_search))
+        .route("/v1/select", post(post_select))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             authenticate,
@@ -811,7 +812,7 @@ async fn get_checkpoint(
     }
 }
 
-/// The body of a request to recall or to search, and the scopes its token
+/// The body of a request to recall, to search or to select, and the scopes its token
 /// may recall from.
 async fn asked<T: serde::de::DeserializeOwned>(
     state: &AppState,
@@ -840,8 +841,9 @@ async fn asked<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// Why a request to recall or to search is not answered.
-fn refused(refusal: RecallRefusal) -> Response {
+/// Why a request to recall, to search or to select is not answered.
+fn refused(refusal: impl Into<SelectRefusal>) -> Response {
+    let refusal = refusal.into();
     let status = if refusal.is_forbidden() {
         StatusCode::FORBIDDEN
     } else {
@@ -953,6 +955,52 @@ async fn post_search(State(state): State<Arc<AppState>>, request: Request) -> Re
         state,
         move |st, store| st.engine.search(store, st.ask.as_deref(), query),
         |answer| axum::Json(answer).into_response(),
+    )
+    .await
+}
+
+/// Answers `POST /v1/select`: the caller's own query over the statements of
+/// the scopes the token may recall from. What is wrong with a query is said
+/// to its caller, and is not logged: it may name a part of the query.
+async fn post_select(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let expected = "expected {\"sql\": \"SELECT ...\"} and, if wanted, scopes, search and \
+                    max_chars, and nothing else";
+    let form = form_asked(request.headers());
+    let (asked, may) = match asked::<SelectRequest>(&state, request, expected).await {
+        Ok(asked) => asked,
+        Err(response) => return *response,
+    };
+    let query = match SelectQuery::from_request(&asked, &may) {
+        Ok(query) => query,
+        Err(refusal) if refusal.is_passing() => {
+            report::log(serde_json::json!({"not_selected": refusal.code()}));
+            let mut response = error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                refusal.code(),
+                refusal.to_string(),
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, retry_after(state.busy_retry_after_ms));
+            return response;
+        }
+        Err(refusal) => return refused(refusal),
+    };
+    answered(
+        state,
+        move |st, store| match st.engine.select(store, st.ask.as_deref(), &query) {
+            Ok(answer) => Ok(form.fit_rows(answer, query.max_chars)),
+            Err(SelectError::Refused(refusal)) => Ok(Err(refusal)),
+            Err(SelectError::Store(e)) => Err(e),
+        },
+        move |answer| match (answer, form) {
+            (Err(refusal), _) => refused(refusal),
+            (Ok(answer), AnswerForm::Json) => axum::Json(answer).into_response(),
+            (Ok(answer), AnswerForm::Text) => match form.write_rows(&answer) {
+                Ok(text) => (text + "\n").into_response(),
+                Err(e) => internal(e),
+            },
+        },
     )
     .await
 }

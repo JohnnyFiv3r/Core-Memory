@@ -20,6 +20,7 @@
 //! through [`store::Store`], [`model::ModelTransport`] and
 //! [`model::EmbedTransport`].
 
+pub mod admit;
 pub mod answer;
 pub mod clock;
 pub mod compress;
@@ -36,6 +37,7 @@ pub mod profile;
 pub mod read;
 pub mod reader;
 pub mod recall;
+pub mod select;
 pub mod store;
 pub mod tool;
 pub mod tool_reader;
@@ -54,6 +56,7 @@ pub use reader::{CompiledReader, ReadReport, ReadRound};
 pub use recall::{
     MeaningLeg, QuestionVector, RecallQuery, RecallRefusal, Search, SearchQuery, Sources,
 };
+pub use select::{SELECT_GUIDE, SelectError, SelectQuery, SelectRefusal};
 pub use store::Store;
 pub use tool_reader::CompiledToolReader;
 pub use vocab::{LoadedVocabulary, TypeDef, Vocabulary};

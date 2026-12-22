@@ -14,6 +14,7 @@ pub mod recall;
 pub mod record;
 pub mod relation;
 pub mod schema;
+pub mod select;
 pub mod timestamp;
 
 pub use event::{
@@ -45,5 +46,9 @@ pub use record::{
 pub use relation::{
     Arrow, ArrowOrigin, BeadKind, BeadRecord, COLUMNS_REV, Direction, EdgeRecord, EdgeType,
     JudgeRef, MadeBead, NameLinkRecord, PairColumns, Verdict, VerdictNote, VerdictRecord,
+};
+pub use select::{
+    SELECT_CHARS, SELECT_MAX_ROWS, SELECT_MAX_SEARCHES, SELECT_MAX_SQL_BYTES, SelectAnswer,
+    SelectLeftOut, SelectRequest, SelectSearched,
 };
 pub use timestamp::Timestamp;

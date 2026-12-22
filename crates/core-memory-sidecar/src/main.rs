@@ -13,13 +13,13 @@ use core_memory_contract::schema::Contract;
 use core_memory_contract::{
     AdmissionOutcome, BeadId, BusyCause, CallId, Checkpoint, ChunkId, EventId, EventKey,
     FieldError, RECALL_DEFAULT_FOLLOW, RECALL_DEFAULT_LIMIT, RecallMatch, RecallRequest,
-    RecallSearch, Record, RecordKind, RefusalReason, SEARCH_DEFAULT_DEPTH, SearchRequest,
-    Sha256Digest, SourceEvent,
+    RecallSearch, Record, RecordKind, RefusalReason, SEARCH_DEFAULT_DEPTH, SELECT_CHARS,
+    SELECT_MAX_SQL_BYTES, SearchRequest, SelectRequest, Sha256Digest, SourceEvent,
 };
 use core_memory_core::store::{Change, Nomination, Purpose, ScopeState, Store};
 use core_memory_core::{
     AnswerForm, Clock, Engine, EngineConfig, EngineError, RecallQuery, ScopeGrants, Search,
-    SearchQuery, StoreError, SystemClock,
+    SearchQuery, SelectError, SelectQuery, StoreError, SystemClock,
 };
 use core_memory_sidecar::call;
 use core_memory_sidecar::config::Loaded;
@@ -297,6 +297,32 @@ enum Command {
         /// 32. Not with `--source`.
         #[arg(long = "except-source", allow_hyphen_values = true)]
         except_sources: Vec<String>,
+    },
+    /// Run a SELECT of your own over the stored statements, how a judge
+    /// related them, and what a search finds: for lists, counts and spans
+    /// of time that a recall's words cannot ask. It can change nothing.
+    /// `--help` says what the tables hold, with queries that work.
+    #[command(after_long_help = core_memory_core::SELECT_GUIDE)]
+    Select {
+        /// The query, or `-` to read it from standard input.
+        #[arg(allow_hyphen_values = true)]
+        sql: String,
+        /// Only this scope. Repeat it for more. Without it, every scope.
+        #[arg(long = "scope", allow_hyphen_values = true)]
+        scopes: Vec<String>,
+        /// Make the query's searches one way only: `words`, which sends
+        /// them nowhere, or `meaning`.
+        #[arg(long, value_enum)]
+        search: Option<SearchArg>,
+        /// Print plain text instead of JSON: what the columns are and what
+        /// was left out, then a line for each row.
+        #[arg(long)]
+        text: bool,
+        /// Most characters to print, from 1000 to 1000000. Rows are left
+        /// out from the end until the rest fits, and the answer counts
+        /// them.
+        #[arg(long, default_value_t = SELECT_CHARS)]
+        max_chars: u32,
     },
     /// Erase whole messages. Their text and metadata are removed for good;
     /// their IDs stay and refuse the same messages if they are offered again.
@@ -720,6 +746,29 @@ fn main() -> ExitCode {
                 chunks: (!chunks.is_empty()).then_some(chunks),
                 sources: (!sources.is_empty()).then_some(sources),
                 except_sources: (!except_sources.is_empty()).then_some(except_sources),
+            },
+        ),
+        Command::Select {
+            sql,
+            scopes,
+            search,
+            text,
+            max_chars,
+        } => select(
+            config,
+            if text {
+                AnswerForm::Text
+            } else {
+                AnswerForm::Json
+            },
+            SelectRequest {
+                sql,
+                scopes: (!scopes.is_empty()).then_some(scopes),
+                search: search.map(|search| match search {
+                    SearchArg::Words => RecallSearch::Words,
+                    SearchArg::Meaning => RecallSearch::Meaning,
+                }),
+                max_chars: Some(max_chars),
             },
         ),
         Command::Erase {
@@ -1611,6 +1660,50 @@ fn recall(config_path: &Path, form: AnswerForm, request: RecallRequest) -> Resul
         "meaning": answer.meaning,
         "beads": answer.beads.len(),
         "arrows": answer.arrows.len(),
+        "left_out": answer.left_out,
+    }}));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn select(
+    config_path: &Path,
+    form: AnswerForm,
+    mut request: SelectRequest,
+) -> Result<ExitCode, Stop> {
+    if request.sql == "-" {
+        request.sql.clear();
+        // One byte more than a query may have, so that a longer one is
+        // refused as too long and is not cut short.
+        io::stdin()
+            .take(SELECT_MAX_SQL_BYTES as u64 + 1)
+            .read_to_string(&mut request.sql)
+            .map_err(|e| format!("the query could not be read from standard input: {e}"))?;
+    }
+    // As for recall: the command runs with the store's own login, and what
+    // narrows it is what it is asked.
+    let query = SelectQuery::from_request(&request, &ScopeGrants::All)
+        .map_err(|refusal| Stop::Failed(refusal.to_string()))?;
+    // A query that makes no search needs no way to the embedder.
+    let search = if query.admitted.searches.is_empty() {
+        Search::Words
+    } else {
+        query.search
+    };
+    let (engine, ask, mut store) = reading(config_path, search, &request.scopes)?;
+    let answer = engine
+        .select(&mut store, ask.as_deref(), &query)
+        .map_err(|e| match e {
+            SelectError::Refused(refusal) => Stop::Failed(refusal.to_string()),
+            SelectError::Store(e) => e.into(),
+        })?;
+    let answer = form
+        .fit_rows(answer, query.max_chars)
+        .map_err(|refusal| Stop::Failed(refusal.to_string()))?;
+    report::print(form.write_rows(&answer).map_err(|e| e.to_string())?)?;
+    // Counts only: neither the query nor what it gave.
+    report::log(json!({"selected": {
+        "rows": answer.rows.len(),
+        "searches": answer.searches.len(),
         "left_out": answer.left_out,
     }}));
     Ok(ExitCode::SUCCESS)
