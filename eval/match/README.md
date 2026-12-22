@@ -2,7 +2,8 @@
 
 `sem_match` has a model say of each statement whether it answers a
 question with yes. This asks whether it says so of the right ones, and what
-that costs.
+that costs. `sem_extract` has it point out the words of a statement that
+answer a question, and this asks whether they are the right ones.
 
 `questions.toml` holds nine questions of the working log in
 [`../trace/journal.toml`](../trace/journal.toml), 152 statements written
@@ -11,8 +12,14 @@ from the text alone, before any model was asked. A statement two careful
 readers could disagree about is listed as such, and any answer to it is let
 be.
 
+`words.toml` holds nine more for `sem_extract`, written the same way, with
+the words that answer each. An answer is right if it holds the words it
+must and nothing beyond the ones it may. It is counted apart where the
+statement does give an answer and it was cut another way, and wrong where
+the statement gives none. No model has been asked these yet.
+
 Each question is asked of the whole log, eight calls of a model for each,
-72 in all. To run it, make an empty database and a `core-memory.toml` with
+72 in all for either file. To run it, make an empty database and a `core-memory.toml` with
 a `[matcher]` (see
 [Asking a question of statements](../../docs/guide.md#asking-a-question-of-statements)),
 then:
@@ -25,6 +32,7 @@ core-memory scope add journal --workspace eval
 core-memory scope allow journal --binding <the matcher's binding>
 core-memory ingest --input events.jsonl
 python3 eval/match/ask.py eval/match/questions.toml eval/trace/journal.toml core-memory core-memory.toml
+python3 eval/match/ask.py eval/match/words.toml eval/trace/journal.toml core-memory core-memory.toml
 ```
 
 It prints, for each question, how many of its statements were found, which
@@ -34,7 +42,7 @@ says the same. To ask again, use a new database.
 
 ## What two runs came to
 
-One run each, December 2026, with two sizes of one hosted model. The
+`questions.toml`, one run each, December 2026, with two sizes of one hosted model. The
 smaller costs $0.20 for a million tokens in and $1.25 for a million out,
 the larger $0.75 and $4.50:
 

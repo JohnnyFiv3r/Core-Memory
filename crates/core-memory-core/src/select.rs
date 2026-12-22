@@ -19,19 +19,19 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use core_memory_contract::{
-    BeadId, MatchTally, MatchUnread, MatchedStatement, RECALL_MAX_CHARS, RECALL_MIN_CHARS,
-    RecallFound, RecallMeaning, RecallWords, SELECT_CHARS, SELECT_MAX_ROWS, SearchAnswer,
-    SelectAnswer, SelectLeftOut, SelectRequest, SelectSearched,
+    BeadId, ExtractTally, MatchTally, MatchUnread, MatchUnreadCount, RECALL_MAX_CHARS,
+    RECALL_MIN_CHARS, RecallFound, RecallMeaning, RecallWords, SELECT_CHARS, SELECT_MAX_ROWS,
+    SearchAnswer, SelectAnswer, SelectLeftOut, SelectRequest, SelectSearched,
 };
 
 use crate::admit::{AdmittedSelect, admit};
 use crate::answer::{AnswerForm, many, on_one_line};
 use crate::engine::{Engine, ScopeGrants};
 use crate::error::StoreError;
-use crate::matcher::{MatchQuery, counted, nothing_read, too_many};
+use crate::matcher::{MatchQuery, Spent, extract_tally, match_tally, nothing_read, too_many};
 use crate::model::{EmbedTransport, ModelTransport};
 use crate::recall::{MeaningLeg, RecallRefusal, Search, SearchQuery, Sources, scopes_of, ways};
-use crate::store::Store;
+use crate::store::{AnsweredStatement, Asks, Store};
 
 /// What a caller may select from, for a caller that asks: the tables, what
 /// a query may hold, and queries that work.
@@ -77,13 +77,19 @@ memory_search('words' [, depth [, 'any' or 'all']]): what a search finds.
   otherwise and 2,000 at most.
 
 sem_match(statement_id, 'question'): whether a statement answers a yes-or-no
-question. A model reads each statement and says; null if it cannot. It costs
-a model call for every 20 statements or so, once for each question, and works
-where whoever runs the engine has set a model for it.
-  It is asked in a WHERE, of the statements the rest of that WHERE leaves.
-  Narrow them first, by a memory_search, type, status, role or time: more
-  than 200 are refused. A LIMIT narrows only where it is in a WITH of its own.
+question. A model reads each statement and says; null if it cannot.
+sem_extract(statement_id, 'question'): the words of the statement that answer
+the question, as they stand in it; null if it gives no answer. Tool calls give
+none.
+  They cost a model call for every 20 statements or so, once for each
+  question, and work where whoever runs the engine has set a model for them.
+  Each is asked in a WHERE, of the statements the rest of that WHERE leaves,
+  or in the SELECT list, of all the WHERE leaves. Narrow them first, by a
+  memory_search, type, status, role or time: more than 200 are refused. A
+  LIMIT narrows only where it is in a WITH of its own.
   Ask one thing, in full, as you would ask a person who sees one message.
+  Words are text as someone wrote it, so two that mean the same may differ.
+  To group or sort by them, give the column a name and use that.
 
 A query may have WITH (RECURSIVE too), JOIN, UNION, GROUP BY, HAVING,
 windows, subqueries, ORDER BY, LIMIT and OFFSET. It only reads, and it is
@@ -107,6 +113,12 @@ What was said for a reason no word would find:
   WHERE s.kind = 'chunk' AND sem_match(s.statement_id,
         'Does it give a reason for dropping a supplier?')
   ORDER BY s.said_at
+
+Who took on what, of the newest 40 decisions:
+  WITH d AS (SELECT statement_id, said_at, text FROM statements
+             WHERE type = 'decision' ORDER BY said_at DESC LIMIT 40)
+  SELECT said_at, sem_extract(statement_id, 'Who is to do it?') AS who, text
+  FROM d ORDER BY said_at
 
 What there is:
   SELECT type, status, count(*) FROM statements GROUP BY 1, 2 ORDER BY 3 DESC";
@@ -266,7 +278,7 @@ impl Engine {
         matcher: Option<&dyn ModelTransport>,
         query: &SelectQuery,
     ) -> Result<Selected, SelectError> {
-        if !query.admitted.matches.is_empty() {
+        if !query.admitted.questions.is_empty() {
             // Before anything is searched for a query that would not run.
             self.matching(matcher)?;
         }
@@ -288,19 +300,19 @@ impl Engine {
                 },
             )?);
         }
-        let mut matched: Vec<Vec<MatchedStatement>> = Vec::new();
-        let mut matches: Vec<MatchTally> = Vec::new();
+        let mut answered: Vec<Vec<AnsweredStatement>> = Vec::new();
+        let (mut matches, mut extracts) = (Vec::new(), Vec::new());
         let mut problems: Vec<&'static str> = Vec::new();
         // By question, so that one asked twice gets one answer of each
         // statement, and one that could not be read is not asked for again.
-        let mut said: BTreeMap<&str, BTreeMap<BeadId, MatchedStatement>> = BTreeMap::new();
-        for asked in &query.admitted.matches {
+        let mut said: BTreeMap<(Asks, &str), BTreeMap<BeadId, AnsweredStatement>> = BTreeMap::new();
+        for asked in &query.admitted.questions {
             let most = self.matching(matcher)?.0.settings.max_statements;
-            let of = store.select_candidates(query, &found, &matched, most)?;
+            let of = store.select_candidates(query, &found, &answered, most)?;
             if of.total > u64::from(most) {
                 return Err(too_many(of.total, most).into());
             }
-            let known = said.entry(&asked.question).or_default();
+            let known = said.entry((asked.asks, &asked.question)).or_default();
             let statements: Vec<BeadId> = of
                 .statements
                 .iter()
@@ -312,9 +324,9 @@ impl Engine {
                 .statements
                 .iter()
                 .filter_map(|statement| known.get(statement))
-                .filter(|statement| statement.answer.is_some())
+                .filter(|statement| statement.answer.is_ok())
                 .count();
-            let mut made = MatchTally::default();
+            let mut spent = Spent::default();
             let mut went_wrong = Vec::new();
             if !statements.is_empty() {
                 let asking = MatchQuery {
@@ -322,8 +334,8 @@ impl Engine {
                     statements,
                     scopes: query.scopes.clone(),
                 };
-                let read = self.match_statements(store, matcher, &asking)?;
-                made = read.answer.tally;
+                let read = self.ask(store, matcher, asked.asks, &asking)?;
+                spent = read.spent;
                 went_wrong = read.problems;
                 for problem in &went_wrong {
                     if !problems.contains(problem) {
@@ -331,34 +343,31 @@ impl Engine {
                     }
                 }
                 known.extend(
-                    read.answer
-                        .statements
+                    read.statements
                         .into_iter()
                         .map(|statement| (statement.statement_id, statement)),
                 );
             }
-            let answers: Vec<MatchedStatement> = of
+            let answers: Vec<AnsweredStatement> = of
                 .statements
                 .iter()
                 .filter_map(|statement| known.get(statement).copied())
                 .collect();
-            let tally = MatchTally {
-                reused: made
-                    .reused
-                    .saturating_add(u32::try_from(before).unwrap_or(u32::MAX)),
-                calls: made.calls,
-                input_tokens: made.input_tokens,
-                output_tokens: made.output_tokens,
-                ..counted(&answers)
-            };
-            if let Some(refusal) = nothing_read(&tally, &went_wrong) {
+            if let Some(refusal) = nothing_read(asked.asks, &answers, &went_wrong) {
                 return Err(refusal.into());
             }
-            matched.push(answers);
-            matches.push(tally);
+            spent.reused = spent
+                .reused
+                .saturating_add(u32::try_from(before).unwrap_or(u32::MAX));
+            match asked.asks {
+                Asks::YesOrNo => matches.push(match_tally(&answers, spent)),
+                Asks::Words => extracts.push(extract_tally(&answers, spent)),
+            }
+            answered.push(answers);
         }
-        let mut answer = store.select(query, &found, &matched)?;
+        let mut answer = store.select(query, &found, &answered)?;
         answer.matches = matches;
+        answer.extracts = extracts;
         answer.searches = found
             .iter()
             .map(|search| SelectSearched {
@@ -466,6 +475,9 @@ fn rows_as_text(answer: &SelectAnswer) -> String {
     for (n, tally) in answer.matches.iter().enumerate() {
         let _ = write!(out, "\nMatch {}: {}.", n + 1, asked_of(tally));
     }
+    for (n, tally) in answer.extracts.iter().enumerate() {
+        let _ = write!(out, "\nExtract {}: {}.", n + 1, words_of(tally));
+    }
     for row in &answer.rows {
         out.push('\n');
         out.push_str(&row_line(row));
@@ -547,14 +559,41 @@ fn asked_of(tally: &MatchTally) -> String {
     if tally.unsure > 0 {
         let _ = write!(out, ", {} the model could not say", tally.unsure);
     }
-    for group in &tally.unread {
+    out.push_str(&not_read(Asks::YesOrNo, &tally.unread));
+    out
+}
+
+/// What asking for words came to, in numbers. Always said: a statement that
+/// was not read has null, as one that gives no answer has.
+fn words_of(tally: &ExtractTally) -> String {
+    format!(
+        "asked of {}: {} give words that answer, {} do not{}",
+        many(tally.statements as usize, "statement", "statements"),
+        tally.found,
+        tally.none,
+        not_read(Asks::Words, &tally.unread)
+    )
+}
+
+/// The statements that were not read, and why, after what others were.
+fn not_read(asks: Asks, unread: &[MatchUnreadCount]) -> String {
+    let mut out = String::new();
+    for group in unread {
         let why = match group.why {
             MatchUnread::NotAllowed => "their scope does not allow the model",
-            MatchUnread::NothingToRead => "tool calls no model has described, or erased",
+            MatchUnread::NothingToRead => match asks {
+                Asks::YesOrNo => "tool calls no model has described, or erased",
+                Asks::Words => "tool calls, or erased",
+            },
             MatchUnread::OverBudget => "the day's budget for the model is spent",
             MatchUnread::ModelUnavailable => "the model did not answer, ask again",
             MatchUnread::ModelRefused => "the model would not read them",
-            MatchUnread::ReplyInvalid => "the model left them out, ask again",
+            MatchUnread::ReplyInvalid => match asks {
+                Asks::YesOrNo => "the model left them out, ask again",
+                Asks::Words => {
+                    "the model left them out or gave words that are not theirs, ask again"
+                }
+            },
             MatchUnread::ModelMisconfigured => {
                 "the model cannot be used until its binding is mended"
             }
@@ -568,7 +607,6 @@ fn asked_of(tally: &MatchTally) -> String {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use core_memory_contract::MatchUnreadCount;
     use serde_json::{Value, json};
 
     use super::*;
@@ -580,6 +618,7 @@ mod tests {
             left_out: None,
             searches: Vec::new(),
             matches: Vec::new(),
+            extracts: Vec::new(),
         }
     }
 
@@ -596,13 +635,14 @@ mod tests {
     fn the_guide_shows_queries_that_run() {
         let mut shown = 0;
         for part in SELECT_GUIDE.split("\n\n") {
-            let Some(at) = part.find("\n  SELECT") else {
+            let starts = ["\n  WITH", "\n  SELECT"].map(|starts| part.find(starts));
+            let Some(at) = starts.into_iter().flatten().min() else {
                 continue;
             };
             admit(&part[at..]).unwrap();
             shown += 1;
         }
-        assert_eq!(shown, 4);
+        assert_eq!(shown, 5);
     }
 
     #[test]
@@ -741,6 +781,31 @@ mod tests {
              Match 2: asked of 40 statements: 3 yes, 30 no, 2 the model could not say, 4 not read \
              (their scope does not allow the model), 1 not read (the model did not answer, ask \
              again).\n[1,\"a\"]"
+        );
+        given.matches.truncate(1);
+        given.extracts = vec![ExtractTally {
+            statements: 9,
+            found: 4,
+            none: 2,
+            unread: vec![
+                MatchUnreadCount {
+                    why: MatchUnread::NothingToRead,
+                    statements: 2,
+                },
+                MatchUnreadCount {
+                    why: MatchUnread::ReplyInvalid,
+                    statements: 1,
+                },
+            ],
+            ..ExtractTally::default()
+        }];
+        assert_eq!(
+            AnswerForm::Text.write_rows(&given).unwrap(),
+            "1 row. Each is [n, text].\n\
+             Match 1: asked of 1 statement: 1 yes, 0 no.\n\
+             Extract 1: asked of 9 statements: 4 give words that answer, 2 do not, 2 not read \
+             (tool calls, or erased), 1 not read (the model left them out or gave words that are \
+             not theirs, ask again).\n[1,\"a\"]"
         );
     }
 

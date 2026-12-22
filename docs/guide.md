@@ -1608,8 +1608,9 @@ SQL that nothing limits: see
 ### Asking a question of statements
 
 Some questions no word finds and no column holds: which of these forty
-messages gives a reason for dropping the supplier? Add a matcher, and a
-query can have a model read them and keep those it says yes of:
+messages gives a reason for dropping the supplier, and what is the reason?
+Add a matcher, and a query can have a model read them, keep those it says
+yes of, and point out the words that answer:
 
 ```toml
 [matcher]
@@ -1662,36 +1663,72 @@ provider counted:
              "calls": 3, "input_tokens": 5210, "output_tokens": 610}]
 ```
 
+`sem_extract` gives the words of a statement that answer a question, as a
+column to list, group, sort or filter by:
+
+```bash
+core-memory select --text - <<'SQL'
+SELECT sem_extract(s.statement_id, 'Which supplier is it about?') AS supplier,
+       count(*), max(s.said_at) AS last
+  FROM memory_search('supplier') AS m
+  JOIN statements AS s USING (statement_id)
+ WHERE s.kind = 'chunk'
+ GROUP BY supplier ORDER BY 2 DESC
+SQL
+```
+
+```
+Extract 1: asked of 41 statements: 33 give words that answer, 8 do not.
+```
+
+As JSON that is in `extracts`, with `found` and `none` in place of `yes`,
+`no` and `unsure`.
+
 Things to know:
 
 - **Narrow first.** The model reads every statement the rest of the
-  `WHERE` leaves: here, those the search found that a user wrote. More
-  than `max_statements` (200) is refused with the number, and nothing is
-  sent. A `LIMIT` is applied after the `WHERE`, so it narrows nothing
-  unless it stands in a `WITH` of its own.
+  `WHERE` leaves: here, those the search found that a user wrote. For a
+  question in the `SELECT` list it is all the `WHERE` leaves. More than
+  `max_statements` (200) is refused with the number, and nothing is sent. A
+  `LIMIT` is applied after the `WHERE`, so it narrows nothing unless it
+  stands in a `WITH` of its own.
 - **Ask one thing, in full,** as you would ask a person who sees one
   message and nothing around it. The model is told who wrote it and when,
   not what was said before it.
 - **`sem_match` is true for yes, false for no, and null for the rest**, so
   `NOT sem_match(…)` gives the ones it said no of and not the ones it could
-  not answer. A statement that was not read is counted under `unread` with
+  not answer. **`sem_extract` is null** where the statement gives no
+  answer, and where it was not read. A statement that was not read is
+  counted under `unread` with
   why: `not_allowed` (its scope does not allow the model), `nothing_to_read`
-  (a tool call no model has described), `over_budget`, `model_unavailable`,
+  (a tool call no model has described, and for `sem_extract` any tool
+  call), `over_budget`, `model_unavailable`,
   `model_refused`, `reply_invalid` or `model_misconfigured`. If not one
   could be read the query is refused, because no rows would say that
   nothing matches. The refusal names what went wrong with the calls:
   `endpoint_untrusted`, for one, is a certificate the engine was not told
   to trust (`[models] ca_file`), and `binding_rejected` a key or a model
   the provider turned down.
+- **Words are the statement's own.** What the model gives is looked for in
+  the statement, and what is not there is no answer: it is counted as
+  `reply_invalid`, and asking again asks for it again. A wrong answer is
+  therefore easy to see, since the statement it was cut from is in the same
+  row. The model may still have picked the wrong words, and it gives one run
+  of them for each statement: the first, where a statement gives several
+  answers far apart.
+- **Words are text as someone wrote it.** `Acme`, `ACME Ltd` and `them` are
+  three groups. A price cannot be cast to a number, as no text of a source
+  can: PostgreSQL would write the first that is none into its log. List
+  them, and add up what your program reads from them.
 - **An answer is paid for once.** The same question, word for word, of the
   same statement is answered from what was said before (`reused`), until
   the model or the binding's settings change. So `OFFSET` reads on, and a
   count after a list costs nothing. The engine keeps the answer and a keyed
   hash of the question, never the question. Erasing a statement erases its
   answers.
-- **It is a model's reading, and it picks rows.** Nothing else in the
-  engine is taken from it: not a type, a link or a status, and a recall
-  never uses it.
+- **It is a model's reading, and it is yours alone.** It picks rows and
+  fills a column of your answer. Nothing else in the engine is taken from
+  it: not a type, a link or a status, and a recall never uses it.
 - **It takes as long as the model does.** `max_statements` of 200 is ten
   calls, four at a time. The time one search may take
   (`store.search_timeout_ms`) covers the database's part and not the
@@ -1700,10 +1737,12 @@ Things to know:
   asks only about those. Over HTTP, 16 requests have their questions asked
   at once and the next waits for its turn, so a slow model holds up no
   event.
-- **Where it may stand.** In the `WHERE` of the query, of a `WITH`, of a
-  table in `FROM` or of an arm of a `UNION`, up to four times in one query.
-  Its question is written there, in quotes. Elsewhere it is refused, with
-  what to write instead.
+- **Where it may stand.** In the `WHERE` or the `SELECT` list of the query,
+  of a `WITH`, of a table in `FROM` or of an arm of a `UNION`, up to four
+  times in one query, both kinds together. Its question is written there, in
+  quotes. To group or sort by one, give it a name in the `SELECT` list and
+  use that. Elsewhere it is refused, with what to write instead. A query
+  that is at fault in any other way is refused before a model is asked.
 
 The settings, with what they are unless given:
 
@@ -2931,6 +2970,10 @@ config is unchanged reads everything it read before, and `passed_over` is
 then always `0`. It needs a reader of chunks to give the types: with none,
 nothing can be passed over. Nothing is stored for it, so there is no
 migration here either.
+
+Migration 11 adds to `match_reads` where in a statement the words stand
+that answer a `sem_extract`. It reads that table once, rewrites nothing and
+touches no other.
 
 Migration 10 adds what a [matcher](#asking-a-question-of-statements) needs:
 the `match_reads` table, and `match` as a purpose a receipt may have. It

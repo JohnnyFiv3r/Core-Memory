@@ -13,9 +13,9 @@
 use core_memory_contract::{
     Arrow, BeadId, BeadRecord, CallId, CatalogRef, Checkpoint, CheckpointReceipt, ChunkFacets,
     ChunkId, ChunkReadRecord, ChunkRecord, ChunkerRef, CompressorRef, Direction, EdgeRecord,
-    ErasureRecord, EventDetails, EventId, EventKey, EventRecord, IdKey, MatchReply,
-    MatchedStatement, NameLinkRecord, PairColumns, ProfileRef, ReadDecision, ReadSpan, ReaderRef,
-    RecallAnswer, RevisionRecord, SearchAnswer, SelectAnswer, Sha256Digest, TimeBasis, Timestamp,
+    ErasureRecord, EventDetails, EventId, EventKey, EventRecord, IdKey, MatchReply, MatchUnread,
+    NameLinkRecord, PairColumns, ProfileRef, ReadDecision, ReadSpan, ReaderRef, RecallAnswer,
+    RevisionRecord, SearchAnswer, SelectAnswer, Sha256Digest, TimeBasis, Timestamp,
     ToolCallDetails, ToolOutcomeRecord, ToolStatus, Verdict, VerdictNote, VerdictRecord,
 };
 
@@ -942,10 +942,42 @@ pub enum JudgePermit {
     Unsendable,
 }
 
+/// What a question asks of each statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Asks {
+    /// Yes or no.
+    YesOrNo,
+    /// The words of the statement that answer the question. Only of what a
+    /// source wrote: a tool call is shown as what a model wrote about it,
+    /// and has none.
+    Words,
+}
+
+/// What a model answered of one statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answered {
+    Said(MatchReply),
+    /// Where the words stand in the statement's text, in bytes.
+    Words {
+        start: u64,
+        end: u64,
+    },
+    /// It read the statement, which gives no answer.
+    NoWords,
+}
+
+/// One statement's answer to a question of a query, or why it has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnsweredStatement {
+    pub statement_id: BeadId,
+    pub answer: Result<Answered, MatchUnread>,
+}
+
 /// A question for statements of the scopes a caller may recall from, and
 /// who would answer it.
 #[derive(Clone, Copy)]
 pub struct MatchAsked<'a> {
+    pub asks: Asks,
     /// The question. A store keeps a hash of it, under the workspace's key,
     /// and never the question.
     pub question: &'a str,
@@ -959,6 +991,7 @@ impl std::fmt::Debug for MatchAsked<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The question is the caller's, and may be words of a source's.
         f.debug_struct("MatchAsked")
+            .field("asks", &self.asks)
             .field("scopes", &self.scopes)
             .field("destination", &self.destination)
             .field("reader", &self.reader)
@@ -970,7 +1003,7 @@ impl std::fmt::Debug for MatchAsked<'_> {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MatchPlan {
     /// Statements this reader has answered the same question of.
-    pub known: Vec<(BeadId, MatchReply)>,
+    pub known: Vec<(BeadId, Answered)>,
     /// Those a model can be asked about now, by workspace. Within one they
     /// are in the order of their IDs.
     pub ask: Vec<MatchWork>,
@@ -1043,7 +1076,7 @@ pub struct MatchFinish<'a> {
     pub call_id: CallId,
     pub result: CallResult,
     pub usage: Option<Usage>,
-    pub answers: &'a [(BeadId, MatchReply)],
+    pub answers: &'a [(BeadId, Answered)],
     pub at: Timestamp,
 }
 
@@ -1533,7 +1566,7 @@ pub trait Store {
     /// Runs a caller's query over the statements and links of the scopes it
     /// names, over what each of its searches found, and over what a model
     /// answered for each question it asks: `found` holds an answer for each
-    /// search of the query, and `matched` the statements' for each
+    /// search of the query, and `answered` the statements' for each
     /// question, both in order.
     ///
     /// It is one read-only statement, held to the time one search may take.
@@ -1545,11 +1578,11 @@ pub trait Store {
         &mut self,
         query: &SelectQuery,
         found: &[SearchAnswer],
-        matched: &[Vec<MatchedStatement>],
+        answered: &[Vec<AnsweredStatement>],
     ) -> Result<SelectAnswer, SelectError>;
 
     /// The statements a query comes down to for its question number
-    /// `matched.len()`, from 0, once those before it are answered: those
+    /// `answered.len()`, from 0, once those before it are answered: those
     /// the question is to be asked of. At most `most` are named, and all
     /// are counted. The same read as [`Store::select`] makes, on the same
     /// terms.
@@ -1557,7 +1590,7 @@ pub trait Store {
         &mut self,
         query: &SelectQuery,
         found: &[SearchAnswer],
-        matched: &[Vec<MatchedStatement>],
+        answered: &[Vec<AnsweredStatement>],
         most: u32,
     ) -> Result<MatchCandidates, SelectError>;
 
@@ -1699,7 +1732,7 @@ pub trait Store {
     fn finish_match(
         &mut self,
         finish: &MatchFinish<'_>,
-    ) -> Result<Vec<(BeadId, MatchReply)>, StoreError>;
+    ) -> Result<Vec<(BeadId, Answered)>, StoreError>;
 
     /// How much work of a kind is queued.
     fn work_counts(&mut self, purpose: Purpose) -> Result<WorkCounts, StoreError>;

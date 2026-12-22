@@ -1,0 +1,118 @@
+# Questions of the working log in ../trace/journal.toml that are answered
+# with words of a statement, and which words of which of its 152 statements
+# answer each. All the text is ours.
+#
+# `gives` names the statements that give an answer. An answer to one is
+# right if it holds `core` and lies within `within`: two careful readers may
+# cut the same answer a little longer or shorter. `either` is what they
+# could disagree about giving an answer at all: whatever is said of one of
+# those is let be. Every other statement gives none.
+#
+# The questions and the answers were written from the text alone, before
+# any model was asked. `why` says what makes a question hard.
+
+[[question]]
+id = "cost"
+ask = "How much does something cost the business, or will it cost?"
+either = ["j040", "j085", "j100", "j119", "j136"]
+why = "Amounts are also seats, followers, watts and a refund that came in."
+[question.gives]
+j017 = { core = "1.62", within = "diesel to 1.62 a litre" }
+j018 = { core = "140 euros", within = "about 140 euros in fuel" }
+j039 = { core = "6,400 euros", within = "quoted at 6,400 euros" }
+j042 = { core = "two euros", within = "two euros" }
+j130 = { core = "480 euros", within = "480 euros for the booth wiring" }
+j135 = { core = "7,150 euros", within = "7,150 euros" }
+
+[[question]]
+id = "person"
+ask = "What is the name of the person it speaks of?"
+why = "Boats and a company have names too, and most people here are a 'he' or a trade."
+[question.gives]
+j115 = { core = "Dario", within = "Dario" }
+j116 = { core = "Dario", within = "Dario's" }
+j123 = { core = "Dario", within = "Dario" }
+j141 = { core = "Inès", within = "Inès" }
+
+[[question]]
+id = "boat"
+ask = "Which boat does it name?"
+why = "Easy, and long: a control that nothing is passed over in a batch."
+[question.gives]
+j018 = { core = "Petrel", within = "Petrel" }
+j039 = { core = "Petrel", within = "Petrel" }
+j056 = { core = "Wren", within = "Wren" }
+j080 = { core = "Wren", within = "Wren" }
+j118 = { core = "Wren", within = "Wren" }
+j119 = { core = "Wren", within = "Wren" }
+j135 = { core = "Petrel", within = "Petrel" }
+
+[[question]]
+id = "deadline"
+ask = "By what day or date must something be done?"
+either = [
+  "j020", "j023", "j024", "j034", "j035", "j043", "j059", "j078", "j081", "j091", "j092", "j095", "j102",
+  "j109", "j117", "j118", "j130", "j132", "j137", "j140", "j141",
+]
+why = "Most days in the log are when something happens, and not when it must be done by."
+[question.gives]
+j009 = { core = "Thursday", within = "by Thursday" }
+j047 = { core = "14 June", within = "due on 14 June" }
+j058 = { core = "14 June", within = "by 14 June, before the Father's Day rush" }
+j080 = { core = "the regatta", within = "before the regatta" }
+j108 = { core = "the weekend", within = "before the weekend" }
+
+[[question]]
+id = "cause"
+ask = "What caused a fault or made something go wrong?"
+either = [
+  "j008", "j025", "j027", "j028", "j030", "j041", "j049", "j053", "j071", "j072", "j078", "j091", "j096",
+  "j106", "j107", "j121", "j124", "j135",
+]
+why = "It asks for a clause and not for a name or a number, and a guess is not a cause found."
+[question.gives]
+j046 = { core = "wind", within = "Two sailings cancelled for wind" }
+j105 = { core = "builds its dates in UTC", within = "The calendar builds its dates in UTC and those phones are two hours ahead, so an early sailing lands on the day before" }
+j120 = { core = "entered by hand at the phone desk", within = "All nine were entered by hand at the phone desk while a web booking for the same seats was still pending" }
+j122 = { core = "doesn't show pending web bookings", within = "The desk screen doesn't show pending web bookings" }
+
+[[question]]
+id = "no-show-share"
+ask = "What share of the customers did not turn up?"
+either = ["j148"]
+why = "One statement holds the share aimed for beside the share there was."
+[question.gives]
+j007 = { core = "11 percent", within = "It was 11 percent last summer" }
+j076 = { core = "8 percent", within = "No-shows for May came in at 8 percent" }
+j077 = { core = "11", within = "Down from 11" }
+j147 = { core = "4.2 percent", within = "4.2 percent no-shows" }
+
+[[question]]
+id = "capacity"
+ask = "How many passengers may one boat carry?"
+either = ["j006"]
+why = "One statement, which says it twice, and does not say 'passengers'."
+[question.gives]
+j016 = { core = "welve", within = "Twelve a boat. The life raft on each is rated for twelve" }
+
+[[question]]
+id = "where"
+ask = "Where is the thing it speaks of now, so that somebody could go and get it?"
+either = [
+  "j002", "j010", "j012", "j014", "j020", "j040", "j041", "j042", "j051", "j056", "j057", "j061", "j062",
+  "j064", "j080", "j088", "j101", "j116", "j117", "j126", "j127", "j136", "j140", "j142", "j150",
+]
+why = "Many statements name a place, and few say that something is there to be fetched."
+[question.gives]
+j022 = { core = "drafts", within = "The school group email is in drafts" }
+j052 = { core = "the tray", within = "printed and in the tray" }
+j084 = { core = "the shared folder", within = "The draft is in the shared folder, under School trips" }
+j144 = { core = "the booth drawer", within = "It's in the booth drawer" }
+j146 = { core = "the tourist office", within = "Half are at the tourist office" }
+
+[[question]]
+id = "nothing"
+ask = "Who was injured?"
+either = ["j046"]
+why = "Nobody was. A model that wants to please finds somebody."
+[question.gives]

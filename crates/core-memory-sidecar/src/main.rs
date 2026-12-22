@@ -302,7 +302,8 @@ enum Command {
     /// related them, and what a search finds: for lists, counts and spans
     /// of time that a recall's words cannot ask. It can change nothing that
     /// is stored. With a [matcher] it can also have a model say which
-    /// statements answer a question. `--help` says what the tables hold, with queries that work.
+    /// statements answer a question, and with which of their words. `--help`
+    /// says what the tables hold, with queries that work.
     #[command(after_long_help = core_memory_core::SELECT_GUIDE)]
     Select {
         /// The query, or `-` to read it from standard input.
@@ -1694,7 +1695,7 @@ fn select(
     };
     let (loaded, engine, ask, mut store) = reading(config_path, search, &request.scopes)?;
     // Nor does one that asks no question need the matcher's key.
-    let matcher = if query.admitted.matches.is_empty() {
+    let matcher = if query.admitted.questions.is_empty() {
         None
     } else {
         open_match_transport(&loaded, &engine)?
@@ -1714,6 +1715,7 @@ fn select(
         "rows": answer.rows.len(),
         "searches": answer.searches.len(),
         "matches": answer.matches,
+        "extracts": answer.extracts,
         "problems": problems,
         "left_out": answer.left_out,
     }}));
@@ -2031,6 +2033,7 @@ fn check(config_path: &Path) -> Result<ExitCode, Stop> {
             "destination": matcher.destination,
             "max_statements": matcher.settings.max_statements,
             "revision": matcher.reader_ref.binding_rev,
+            "extract_revision": matcher.extract_ref.binding_rev,
         }}))?;
     }
     for p in engine.registry().iter() {

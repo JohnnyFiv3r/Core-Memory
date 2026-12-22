@@ -1022,7 +1022,7 @@ async fn post_select(State(state): State<Arc<AppState>>, request: Request) -> Re
         Ok(query) => query,
         Err(refusal) => return refused(&state, refusal),
     };
-    let turn = if query.admitted.matches.is_empty() {
+    let turn = if query.admitted.questions.is_empty() {
         None
     } else {
         turn_to_ask(&state).await

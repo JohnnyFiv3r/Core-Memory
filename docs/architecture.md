@@ -105,7 +105,7 @@ All tables are in the `core_memory` schema.
 | `edges` | A relationship from one bead to another: its arrow and the arrow's type, the two IDs, `seq`. | Kept. They hold IDs. |
 | `pending_chains` | An arrow a judge gave that waits for its check: one that replaces or withdraws, or a contradiction. IDs only. | Deleted. |
 | `name_links` | Two names for one entity, each as a byte range of its own chunk, with the scope of each chunk's bead, `seq`. | Deleted, for a link with an erased bead. |
-| `match_reads` | What a model answered to a caller's question of one statement: `yes`, `no` or `unsure`, with a keyed hash of the question and the binding's revision, `seq` (see [A question of statements](#a-question-of-statements)). The question is not in it. | Deleted, in the statement that marks its bead erased. |
+| `match_reads` | What a model answered to a caller's question of one statement: `yes`, `no` or `unsure`, or `words` with the byte range they have in it and `none` where it has none, with a keyed hash of the question and the binding's revision, `seq` (see [A question of statements](#a-question-of-statements)). The question is not in it. | Deleted, in the statement that marks its bead erased. |
 | `nominations` | One row for each request to have the judge read a pair an operator named: the workspace, the operator's name for the request, the two bead IDs, the ID its read's receipt takes, `seq` (see [A pair an operator names](#a-pair-an-operator-names)). No text. | Kept. It holds two IDs and a name. |
 | `work` | What is still owed: chunks and tool calls to be read, beads to be judged, arrows to be checked, chunks to be given a vector, and the pair of a nomination while it is read. IDs, attempts, when to try next and a problem code. No text. | Deleted. |
 
@@ -136,8 +136,10 @@ stands. Both are deleted with either bead, and `columns` is kept out of the
 planner's statistics.
 
 What a model answered to a caller's question (`match_reads`) was read in
-the text too. It is one of three words, and it is deleted when its
-statement is erased. The question is a caller's text, and may repeat a
+the text too, and it is deleted when its statement is erased. It is yes, no
+or unsure, or where in the text the words of an answer stand: the words are
+not copied, and are read from the statement each time. The columns of that
+place are kept out of the planner's statistics. The question is a caller's text, and may repeat a
 source's. So the row holds a hash of it, made with the workspace's secret
 key: the same question is found again, and nobody who reads the table can
 try a guess against it or see that two workspaces were asked the same.
@@ -599,6 +601,11 @@ and 2.6.0 released migrations 6 and 7. 2.6.1, 2.6.2 and 2.7.0 added none,
 2.8.0 released migration 8 and 2.9.0 migration 9. 2.10.0 added none. A
 database created by a build from before 2.0.0 must be recreated, not
 migrated.
+
+Migration 11 lets `match_reads` hold where in a statement the words stand
+that answer a question: two columns, and two rules that say when they are
+there. It checks the rows of that table once. No other table is touched,
+and nothing a host reads is changed.
 
 Migration 10 adds `match_reads` and lets the receipts hold a call that
 answers a question (see [A question of statements](#a-question-of-statements)).
@@ -2813,27 +2820,48 @@ A search finds statements by their words or their nearness in meaning, and
 SQL counts and joins them by what is recorded of them. Neither can say
 which of forty messages about a supplier give a reason for dropping it. A
 model that reads each of them can. So a query may hold
-`sem_match(statement_id, 'question')`: true, false or null. It is off
-unless the config has a `[matcher]`, which names a binding.
+`sem_match(statement_id, 'question')`: true, false or null. And it may hold
+`sem_extract(statement_id, 'question')`: the words of the statement that
+answer, or null. Both are off unless the config has a `[matcher]`, which
+names a binding.
 
 **It is asked of what the rest of the query leaves.** A question cannot run
 inside the database, and asking it of every statement would cost what the
 store holds. So the engine takes it out. The `WHERE` it stands in is cut at
 its `AND`s; the parts that ask nothing, and the questions before this one,
-become a query of their own that finds the statements this one is for. The
-model reads those, and the answers go back into the caller's query as a
-table of ID and answer. That is why a question may stand only in the
-`WHERE` of a `SELECT` that can be run by itself (the query, a `WITH`, a
-table in `FROM`, an arm of a `UNION`), and not in a select list, an `ON`, a
-`HAVING`, or a query that leans on the row outside it. Both queries are the
-engine's own, written from the same closed lists; the question is a value
-in neither.
+become a query of their own that finds the statements this one is for. A
+question in a select list is for the statements of every row the whole
+`WHERE` leaves, before any grouping, sorting or `LIMIT`. The model reads
+those, and the answers go back into the caller's query as a table of ID and
+answer. That is why a question may stand only in the `WHERE` or the select
+list of a `SELECT` that can be run by itself (the query, a `WITH`, a table
+in `FROM`, an arm of a `UNION`), and not in an `ON`, a `GROUP BY`, a
+`HAVING`, an `ORDER BY`, or a query that leans on the row outside it. In a
+select list it takes a column and nothing worked out from one, which could
+come to another ID once rows are grouped. Both queries are the engine's
+own, written from the same closed lists; the question is a value in
+neither. The database reads the whole query before the first question is
+asked, so that one it would refuse sends no text.
+
+**Words are the statement's own.** What a model gives for `sem_extract` is
+looked for in the text it was shown, as a reader's quotes are: exactly, and
+if it is not there, with spaces and typographic marks read as their plain
+forms. Where it is found, its place is kept; the value in the caller's row
+is cut from the stored text there, by the database, in the snapshot the
+query runs on. What is not found is no answer. It is counted as unread and
+can be asked again, and is not taken for the statement's having none. So a
+model can point at the wrong words and cannot put any in a source's mouth.
+A tool call is not asked for words: a model is shown what another model
+wrote of it, and a quote of that would be nobody's. The words are what a
+source sent, so the rule that such text is cast to no number and no time
+holds for them, and for a column a query makes of them under another name.
 
 **A part would look like the whole.** A question that would be asked of
 more statements than `max_statements` (200) is refused with their number,
 before anything is sent. Reading the first 200 would give an answer that
 looks complete and is not. For the same reason a statement with no answer
-is null and not false, `matches` in the answer counts each kind by why, and
+is null and not false, `matches` and `extracts` in the answer count each
+kind by why, and
 a query where not one statement could be read is refused with the reason: no
 rows would say that nothing matches.
 
@@ -2859,10 +2887,11 @@ may ask, as often as they like. So a matcher's binding must have a
 
 **An answer is kept, and is nothing but an answer.** The next page of a
 query, or the same count next week, would otherwise pay again and might get
-other rows. `match_reads` keeps the word a model gave, under the statement,
-a keyed hash of the question and the revision of the binding, which covers
-the model and the instructions. Another model or another wording has not
-been asked. Two callers that ask at once are both given the first answer
+other rows. `match_reads` keeps the word a model gave, or the place of the
+words it pointed out, under the statement, a keyed hash of the question and
+the revision of the binding, which covers the model and the instructions.
+Another model or another wording has not been asked, and neither has the
+same question of the other kind. Two callers that ask at once are both given the first answer
 stored, so that the next page of either agrees with this one. An answer is
 given again only to a caller that may recall from the statement's scope,
 whatever consent the scope has since taken back: nothing is sent for it.
