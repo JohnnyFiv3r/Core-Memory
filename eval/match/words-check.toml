@@ -1,0 +1,106 @@
+# Nine more questions like those of words.toml, of the same working log, to
+# check a change of the instructions against. They were written before the
+# instructions were changed, from the text alone, and nothing was changed to
+# suit them: tune on words.toml, and ask these once, at the end.
+#
+# What each line means is said at the top of words.toml.
+
+[[question]]
+id = "work"
+ask = "How long will a piece of work take?"
+either = ["j025", "j050", "j055", "j109", "j141"]
+why = "Many spans of time in the log are not how long some work takes."
+[question.gives]
+j059 = { core = "four days", within = "about four days of work" }
+j138 = { core = "three days", within = "about three days of work" }
+
+[[question]]
+id = "bookings"
+ask = "How many bookings does it count?"
+either = ["j028", "j104", "j120"]
+why = "Seats, evenings, sailings, people and followers are counted too."
+[question.gives]
+j002 = { core = "3,912", within = "3,912 bookings" }
+j046 = { core = "61", within = "61 bookings" }
+j098 = { core = "14", within = "14 storm bookings" }
+j100 = { core = "14", within = "14 bookings" }
+j148 = { core = "1,340", within = "1,340 bookings" }
+
+[[question]]
+id = "given-up"
+ask = "What have they decided not to do, or to stop doing?"
+either = [
+  "j011", "j021", "j026", "j043", "j044", "j053", "j063", "j065", "j071", "j073", "j075", "j087", "j097",
+  "j104", "j108", "j130", "j139",
+]
+why = "It asks for a clause, and much of the log says 'not' or 'no' of something else."
+[question.gives]
+j003 = { core = "card form of our own", within = "No card form of our own" }
+j013 = { core = "refund a booking inside 24 hours of departure", within = "we never refund a booking inside 24 hours of departure, whatever the reason" }
+j074 = { core = "send marketing emails on a Sunday", within = "I'd rather we never send marketing emails on a Sunday" }
+j137 = { core = "the hosted checkout", within = "We're dropping the hosted checkout" }
+
+[[question]]
+id = "comes"
+ask = "On what day does somebody they hired come or start?"
+either = ["j020", "j024", "j081", "j082", "j125", "j142"]
+why = "Printers, boats, launches and sailings have days as well."
+[question.gives]
+j023 = { core = "Friday", within = "on Friday" }
+j130 = { core = "Monday", within = "on Monday" }
+j132 = { core = "Monday", within = "for Monday at eight" }
+j141 = { core = "1 July", within = "from 1 July" }
+
+[[question]]
+id = "payments"
+ask = "Which payment company does it name?"
+why = "Easy, with a statement beside it that speaks of the company's page and does not name it."
+[question.gives]
+j003 = { core = "Tillpoint", within = "Tillpoint's" }
+j071 = { core = "Tillpoint", within = "Tillpoint's" }
+j137 = { core = "Tillpoint", within = "Tillpoint's" }
+
+[[question]]
+id = "remind"
+ask = "What does somebody want to be reminded of, or not to forget?"
+either = ["j008", "j043", "j052", "j088", "j149"]
+why = "Reminders are also what the customers get, and most requests are not to be reminded."
+[question.gives]
+j019 = { core = "call the sign painter", within = "to call the sign painter about the booth" }
+j020 = { core = "call the sign painter", within = "call the sign painter" }
+j047 = { core = "form", within = "the form" }
+
+[[question]]
+id = "seats-left"
+ask = "How many seats are still free on a sailing?"
+either = ["j036"]
+why = "Two statements, among others that count seats sold, seats carried and connections."
+[question.gives]
+j037 = { core = "four", within = "four seats" }
+j038 = { core = "four", within = "four seats left" }
+
+[[question]]
+id = "reason"
+ask = "What reason does it give for doing something, or for not doing it?"
+either = [
+  "j003", "j013", "j016", "j025", "j031", "j035", "j043", "j047", "j051", "j052", "j055", "j058", "j065",
+  "j071", "j072", "j089", "j091", "j095", "j097", "j101", "j107", "j112", "j115", "j118", "j120", "j122",
+  "j124", "j127", "j128", "j145", "j146", "j148",
+]
+why = "The most open of them: a reason is a clause, and is seldom called one."
+[question.gives]
+j008 = { core = "no-shows had booked more than two weeks ahead", within = "Most of last year's no-shows had booked more than two weeks ahead" }
+j026 = { core = "repeats what the poster already shows", within = "It repeats what the poster already shows" }
+j053 = { core = "allows 20 connections and the sync worker alone opens 25", within = "The managed plan allows 20 connections and the sync worker alone opens 25" }
+j060 = { core = "no use if people can't spend them", within = "Selling them is no use if people can't spend them" }
+j074 = { core = "with their families", within = "People are with their families" }
+j078 = { core = "can't deliver the cards before then", within = "The printer can't deliver the cards before then anyway" }
+j103 = { core = "People need it", within = "People need it" }
+j137 = { core = "the tide warning sits right above the pay button", within = "so the tide warning sits right above the pay button" }
+
+[[question]]
+id = "stolen"
+ask = "What was stolen?"
+either = ["j041"]
+why = "Nothing was."
+[question.gives]

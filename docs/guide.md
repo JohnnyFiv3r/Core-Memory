@@ -1717,20 +1717,21 @@ Things to know:
   of them for each statement: the first, where a statement gives several
   answers far apart.
 - **Ask for words of statements that are likely to hold them,** and list the
-  text beside the words before you group or count by them. In a run over 152
-  short messages of our own, a small hosted model found nearly every answer
-  there was. It also gave words of twice as many messages that held none,
-  and often gave the whole sentence where a name or a number was asked for
+  text beside the words before you group or count by them. In runs over 152
+  short messages of our own, a small hosted model pointed at 57 of the 67
+  answers there were, and at 21 messages that held none. In 15 of the 57 it
+  gave more than was asked for, most often the whole sentence
   ([`eval/match`](../eval/match/README.md)). A narrow question about one
-  plain thing, such as which boat, did far better than an open one, such as
-  what went wrong.
-- **Words are text as someone wrote it.** `Acme`, `ACME Ltd` and `them` are
-  three groups. A price cannot be cast to a number, as no text of a source
+  plain thing, such as what it cost, did far better than an open one, such
+  as what went wrong.
+- **Words are text as someone wrote it.** `Acme`, `ACME Ltd` and `Acme's`
+  are three groups. A price cannot be cast to a number, as no text of a source
   can: PostgreSQL would write the first that is none into its log. List
   them, and add up what your program reads from them.
 - **An answer is paid for once.** The same question, word for word, of the
   same statement is answered from what was said before (`reused`), until
-  the model or the binding's settings change. So `OFFSET` reads on, and a
+  the model or the binding's settings change, or a new version of the
+  engine puts the question another way. So `OFFSET` reads on, and a
   count after a list costs nothing. The engine keeps the answer and a keyed
   hash of the question, never the question. Erasing a statement erases its
   answers.
