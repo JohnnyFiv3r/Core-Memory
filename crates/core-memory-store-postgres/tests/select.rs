@@ -863,6 +863,22 @@ fn a_refusal_holds_no_stored_text() {
     }
 }
 
+/// A number is one whatever else in the query goes by its name.
+#[test]
+fn a_count_is_cast_under_a_name_that_stored_text_has_elsewhere() {
+    let mut w = world();
+    bead(&mut w, &said("1", 0, "zebra"));
+    bead(&mut w, &said("2", 1, "crossing"));
+    let answer = select(
+        &mut w,
+        "WITH raw AS (SELECT text AS value FROM statements), \
+              totals AS (SELECT count(*) AS value FROM raw) \
+         SELECT DISTINCT ON (value::int) value::int, (SELECT max(length(value)) FROM raw) \
+           FROM totals ORDER BY value::int",
+    );
+    assert_eq!(answer.rows, [[json!(2), json!(8)]]);
+}
+
 #[test]
 fn an_answer_ends_at_its_row_cap_and_its_length_and_says_so() {
     let mut w = world();

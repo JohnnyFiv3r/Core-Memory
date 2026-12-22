@@ -25,7 +25,7 @@
 //! what the rest of the query comes down to, so for each one a second query
 //! is written: the statements it is for. See [`Writer::asked_of`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use core_memory_contract::{
     RecallMatch, SEARCH_DEFAULT_DEPTH, SEARCH_MAX_DEPTH, SELECT_MAX_QUESTIONS, SELECT_MAX_SEARCHES,
@@ -400,6 +400,9 @@ const UNITS: &[&str] = &[
     "second", "minute", "hour", "day", "week", "month", "quarter", "year", "decade", "century",
 ];
 
+/// The most columns PostgreSQL gives in one `SELECT`.
+const MOST_COLUMNS: usize = 1_664;
+
 type Refused = Result<(), SelectRefusal>;
 
 fn refuse<T>(what: impl Into<String>) -> Result<T, SelectRefusal> {
@@ -531,21 +534,23 @@ struct Writer<'a> {
     numbered: usize,
     /// Whether a question may be asked where the writer is.
     may_ask: MayAsk,
-    /// Names the caller gave to what a source said. See
-    /// [`Writer::gives_said_text`].
-    said: Vec<String>,
+    /// The tables that can be read where the writer is, the nearest last,
+    /// each by the name it goes by there.
+    tables: Vec<(String, Columns)>,
+    /// The columns of the query that was written last.
+    gives: Columns,
     /// Whether the query the writer is in may read a column of a query
     /// around it, and so cannot be run without that one.
     leans: bool,
-    /// The names of the `WITH`s that can be read from where the writer is.
-    withs: Vec<String>,
+    /// The `WITH`s that can be read from where the writer is, by name.
+    withs: Vec<(String, Columns)>,
     /// Those of them that are written to their end, as they were written.
     whole_withs: Vec<(String, String)>,
     /// Whether one of those says `RECURSIVE`.
     recursive: bool,
-    /// The names of those that read themselves and are not written to their
-    /// end, and how often one of them was read so far.
-    open_withs: Vec<String>,
+    /// Those that read themselves and are not written to their end, each
+    /// with its place in `withs`, and how often one of them was read so far.
+    open_withs: Vec<(usize, &'a Cte)>,
     open_reads: usize,
     /// The expressions the writer is in, outermost first, each with its
     /// number once it was given one.
@@ -553,6 +558,76 @@ struct Writer<'a> {
     /// Tables without a name of their own, so far.
     unnamed: usize,
     depth: usize,
+}
+
+/// What is known of a table's columns: which of them hold what a source said.
+#[derive(Clone, Default)]
+struct Columns {
+    /// The first ones in their order, each with its name and whether it does.
+    placed: Vec<(String, bool)>,
+    /// The names of those that do among the ones that follow, where the
+    /// order of these is not known. `None` where nothing follows.
+    after: Option<BTreeSet<String>>,
+}
+
+impl Columns {
+    /// Those of a table of the engine's.
+    fn stored() -> Self {
+        Self {
+            placed: Vec::new(),
+            after: Some(SAID_BY_A_SOURCE.iter().map(ToString::to_string).collect()),
+        }
+    }
+
+    /// Whether the column of this name holds what a source said. `None` if
+    /// no such column is known.
+    fn said(&self, name: &str) -> Option<bool> {
+        let placed = self.placed.iter().find(|(called, _)| called == name);
+        placed.map(|(_, said)| *said).or_else(|| {
+            let after = self.after.as_ref()?;
+            after.contains(name).then_some(true)
+        })
+    }
+
+    fn add(&mut self, name: String, said: bool) {
+        match &mut self.after {
+            None => self.placed.push((name, said)),
+            Some(after) if said => {
+                after.insert(name);
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn add_all(&mut self, of: &Self) {
+        for (name, said) in &of.placed {
+            self.add(name.clone(), *said);
+        }
+        if let Some(names) = &of.after {
+            let after = self.after.get_or_insert_default();
+            after.extend(names.iter().cloned());
+        }
+    }
+
+    /// The same with the names `columns` gives the first of them.
+    fn renamed(mut self, columns: &[TableAliasColumnDef]) -> Result<Self, SelectRefusal> {
+        for ((called, _), column) in self.placed.iter_mut().zip(columns) {
+            *called = name(&column.name)?;
+        }
+        Ok(self)
+    }
+}
+
+/// The column an expression is named after if the caller gives it no name:
+/// its own, or that of its function.
+fn named_after(expr: &Expr) -> Option<&Ident> {
+    match expr {
+        Expr::Identifier(ident) => Some(ident),
+        Expr::CompoundIdentifier(parts) => parts.last(),
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => named_after(inner),
+        Expr::Function(function) => plain(&function.name),
+        _ => None,
+    }
 }
 
 /// A name as PostgreSQL reads it: in small letters unless it is quoted.
@@ -729,10 +804,14 @@ impl<'a> Writer<'a> {
         self.deeper()?;
         let outside = self.withs.len();
         let (whole, recursive) = (self.whole_withs.len(), self.recursive);
+        // One that stands alone reads no table of the query around it.
+        let around = (!self.leans).then(|| std::mem::take(&mut self.tables));
+        let nearer = self.tables.len();
         if let Some(with) = with {
             self.with(with)?;
         }
         self.body(body)?;
+        let gives = std::mem::take(&mut self.gives);
         if let Some(OrderBy { kind, interpolate }) = order_by {
             if interpolate.is_some() {
                 return refuse("INTERPOLATE is not read");
@@ -758,6 +837,11 @@ impl<'a> Writer<'a> {
                 }
             }
             Some(_) => return refuse("write LIMIT n OFFSET m"),
+        }
+        self.gives = gives;
+        self.tables.truncate(nearer);
+        if let Some(around) = around {
+            self.tables = around;
         }
         self.withs.truncate(outside);
         self.whole_withs.truncate(whole);
@@ -792,7 +876,7 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn cte(&mut self, cte: &'a Cte, recursive: bool) -> Refused {
+    fn cte(&mut self, whole: &'a Cte, recursive: bool) -> Refused {
         let Cte {
             alias:
                 TableAlias {
@@ -805,7 +889,7 @@ impl<'a> Writer<'a> {
             from,
             materialized,
             closing_paren_token: _,
-        } = cte;
+        } = whole;
         if from.is_some() || at.is_some() {
             return refuse("a WITH is written name AS (SELECT ...)");
         }
@@ -818,8 +902,8 @@ impl<'a> Writer<'a> {
         // A WITH reads the ones before it, and itself only if it says
         // RECURSIVE. Until then its name is no table of this query's.
         if recursive {
-            self.withs.push(called.clone());
-            self.open_withs.push(called.clone());
+            self.open_withs.push((self.withs.len(), whole));
+            self.withs.push((called.clone(), Columns::default()));
         }
         let from = self.out.len();
         self.put(&Self::with_relation(&called));
@@ -830,13 +914,13 @@ impl<'a> Writer<'a> {
             Some(CteAsMaterialized::NotMaterialized) => " AS NOT MATERIALIZED (",
         });
         self.query(query)?;
-        self.go_by(query, columns)?;
         self.put(")");
         if recursive {
             self.open_withs.pop();
-        } else {
-            self.withs.push(called.clone());
+            self.withs.pop();
         }
+        let gives = std::mem::take(&mut self.gives).renamed(columns)?;
+        self.withs.push((called.clone(), gives));
         let whole = self.out.get(from..).unwrap_or_default().to_string();
         self.whole_withs.push((called, whole));
         Ok(())
@@ -883,7 +967,18 @@ impl<'a> Writer<'a> {
                 right,
             } => {
                 self.put("(");
+                let nearer = self.tables.len();
                 self.scoped(left.to_string(), |w| w.body(left))?;
+                self.tables.truncate(nearer);
+                // The first part names the columns, and in a WITH RECURSIVE
+                // it is what the second one reads.
+                let gives = std::mem::take(&mut self.gives);
+                if let Some((at, open)) = self.open_withs.last()
+                    && std::ptr::eq(&*open.query.body, body)
+                    && let Some((_, known)) = self.withs.get_mut(*at)
+                {
+                    *known = gives.clone().renamed(&open.alias.columns)?;
+                }
                 self.put(match op {
                     SetOperator::Union => ") UNION",
                     SetOperator::Except => ") EXCEPT",
@@ -900,6 +995,8 @@ impl<'a> Writer<'a> {
                     }
                 });
                 self.scoped(right.to_string(), |w| w.body(right))?;
+                self.tables.truncate(nearer);
+                self.gives = gives;
                 self.put(")");
             }
             SetExpr::Values(_) => return refuse("VALUES is not read: use a SELECT"),
@@ -966,18 +1063,10 @@ impl<'a> Writer<'a> {
             return refuse("the query has a clause PostgreSQL does not have");
         }
         self.put("SELECT ");
-        match distinct {
-            None | Some(Distinct::All) => {}
-            Some(Distinct::Distinct) => self.put("DISTINCT "),
-            Some(Distinct::On(by)) => {
-                self.put("DISTINCT ON (");
-                self.list(by, Self::expr)?;
-                self.put(") ");
-            }
-        }
         // The tables are read first and the list last, as a question in the
         // list is asked of what the tables and the WHERE come down to.
         let open_reads = self.open_reads;
+        let nearer = self.tables.len();
         let mut tables = String::new();
         if !from.is_empty() {
             tables = self.apart(|w| {
@@ -989,6 +1078,16 @@ impl<'a> Writer<'a> {
         if let Some(condition) = selection {
             conditions = self.conditions(condition, &tables, open_reads)?;
         }
+        match distinct {
+            None | Some(Distinct::All) => {}
+            Some(Distinct::Distinct) => self.put("DISTINCT "),
+            Some(Distinct::On(by)) => {
+                self.put("DISTINCT ON (");
+                self.list(by, Self::expr)?;
+                self.put(") ");
+            }
+        }
+        let gives = self.given_by(projection, nearer)?;
         let list = self.apart(|w| w.listed(projection, &tables, &conditions, open_reads))?;
         self.put(&list);
         self.put(&tables);
@@ -1011,6 +1110,7 @@ impl<'a> Writer<'a> {
             self.put(" HAVING ");
             self.expr(condition)?;
         }
+        self.gives = gives;
         Ok(())
     }
 
@@ -1207,19 +1307,32 @@ impl<'a> Writer<'a> {
     ///
     /// It looks through the ways a query comes to such a cast by mistake,
     /// and through the names a query gives such text on the way: the words
-    /// of a `sem_extract` nearly always have one. A caller that goes out of
-    /// its way to hide where a column comes from is not stopped, and shows
-    /// itself only what it may read.
+    /// of a `sem_extract` nearly always have one. A name is that of the
+    /// nearest table that has it. A caller that goes out of its way to hide
+    /// where a column comes from is not stopped, and shows itself only what
+    /// it may read.
     fn gives_said_text(&self, expr: &Expr) -> bool {
-        let said = |ident: &Ident| {
-            name(ident).is_ok_and(|name| {
-                SAID_BY_A_SOURCE.contains(&name.to_ascii_lowercase().as_str())
-                    || self.said.contains(&name)
-            })
+        let said = |table: Option<&Ident>, column: &Ident| {
+            let (table, Ok(column)) = (table.map(name), name(column)) else {
+                return false;
+            };
+            self.tables
+                .iter()
+                .rev()
+                .filter(|(called, _)| {
+                    table
+                        .as_ref()
+                        .is_none_or(|table| table == &Ok(called.clone()))
+                })
+                .find_map(|(_, columns)| columns.said(&column))
+                .unwrap_or(false)
         };
         match expr {
-            Expr::Identifier(ident) => said(ident),
-            Expr::CompoundIdentifier(parts) => parts.last().is_some_and(said),
+            Expr::Identifier(ident) => said(None, ident),
+            Expr::CompoundIdentifier(parts) => match &**parts {
+                [table, column] => said(Some(table), column),
+                _ => false,
+            },
             Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => self.gives_said_text(inner),
             Expr::Substring { expr, .. } | Expr::Trim { expr, .. } => self.gives_said_text(expr),
             Expr::BinaryOp {
@@ -1258,53 +1371,54 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// Notes the name a column of a `SELECT` list goes by from here on, if
-    /// it gives what a source said. One that was given none has the name of
-    /// its function.
-    fn goes_by(&mut self, expr: &'a Expr, called: Option<&'a Ident>) -> Refused {
-        let called = called.or(match expr {
-            Expr::Function(function) => plain(&function.name),
-            _ => None,
-        });
-        if let Some(called) = called
-            && self.gives_said_text(expr)
-        {
-            self.said.push(name(called)?);
-        }
-        Ok(())
-    }
-
-    /// The same for the names `columns` gives the first columns of `query`.
-    fn go_by(&mut self, query: &'a Query, columns: &'a [TableAliasColumnDef]) -> Refused {
-        let mut body = &*query.body;
-        let items = loop {
-            body = match body {
-                SetExpr::Select(select) => break &select.projection,
-                SetExpr::Query(query) => &query.body,
-                SetExpr::SetOperation { left, .. } => left,
-                _ => return Ok(()),
-            };
-        };
-        for (column, item) in columns.iter().zip(items) {
+    /// The columns a `SELECT` list gives. Its own tables are those from
+    /// `nearer` on.
+    fn given_by(&self, items: &[SelectItem], nearer: usize) -> Result<Columns, SelectRefusal> {
+        let own = || self.tables.iter().skip(nearer);
+        let mut gives = Columns::default();
+        for item in items {
             match item {
-                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
-                    self.goes_by(expr, Some(&column.name))?;
+                SelectItem::UnnamedExpr(expr) => {
+                    let called = named_after(expr).map(name).transpose()?;
+                    gives.add(called.unwrap_or_default(), self.gives_said_text(expr));
                 }
-                // How many columns it is, is not known here.
-                _ => break,
+                SelectItem::ExprWithAlias { expr, alias } => {
+                    gives.add(name(alias)?, self.gives_said_text(expr));
+                }
+                SelectItem::Wildcard(_) => {
+                    // A USING puts the columns of two tables in an order of
+                    // its own.
+                    if own().count() != 1 {
+                        gives.after.get_or_insert_default();
+                    }
+                    own().for_each(|(_, columns)| gives.add_all(columns));
+                }
+                SelectItem::QualifiedWildcard(
+                    SelectItemQualifiedWildcardKind::ObjectName(object),
+                    _,
+                ) => {
+                    let of = plain(object).map(name).transpose()?;
+                    if let Some((_, columns)) =
+                        own().find(|(called, _)| Some(called) == of.as_ref())
+                    {
+                        gives.add_all(columns);
+                    }
+                }
+                // Refused when the list is written.
+                SelectItem::QualifiedWildcard(..) | SelectItem::ExprWithAliases { .. } => {}
+            }
+            // Each `t.*, t.*` would double what the next one reads.
+            if gives.placed.len() > MOST_COLUMNS {
+                return refuse(format!("a SELECT gives at most {MOST_COLUMNS} columns"));
             }
         }
-        Ok(())
+        Ok(gives)
     }
 
     fn item(&mut self, item: &'a SelectItem) -> Refused {
         match item {
-            SelectItem::UnnamedExpr(expr) => {
-                self.goes_by(expr, None)?;
-                self.expr(expr)
-            }
+            SelectItem::UnnamedExpr(expr) => self.expr(expr),
             SelectItem::ExprWithAlias { expr, alias } => {
-                self.goes_by(expr, Some(alias))?;
                 self.expr(expr)?;
                 self.put(" AS ");
                 self.put(&written(alias)?);
@@ -1464,9 +1578,10 @@ impl<'a> Writer<'a> {
                 {
                     return refuse("a table is read by its name and nothing more");
                 }
-                let (relation, called) = self.relation(object, args.as_ref())?;
+                let (relation, called, columns) = self.relation(object, args.as_ref())?;
                 self.put(&relation);
                 self.alias(alias.as_ref(), Some(called))?;
+                self.reads(alias.as_ref(), Some(called), columns)?;
             }
             TableFactor::Derived {
                 lateral,
@@ -1485,10 +1600,9 @@ impl<'a> Writer<'a> {
                     self.query(subquery)?;
                 }
                 self.put(")");
-                if let Some(alias) = alias {
-                    self.go_by(subquery, &alias.columns)?;
-                }
                 self.alias(alias.as_ref(), None)?;
+                let gives = std::mem::take(&mut self.gives);
+                self.reads(alias.as_ref(), None, gives)?;
             }
             TableFactor::NestedJoin {
                 table_with_joins,
@@ -1512,13 +1626,27 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// The relation a name in `FROM` stands for, and the name it goes by
-    /// where the caller gives it no other.
+    /// Notes a table that can be read from here on, by the name it goes by.
+    fn reads(
+        &mut self,
+        alias: Option<&TableAlias>,
+        called: Option<&Ident>,
+        columns: Columns,
+    ) -> Refused {
+        let called = alias.map(|alias| &alias.name).or(called);
+        let called = called.map(name).transpose()?.unwrap_or_default();
+        let renamed = alias.map(|alias| &*alias.columns).unwrap_or_default();
+        self.tables.push((called, columns.renamed(renamed)?));
+        Ok(())
+    }
+
+    /// The relation a name in `FROM` stands for, the name it goes by where
+    /// the caller gives it no other, and its columns.
     fn relation(
         &mut self,
         object: &'a ObjectName,
         args: Option<&'a TableFunctionArgs>,
-    ) -> Result<(String, &'a Ident), SelectRefusal> {
+    ) -> Result<(String, &'a Ident, Columns), SelectRefusal> {
         let unknown = || {
             Err(SelectRefusal::new(
                 "unknown_table",
@@ -1530,6 +1658,9 @@ impl<'a> Writer<'a> {
             return unknown();
         };
         let called = name(ident)?;
+        let at = self.withs.iter().rposition(|(with, _)| *with == called);
+        let with = at.and_then(|at| self.withs.get(at));
+        let with = with.map(|(_, columns)| columns.clone());
         let relation = match (called.as_str(), args) {
             ("memory_search", Some(args)) => {
                 let n = self.search(args)?;
@@ -1546,15 +1677,15 @@ impl<'a> Writer<'a> {
                 self.links = true;
                 LINKS_RELATION.to_string()
             }
-            (_, None) if self.withs.contains(&called) => {
-                if self.open_withs.contains(&called) {
+            (_, None) if with.is_some() => {
+                if self.open_withs.iter().any(|(open, _)| Some(*open) == at) {
                     self.open_reads += 1;
                 }
                 Self::with_relation(&called)
             }
             _ => return unknown(),
         };
-        Ok((relation, ident))
+        Ok((relation, ident, with.unwrap_or_else(Columns::stored)))
     }
 
     fn alias(&mut self, alias: Option<&'a TableAlias>, called: Option<&'a Ident>) -> Refused {
@@ -3008,10 +3139,118 @@ mod tests {
             let refusal = refused(&sql);
             assert!(refusal.to_string().contains("Compare it as text"), "{sql}");
         }
-        assert!(
-            runs("WITH t AS (SELECT count(*) AS n FROM statements) SELECT n::numeric FROM t")
-                .starts_with("WITH")
-        );
+        // A name is that of the table it is read from, whatever else in the
+        // query has the same one.
+        let raw = "raw AS (SELECT text AS value FROM statements)";
+        let totals = "totals AS (SELECT count(*) AS value FROM raw)";
+        for (sql, stored) in [
+            (
+                format!("WITH {raw}, {totals} SELECT value::numeric FROM totals"),
+                false,
+            ),
+            (
+                format!("WITH {raw}, {totals} SELECT value::numeric FROM raw"),
+                true,
+            ),
+            (
+                format!("WITH {raw}, {totals} SELECT t.value::int FROM raw r, totals t"),
+                false,
+            ),
+            (
+                format!("WITH {raw}, {totals} SELECT r.value::int FROM raw r, totals t"),
+                true,
+            ),
+            (
+                format!("WITH {raw}, {totals} SELECT (SELECT value::int FROM totals) FROM raw"),
+                false,
+            ),
+            (
+                format!(
+                    "WITH {raw}, {totals} SELECT 1 FROM totals t \
+                     WHERE EXISTS (SELECT 1 FROM raw WHERE value::int = t.value)"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "WITH {raw}, {totals} SELECT 1 FROM raw r, \
+                     LATERAL (SELECT r.value::int FROM totals) x"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "WITH {raw}, {totals} SELECT x.value::int FROM raw r, \
+                     (SELECT value::int AS value FROM totals) x"
+                ),
+                false,
+            ),
+            (
+                format!("WITH {raw}, t AS (SELECT * FROM raw) SELECT value::int FROM t"),
+                true,
+            ),
+            (
+                format!("WITH {raw}, t(v) AS (SELECT * FROM raw) SELECT v::int FROM t"),
+                true,
+            ),
+            (
+                format!("WITH {raw}, t AS (SELECT r.* FROM raw r) SELECT value::int FROM t"),
+                true,
+            ),
+            (
+                format!("WITH {raw}, t AS (SELECT value FROM raw) SELECT u.v::int FROM t u(v)"),
+                true,
+            ),
+            (
+                format!("WITH {raw} SELECT DISTINCT ON (value::int) 1 FROM raw"),
+                true,
+            ),
+            (
+                format!("WITH {raw} SELECT 1 FROM raw ORDER BY value::int"),
+                true,
+            ),
+            (
+                "SELECT value::int FROM (SELECT count(*) AS value FROM statements) t UNION ALL \
+                 SELECT 1 FROM (SELECT text AS value FROM statements) t"
+                    .to_string(),
+                false,
+            ),
+            (
+                "WITH RECURSIVE t(n, said) AS (SELECT 1, text FROM statements UNION ALL \
+                 SELECT n::int + 1, said FROM t WHERE n < 3) SELECT n::numeric FROM t"
+                    .to_string(),
+                false,
+            ),
+            (
+                "WITH RECURSIVE t(n, said) AS (SELECT 1, text FROM statements UNION ALL \
+                 SELECT said::int, said FROM t WHERE n < 3) SELECT n FROM t"
+                    .to_string(),
+                true,
+            ),
+            (
+                "WITH RECURSIVE t(said) AS (WITH q AS (SELECT 1 AS n) \
+                 SELECT text FROM statements UNION ALL \
+                 SELECT t.said::int FROM t, q WHERE q.n < 3) SELECT 1 FROM t"
+                    .to_string(),
+                true,
+            ),
+            (
+                "SELECT text::numeric FROM (SELECT length(text) AS text FROM statements) t"
+                    .to_string(),
+                false,
+            ),
+        ] {
+            match read(&sql) {
+                Ok(_) => assert!(!stored, "{sql}"),
+                Err(refusal) => {
+                    assert!(
+                        refusal.to_string().contains("Compare it as text"),
+                        "{sql}: {refusal}"
+                    );
+                    assert!(stored, "{sql}: {refusal}");
+                }
+            }
+        }
         for cast in [
             "said_at::date",
             "statement_id::text",
@@ -3023,6 +3262,32 @@ mod tests {
                 runs(&format!("SELECT {cast} FROM statements")).starts_with("SELECT CAST("),
                 "{cast}"
             );
+        }
+    }
+
+    #[test]
+    fn columns_that_double_with_every_with_are_not_all_counted() {
+        for (first, next) in [
+            (
+                "SELECT 1 AS n, text FROM statements",
+                "SELECT t.*, t.* FROM",
+            ),
+            ("SELECT * FROM statements", "SELECT t.*, u.* FROM"),
+            ("SELECT * FROM statements", "SELECT * FROM"),
+        ] {
+            let mut sql = format!("WITH w0 AS ({first})");
+            for n in 1..=60 {
+                sql.push_str(&format!(", w{n} AS ({next} w{0} t, w{0} u)", n - 1));
+            }
+            sql.push_str(" SELECT 1 FROM w60");
+            let started = std::time::Instant::now();
+            if let Err(refusal) = read(&sql) {
+                assert!(
+                    refusal.to_string().contains("at most 1664 columns"),
+                    "{refusal}"
+                );
+            }
+            assert!(started.elapsed().as_secs() < 5, "{next}");
         }
     }
 
