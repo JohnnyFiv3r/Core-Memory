@@ -2856,6 +2856,15 @@ wrote of it, and a quote of that would be nobody's. The words are what a
 source sent, so the rule that such text is cast to no number and no time
 holds for them, and for a column a query makes of them under another name.
 
+**Whether comes before which.** A model asked only for words gives some of
+nearly every statement that holds a thing of the right kind: any day for a
+deadline, "him" for a name. So for `sem_extract` it first says what an
+answer has to be, and then of each statement whether it gives one, before
+it gives any words. A no is no words, whatever stands beside it; a yes
+without words is no reading, and is counted as unread. What it says an
+answer has to be repeats the question, so the engine reads past it and
+keeps none of it.
+
 **A part would look like the whole.** A question that would be asked of
 more statements than `max_statements` (200) is refused with their number,
 before anything is sent. Reading the first 200 would give an answer that

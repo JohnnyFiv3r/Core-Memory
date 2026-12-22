@@ -1398,7 +1398,10 @@ impl ModelTransport for Quotes {
             .as_array()
             .unwrap()
             .iter()
-            .map(|s| json!({"id": s["id"], "words": (self.finds)(s["text"].as_str().unwrap())}))
+            .map(|s| {
+                let words = (self.finds)(s["text"].as_str().unwrap());
+                json!({"id": s["id"], "gives": !words.is_null(), "words": words})
+            })
             .collect();
         Ok(ModelResponse {
             text: json!({"answers": answers}).to_string(),
@@ -1565,7 +1568,7 @@ fn a_question_in_the_list_is_asked_only_of_the_rows_that_are_left() {
         let answers: Vec<Value> = shown
             .iter()
             .map(|s| match words {
-                true => json!({"id": s["id"], "words": "every order came late"}),
+                true => json!({"id": s["id"], "gives": true, "words": "every order came late"}),
                 false => {
                     let says = s["text"].as_str().unwrap().contains("because");
                     json!({"id": s["id"], "answer": if says { "yes" } else { "no" }})
@@ -1703,7 +1706,7 @@ fn words_go_with_the_statement_that_held_them() {
         let user: Value = serde_json::from_str(&request.user).unwrap();
         assert_eq!(user["statements"].as_array().unwrap().len(), 1);
         Ok(ModelResponse {
-            text: json!({"answers": [{"id": "S1", "words": "Weber"}]}).to_string(),
+            text: json!({"answers": [{"id": "S1", "gives": true, "words": "Weber"}]}).to_string(),
             usage: Usage::default(),
         })
     });

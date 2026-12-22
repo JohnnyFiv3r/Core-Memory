@@ -16,10 +16,11 @@ be.
 the words that answer each. An answer is right if it holds the words it
 must and nothing beyond the ones it may. It is counted apart where the
 statement does give an answer and it was cut another way, and wrong where
-the statement gives none.
+the statement gives none. `words-check.toml` holds another nine of the same
+kind, kept back while the instructions were being changed.
 
 Each question is asked of the whole log, eight calls of a model for each,
-72 in all for either file. To run it, make an empty database and a
+72 in all for each file. To run it, make an empty database and a
 `core-memory.toml` with a `[matcher]` (see
 [Asking a question of statements](../../docs/guide.md#asking-a-question-of-statements)),
 then:
@@ -33,6 +34,7 @@ core-memory scope allow journal --binding <the matcher's binding>
 core-memory ingest --input events.jsonl
 python3 eval/match/ask.py eval/match/questions.toml eval/trace/journal.toml core-memory core-memory.toml
 python3 eval/match/ask.py eval/match/words.toml eval/trace/journal.toml core-memory core-memory.toml
+python3 eval/match/ask.py eval/match/words-check.toml eval/trace/journal.toml core-memory core-memory.toml
 ```
 
 It prints, for each question, how many of its statements were found, which
@@ -73,34 +75,58 @@ should not have, and seldom said that it was unsure. Neither did well at
 of each is not enough to rank two models that are close, so try the one
 you mean to use. The expected answers were not changed after the runs.
 
-### `words.toml`
+### `words.toml` and `words-check.toml`
 
-One run, December 2026, with the smaller of the two. "With more" is an
-answer that holds the right words in a longer run than asked for, most
-often the whole sentence:
+One run each, December 2026, with the smaller of the two, before and after
+the instructions for `sem_extract` were rewritten. "With more" is an answer
+that holds the right words in a longer run than asked for, most often the
+whole sentence. The instructions were worked on with these nine:
 
-| Question | Right | with more | missed | Words where there is no answer |
-|---|---|---|---|---|
-| `cost` | 4 of 6 | 2 | 0 | 6 |
-| `person` | 3 of 4 | 1 | 0 | 11 |
-| `boat` | 5 of 7 | 0 | 2 | 0 |
-| `deadline` | 2 of 5 | 2 | 1 | 13 |
-| `cause` | 1 of 4 | 3 | 0 | 21 |
-| `no-show-share` | 0 of 4 | 3 | 1 | 1 |
-| `capacity` | 1 of 1 | 0 | 0 | 3 |
-| `where` | 1 of 5 | 4 | 0 | 9 |
-| `nothing` | none to find | 0 | 0 | 0 |
-| in all | 17 of 36 | 15 | 4 | 64 |
+| `words.toml` | Right: before | after | with more: before | after | missed: before | after | Words where there is no answer: before | after |
+|---|---|---|---|---|---|---|---|---|
+| `cost` | 4 of 6 | 6 | 2 | 0 | 0 | 0 | 6 | 0 |
+| `person` | 3 of 4 | 4 | 1 | 0 | 0 | 0 | 11 | 2 |
+| `boat` | 5 of 7 | 6 | 0 | 0 | 2 | 1 | 0 | 0 |
+| `deadline` | 2 of 5 | 4 | 2 | 0 | 1 | 1 | 13 | 1 |
+| `cause` | 1 of 4 | 1 | 3 | 2 | 0 | 1 | 21 | 4 |
+| `no-show-share` | 0 of 4 | 2 | 3 | 0 | 1 | 2 | 1 | 0 |
+| `capacity` | 1 of 1 | 1 | 0 | 0 | 0 | 0 | 3 | 0 |
+| `where` | 1 of 5 | 2 | 4 | 2 | 0 | 1 | 9 | 5 |
+| `nothing` | none to find | | 0 | 0 | 0 | 0 | 0 | 0 |
+| in all | 17 of 36 | 26 | 15 | 4 | 4 | 6 | 64 | 12 |
 
-It made 72 calls, with 100,143 tokens in and 14,097 out: 3.8 cents, or 0.4
-for a question of 152 statements, in four to six seconds each. One more
-answer was not in its statement and was thrown away.
+And these nine, written before the work began, were asked once, after it:
 
-This is weaker than `sem_match`. The model pointed at 32 of the 36
-statements that answer, and also gave words of 64 that do not, so two of
-every three values it gave were no answer. It did well where the question
-names one plain thing (`boat`) and where nothing answers (`nothing`), and
-badly where a statement holds something of the right kind that is no
-answer: a "him" for a name, any day for a deadline. Ask it of statements
-that are likely to answer, and read what it gives beside the statement. The
-expected answers were not changed after the run.
+| `words-check.toml` | Right: before | after | with more: before | after | missed: before | after | Words where there is no answer: before | after |
+|---|---|---|---|---|---|---|---|---|
+| `work` | 0 of 2 | 2 | 2 | 0 | 0 | 0 | 14 | 1 |
+| `bookings` | 1 of 5 | 2 | 4 | 2 | 0 | 1 | 4 | 0 |
+| `given-up` | 1 of 4 | 2 | 3 | 2 | 0 | 0 | 13 | 1 |
+| `comes` | 2 of 4 | 3 | 1 | 1 | 1 | 0 | 22 | 1 |
+| `payments` | 2 of 3 | 2 | 1 | 1 | 0 | 0 | 0 | 0 |
+| `remind` | 0 of 3 | 2 | 3 | 1 | 0 | 0 | 16 | 2 |
+| `seats-left` | 0 of 2 | 1 | 2 | 1 | 0 | 0 | 2 | 1 |
+| `reason` | 0 of 8 | 2 | 7 | 3 | 1 | 3 | 25 | 3 |
+| `stolen` | none to find | | 0 | 0 | 0 | 0 | 5 | 0 |
+| in all | 6 of 31 | 16 | 23 | 11 | 2 | 4 | 101 | 9 |
+
+Over the eighteen, words where there is no answer fell from 165 to 21, and
+answers cut just right rose from 23 to 42 of 67. It misses a few more than
+it did, 10 where it was 6. A run costs 5.2 cents where it was 3.8, as the
+instructions are longer and so is each reply: 120,231 tokens in and about
+22,600 out, or 0.6 cents and seven seconds for a question of 152
+statements.
+
+What made the difference is that the model says of each statement whether
+it answers before it gives any words. With the same rules and no such step
+it gave words of 34 statements that hold no answer on `person`, `deadline`,
+`cause` and `where`, and of 12 with it. With the step, and `words` left out
+after a no instead of null, it gave them of 11, and missed 7 answers of 18
+where it had missed 3. Those were one run each.
+
+Use it where the question names one plain thing: an amount, a name, a day,
+how long. It is still weak where an answer is a clause (`cause`, `reason`)
+or a place (`where`), so read those beside the statement. The expected
+answers were not changed after any run. `words-check.toml` has now been
+seen: a further change to the instructions needs new questions to be
+checked with.
