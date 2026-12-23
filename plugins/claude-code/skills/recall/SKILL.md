@@ -1,6 +1,6 @@
 ---
 name: recall
-description: Look up what was said in earlier Claude Code sessions, kept word for word in Core Memory. Use when the user refers to earlier work that is not in this conversation, asks what was decided or why, or before redoing an investigation that may already have been done.
+description: Look up what was said in earlier Claude Code sessions, kept word for word in Core Memory. Use when the user refers to earlier work that is not in this conversation, asks what was decided or why, or before redoing an investigation that may already have been done. Not for what this conversation already holds, for how the code is now, for a project record that another connected memory keeps, or when the user asks to leave memory out.
 ---
 
 # Recalling from Core Memory
@@ -9,6 +9,11 @@ What the user typed and what the assistant answered in earlier sessions is
 stored word for word in a database the user runs. Tool calls and their
 output are not stored, so a file's contents or a command's output will not
 be found there: only what was said about them.
+
+Another memory may be connected as well, such as a team's record of a
+project. This one answers for what was said in the sessions it captured, and
+that one for what it records. Where either could hold the answer, say which
+one you read.
 
 ## Looking something up
 
@@ -62,6 +67,43 @@ statements under `beads`, what was said in `chunks[].text`, and `ended_by`
 naming the later statement where one was replaced. Tell the user that
 `core-memory` can be upgraded.
 
+## When no statement comes back
+
+The first line says what happened:
+
+- `Nothing in memory matches the query`, or `No rows` from `select`: memory
+  was read, and nothing in it fits. Say that nothing was found. That does
+  not show it was never said: only captured sessions are stored, and an
+  empty memory answers the same. The query
+  `SELECT count(*) FROM statements` says how many statements there are.
+- `Nothing was searched`: the query had only common words, or a line below
+  names a search that was left out. Ask again with a name or a rarer word.
+
+Read the lines below the first before you say that nothing was found. One
+of them may say that a search ran out of time, could not be made or had
+`no word to look for`. Then memory was searched in part, or not at all: ask
+again with a name or a rarer word, and if a line still says so, tell the
+user what was not searched.
+
+A command that fails prints no answer and ends with an exit status other
+than 0. A line that starts with `core-memory:` says why. When it finds
+fault with what you wrote, such as a column that does not exist, a query
+that is refused or a value that is not allowed, memory is not the trouble:
+correct the command and run it again. For any other reason memory was not
+read. Tell the user that, with the reason, and never that nothing was
+found:
+
+- `the store is unavailable`, with exit status 75: the database cannot be
+  reached or is busy. The same command may work later: try it once more.
+- `is not enrolled`: there is no scope of that name. Ask the user which one
+  their sessions are stored in.
+- `core-memory.toml: No such file`, `must hold the PostgreSQL URL`, or a
+  shell that does not find `core-memory`: it is not set up where this
+  session runs.
+
+Leave the set-up as it is unless the user asks you to change it. Do not
+enroll a scope, migrate or start a database to get an answer.
+
 ## Counting, listing, and following what led to what
 
 `recall` finds statements by their words. For a question of another kind
@@ -109,4 +151,4 @@ anything about the code against the code as it is today.
 
 Say what you rely on and when it was said, so the user can tell memory from
 what you found in this session. When nothing is found, say that nothing was
-found.
+found, and when memory could not be read, say that instead.

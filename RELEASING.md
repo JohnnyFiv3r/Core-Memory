@@ -41,7 +41,11 @@ These are the owner's settings; a contributor cannot change them.
    through a pull request. This replaces the
    [development version](#between-releases) that `main` carries. The same
    pull request moves the version that the install sections of
-   [`README.md`](README.md) and [`docs/guide.md`](docs/guide.md) show. A
+   [`README.md`](README.md) and [`docs/guide.md`](docs/guide.md) show, and
+   sets `version` in the Claude Code plugin's
+   [`plugin.json`](plugins/claude-code/.claude-plugin/plugin.json) to the
+   release's: Claude Code keeps an installed plugin as it is until that
+   changes, so without it nobody is given a skill or a hook that changed. A
    Cargo pre-release is published to PyPI in its Python form:
    `2.1.0-alpha.1` as `2.1.0a1`, `2.1.0-rc.1` as `2.1.0rc1`; `2.1.0` is
    published as itself.
@@ -77,7 +81,7 @@ These are the owner's settings; a contributor cannot change them.
    through a pull request: the released version's next patch number with
    `-dev`, so `2.1.1-dev` after `2.1.0`. It goes where step 1 put the
    release's version: the workspace version, the `=` pins and `Cargo.lock`.
-   The README and the guide keep showing the release.
+   The README, the guide and the plugin keep showing the release.
 
 A pre-release (`a`, `b`, `rc`) is installed only by someone who names it or
 asks for pre-releases. `pip install core-memory` installs the newest final
