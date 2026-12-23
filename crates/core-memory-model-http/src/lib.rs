@@ -117,6 +117,18 @@ impl HttpClient {
         headers: &[(&str, &str)],
         body: &serde_json::Value,
     ) -> Result<HttpReply, TransportError> {
+        self.post_json_text(url, headers, &body.to_string())
+    }
+
+    /// Sends one POST of `body`, which is JSON already written: for a
+    /// request in which the order of an object's keys counts, as in
+    /// `BindingConfig::body_text`.
+    pub fn post_json_text(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Result<HttpReply, TransportError> {
         let mut request = self
             .agent
             .post(url)
@@ -124,7 +136,7 @@ impl HttpClient {
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        reply(request.send(body.to_string()))
+        reply(request.send(body))
     }
 
     /// Sends one form-encoded POST, as OAuth token and revocation endpoints

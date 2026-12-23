@@ -726,7 +726,9 @@ Every read records its reader: the binding's ID and model, the prompt
 revision, and `binding_rev`, a hash of everything that affects what the
 model says (provider, endpoint, model, sampling settings, output limit, the
 prompt, the reply shape and the validator), plus the vocabulary's hash.
-Timeouts, budgets and credentials are not part of it. Reads are added,
+Timeouts, budgets and credentials are not part of it. The order of the
+reply shape's fields is, where the provider
+[follows it](#the-order-of-a-reply). Reads are added,
 never changed: the read with the highest `seq` for a chunk is the current
 one.
 
@@ -862,7 +864,8 @@ permitted, no receipt is written, and the work is set aside.
    every reply itself. It asks the provider to hold the judge's and the
    tool reader's replies to their shape, and not the chunk reader's: held
    to it, Claude Haiku 5.5 typed every chunk, small talk included, and
-   quoted nothing (`eval/reader-probe`).
+   quoted nothing (`eval/reader-probe`). A shape is sent with its fields
+   in [the order they are asked for](#the-order-of-a-reply).
 4. **Finish.** One transaction records how the call ended in
    `outbound_results`, stores the reads and their spans, or the tool
    outcome, and settles the queue. A read is stored only for a chunk the
@@ -877,6 +880,37 @@ permitted, no receipt is written, and the work is set aside.
    asking again stores nothing twice. A provider's own count of the tokens
    it used is a number from outside: one too large to store is recorded as
    the largest that can be.
+
+#### The order of a reply
+
+A model writes a reply from the start and cannot go back, so the order of
+the fields is the order in which it settles things. The instructions of a
+judge ask for the memory a new one is related to and then for the arrow
+between them. Written the other way round, the arrow comes before what it
+points to. The instructions end with an example of the reply, and every
+shape requires its fields (`required`) in the order the example shows.
+
+Where a provider holds a reply to the order of the schema's `properties`,
+that is the order they are sent in: those a shape requires first, as it
+requires them, then any others by name. Anthropic's API does so, and a
+server of open models (`openai-compatible`) may build the grammar of a
+reply that way. OpenAI's own API and a ChatGPT plan are given the shape
+without `strict`; their fields are sent by name, and the replies seen from
+them followed the example. The adapter of a provider says which of the two
+it is, and whatever builds a binding marks it so (`follows_schema_order`),
+as the command does. A config cannot, and an adapter sends the fields of a
+binding that is not marked by name.
+
+It changes what a model says, so it is part of the binding's revision, only
+for a marked binding and only where a shape's order is not the order by
+name. Two shapes are not: a judge's reply, and a matcher's yes or no. The
+engine up to 2.10.0 sent fields by name to every provider, so on a marked
+binding those two have a revision of their own since. What was recorded
+under the earlier one stays as it is. A pair it judged is judged again only
+when somebody asks for it, with `read queue --reread`, and a question it
+answered with yes or no is put to the model once more when it is next
+asked. A check's shape, a tool reader's and the one of `sem_extract` are in
+the order of their names either way.
 
 A call with a receipt and no result was permitted and never accounted for:
 its text may have been sent. A revocation or a pause that commits before a
@@ -2861,11 +2895,11 @@ nearly every statement that holds a thing of the right kind: any day for a
 deadline, "him" for a name. So for `sem_extract` it first says what an
 answer has to be, and then of each statement whether it gives one, before
 it gives any words. A no is no words, whatever stands beside it; a yes
-without words is no reading, and is counted as unread. A provider may have
-a reply's fields written in the order of the schema, and a schema is sent
-with its names in alphabetical order, so the fields are named for that to
-be this order. What the model says an answer has to be repeats the
-question, so the engine reads past it and keeps none of it.
+without words is no reading, and is counted as unread. A provider that has
+a reply's fields written in the order of the schema is
+[given them in this order](#the-order-of-a-reply). What the model says an
+answer has to be repeats the question, so the engine reads past it and
+keeps none of it.
 
 **A part would look like the whole.** A question that would be asked of
 more statements than `max_statements` (200) is refused with their number,

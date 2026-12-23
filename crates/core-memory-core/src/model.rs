@@ -8,10 +8,13 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Mutex;
 
+use serde_json::Value;
+
 /// The ID of a call's receipt, as a transport is given it. Re-exported so
 /// that an adapter needs this crate alone.
 pub use core_memory_contract::CallId;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::error::ConfigError;
 use crate::ident::is_identifier;
@@ -74,6 +77,14 @@ pub struct BindingConfig {
     /// key is not thereby allowed to send it on someone's plan.
     #[serde(skip)]
     pub signed_in: bool,
+    /// Whether what answers for this binding writes a reply's fields in the
+    /// order the schema it is held to lists them in. What a model writes
+    /// first it cannot take back, so there the order decides what it has
+    /// settled before what: an arrow before the memory it goes to, if that
+    /// is how the schema has it. Set as `signed_in` is, from what the
+    /// adapter knows of its provider, and never read from a config file.
+    #[serde(skip)]
+    pub follows_schema_order: bool,
 }
 
 /// What a signed-in binding's destination starts with, before the host.
@@ -200,6 +211,31 @@ impl BindingConfig {
         Some((self.request_id_header.as_deref()?, call?.to_string()))
     }
 
+    /// The text of a request's `body` as this binding is sent it. Where the
+    /// order of a schema counts, each lists its fields in the order it
+    /// requires them, which is the order the instructions show, and after
+    /// them any it does not require. Elsewhere they stand by name, as they
+    /// always have.
+    pub fn body_text(&self, body: &Value) -> String {
+        if self.follows_schema_order {
+            in_required_order(body)
+        } else {
+            body.to_string()
+        }
+    }
+
+    /// What of a reply's `schema` affects what a model says through this
+    /// binding: the schema, and the order of its fields where that is
+    /// followed and is not their order by name. For a binding's revision.
+    pub(crate) fn schema_identity(&self, schema: Value) -> Value {
+        let (sent, by_name) = (self.body_text(&schema), schema.to_string());
+        if sent == by_name {
+            schema
+        } else {
+            Value::String(sent)
+        }
+    }
+
     /// Checks that the binding can be asked for a reply: a reader's, a tool
     /// reader's or a judge's binding must limit what a reply may use.
     pub fn replies(&self) -> Result<(), ConfigError> {
@@ -254,6 +290,61 @@ impl BindingConfig {
         } else {
             Ok(host)
         }
+    }
+}
+
+/// `value` as JSON text in which every schema lists the fields it requires
+/// first, in the order of its `required`, and then the others by name. A
+/// [`Value`] keeps an object's keys by name and an array's items in place,
+/// so `required` is where a schema's order is kept.
+fn in_required_order(value: &Value) -> String {
+    // It has no key that is not text, so it is always written.
+    serde_json::to_string(&InRequiredOrder(value)).unwrap_or_else(|_| value.to_string())
+}
+
+struct InRequiredOrder<'a>(&'a Value);
+
+impl Serialize for InRequiredOrder<'_> {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Object(fields) => {
+                let required = match fields.get("required") {
+                    Some(Value::Array(names)) => names.as_slice(),
+                    _ => &[],
+                };
+                let mut map = to.serialize_map(Some(fields.len()))?;
+                for (key, value) in fields {
+                    match value {
+                        Value::Object(named) if key == "properties" => {
+                            map.serialize_entry(key, &Fields { named, required })?;
+                        }
+                        value => map.serialize_entry(key, &InRequiredOrder(value))?,
+                    }
+                }
+                map.end()
+            }
+            Value::Array(items) => to.collect_seq(items.iter().map(InRequiredOrder)),
+            value => value.serialize(to),
+        }
+    }
+}
+
+/// The fields a schema names, and the names of those it requires.
+struct Fields<'a> {
+    named: &'a serde_json::Map<String, Value>,
+    required: &'a [Value],
+}
+
+impl Serialize for Fields<'_> {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        let place = |name: &str| self.required.iter().position(|r| r.as_str() == Some(name));
+        let mut fields: Vec<(&String, &Value)> = self.named.iter().collect();
+        fields.sort_by_key(|(name, _)| place(name).unwrap_or(usize::MAX));
+        to.collect_map(
+            fields
+                .into_iter()
+                .map(|(n, schema)| (n, InRequiredOrder(schema))),
+        )
     }
 }
 
@@ -580,9 +671,116 @@ where
     }
 }
 
+/// Checks that a model whose reply is held to the order of `schema` writes
+/// its fields as `instructions` show them: in the example they end with,
+/// the fields each schema requires stand in the order it requires them.
+#[cfg(test)]
+pub(crate) fn assert_order_is_shown(schema: &Value, instructions: &str) {
+    let example = instructions.rsplit("\n\n").next().unwrap();
+    match schema {
+        Value::Object(fields) => {
+            if let Some(required) = fields.get("required").and_then(Value::as_array) {
+                let places: Vec<usize> = required
+                    .iter()
+                    .map(|name| {
+                        let shown = format!("{name}:");
+                        example
+                            .find(&shown)
+                            .unwrap_or_else(|| panic!("{shown} in {example}"))
+                    })
+                    .collect();
+                assert!(places.is_sorted(), "{required:?} in {example}");
+            }
+            for schema in fields.values() {
+                assert_order_is_shown(schema, instructions);
+            }
+        }
+        Value::Array(schemas) => {
+            for schema in schemas {
+                assert_order_is_shown(schema, instructions);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn held_to_order(follows_schema_order: bool) -> BindingConfig {
+        BindingConfig {
+            follows_schema_order,
+            ..binding("https://api.example.com/v1")
+        }
+    }
+
+    #[test]
+    fn a_schema_is_sent_in_the_order_it_requires_where_that_is_followed() {
+        let schema = json!({
+            "type": "object",
+            "required": ["to", "arrow"],
+            "properties": {
+                "note": {"type": "string"},
+                "arrow": {"enum": ["b", "a"]},
+                "about": {"type": "string"},
+                "to": {"type": "array", "items": {
+                    "anyOf": [{"required": ["z", "y"], "properties": {"y": {}, "z": {}}}],
+                }},
+            },
+        });
+        let body = json!({"model": "m", "format": {"schema": schema}});
+        let sent = concat!(
+            r#"{"format":{"schema":{"properties":{"#,
+            r#""to":{"items":{"anyOf":[{"properties":{"z":{},"y":{}},"required":["z","y"]}]},"#,
+            r#""type":"array"},"arrow":{"enum":["b","a"]},"about":{"type":"string"},"#,
+            r#""note":{"type":"string"}},"required":["to","arrow"],"type":"object"}},"model":"m"}"#,
+        );
+        assert_eq!(held_to_order(true).body_text(&body), sent);
+        assert_eq!(serde_json::from_str::<Value>(sent).unwrap(), body);
+        // Where the instructions are what is followed, nothing changes.
+        assert_eq!(held_to_order(false).body_text(&body), body.to_string());
+    }
+
+    /// Fields may have the names of a schema's own keywords, and what is not
+    /// a schema is written as it is.
+    #[test]
+    fn only_the_order_of_a_schemas_fields_is_changed() {
+        let api = held_to_order(true);
+        let named = json!({"properties": {
+            "required": {"type": "string"}, "properties": {"type": "string"},
+        }, "required": ["required", "properties", "absent", 3]});
+        assert_eq!(
+            api.body_text(&named),
+            concat!(
+                r#"{"properties":{"required":{"type":"string"},"properties":{"type":"string"}},"#,
+                r#""required":["required","properties","absent",3]}"#
+            )
+        );
+        for plain in [
+            json!(null),
+            json!([1, 2.5, "\u{2028} \"x\"", true, {}]),
+            json!({"properties": ["b", "a"], "required": "b"}),
+            json!({"properties": {"b": 1, "a": 2}, "required": {"b": 1}}),
+        ] {
+            assert_eq!(api.body_text(&plain), plain.to_string());
+        }
+    }
+
+    #[test]
+    fn a_revision_covers_the_order_only_where_it_is_followed_and_another() {
+        let schema = json!({"properties": {"a": {}, "b": {}}, "required": ["b", "a"]});
+        let by_name = json!({"properties": {"a": {}, "b": {}}, "required": ["a", "b"]});
+        let [held, free] = [true, false].map(held_to_order);
+        assert_ne!(held.schema_identity(schema.clone()), schema);
+        assert_eq!(held.schema_identity(by_name.clone()), by_name);
+        assert_eq!(free.schema_identity(schema.clone()), schema);
+        // It is no setting: a config that names it is refused.
+        let named = json!({"id": "a", "provider": "p", "endpoint": "https://api.example.com",
+                           "model": "m", "follows_schema_order": true});
+        assert!(serde_json::from_value::<BindingConfig>(named).is_err());
+    }
 
     fn binding(endpoint: &str) -> BindingConfig {
         BindingConfig {
@@ -600,6 +798,7 @@ mod tests {
             credentials_file: None,
             request_id_header: None,
             signed_in: false,
+            follows_schema_order: false,
         }
     }
 

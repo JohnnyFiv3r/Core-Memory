@@ -38,6 +38,18 @@ impl Dialect {
         }
     }
 
+    /// Whether a reply's fields come in the order of its schema, for a
+    /// binding's `follows_schema_order`. A server of open models may build
+    /// the grammar of a reply that way. The hosted models are given the
+    /// schema without `strict`, and the replies seen from them had the
+    /// fields as the instructions show them.
+    pub fn follows_schema_order(self) -> bool {
+        match self {
+            Dialect::OpenAi => false,
+            Dialect::Compatible => true,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Dialect::OpenAi => "openai",
@@ -163,9 +175,11 @@ impl ModelTransport for OpenAiTransport {
             .map(|a| ("authorization", a.as_str()))
             .chain(request_id.iter().map(|(name, id)| (*name, id.as_str())))
             .collect();
-        let reply = self
-            .client
-            .post_json(&url, &headers, &self.body(binding, request))?;
+        let reply = self.client.post_json_text(
+            &url,
+            &headers,
+            &binding.body_text(&self.body(binding, request)),
+        )?;
         if !(200..300).contains(&reply.status) {
             return Err(status_error(provider, &reply, declined_or_too_long));
         }
@@ -418,6 +432,40 @@ mod tests {
             ..request()
         };
         assert!(transport.body(&api, &free).get("response_format").is_none());
+    }
+
+    /// A server of open models may build a reply's grammar in the order of
+    /// the schema. The hosted models are sent what they always were.
+    #[test]
+    fn a_compatible_server_is_given_the_order_the_schema_requires() {
+        for (dialect, provider, fields) in [
+            (
+                Dialect::Compatible,
+                "openai-compatible",
+                r#""to":{},"arrow":{}"#,
+            ),
+            (Dialect::OpenAi, "openai", r#""arrow":{},"to":{}"#),
+        ] {
+            let (url, server) = serve_once(200, &[], OK);
+            let marked = BindingConfig {
+                follows_schema_order: dialect.follows_schema_order(),
+                ..binding(provider, &url)
+            };
+            let request = ModelRequest {
+                response_schema: json!({
+                    "required": ["to", "arrow"], "properties": {"arrow": {}, "to": {}},
+                }),
+                ..request()
+            };
+            OpenAiTransport::new(dialect, None, Duration::from_secs(5))
+                .send(&marked, &request, None)
+                .unwrap();
+            let sent = server.join().unwrap().body;
+            assert!(
+                sent.contains(&format!("\"properties\":{{{fields}}}")),
+                "{sent}"
+            );
+        }
     }
 
     #[test]

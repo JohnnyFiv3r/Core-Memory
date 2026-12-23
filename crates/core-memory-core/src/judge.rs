@@ -480,9 +480,10 @@ fn default_lease_ms() -> u64 {
 
 /// `binding_rev` of a judge: a hash of everything that affects what it
 /// says: provider, endpoint, pinned model, sampling settings, output limit,
-/// the rubric, the instructions of a check, both reply shapes and the
-/// validator. How many beads a read
-/// shows is not part of it: each read records the beads it showed.
+/// the rubric, the instructions of a check, both reply shapes, the order
+/// of their fields where the model is held to it, and the validator. How
+/// many beads a read shows is not part of it: each read records the beads
+/// it showed.
 pub fn judge_binding_rev(binding: &BindingConfig) -> Result<Sha256Digest, serde_json::Error> {
     canonical_json_digest(
         BINDING_REV_DOMAIN,
@@ -490,9 +491,11 @@ pub fn judge_binding_rev(binding: &BindingConfig) -> Result<Sha256Digest, serde_
             "binding": binding.identity(),
             "rubric_rev": RUBRIC_REV,
             "rubric": Sha256Digest::of(SYSTEM_PROMPT.as_bytes()),
-            "reply_schema": canonical_json_digest(BINDING_REV_DOMAIN, &reply_schema())?,
+            "reply_schema":
+                canonical_json_digest(BINDING_REV_DOMAIN, &binding.schema_identity(reply_schema()))?,
             "check": Sha256Digest::of(CHECK_PROMPT.as_bytes()),
-            "check_schema": canonical_json_digest(BINDING_REV_DOMAIN, &check_schema())?,
+            "check_schema":
+                canonical_json_digest(BINDING_REV_DOMAIN, &binding.schema_identity(check_schema()))?,
             "validator_rev": JUDGE_VALIDATOR_REV,
         }),
     )
@@ -4720,6 +4723,13 @@ mod tests {
             rev.to_string(),
             "94b7bcbb91789266ff5514d1dfddec6b3f5d24a042efb36a76b423008fa936f2"
         );
+        // The order of the reply's fields is part of it where the model
+        // writes them in that order.
+        let mut held = binding.clone();
+        held.follows_schema_order = true;
+        assert_ne!(rev, judge_binding_rev(&held).unwrap());
+        crate::model::assert_order_is_shown(&reply_schema(), SYSTEM_PROMPT);
+        crate::model::assert_order_is_shown(&check_schema(), CHECK_PROMPT);
         // A judge and a reader on one binding are different readers.
         assert_ne!(rev, crate::read::binding_rev(&binding).unwrap());
         assert_ne!(rev, crate::tool::tool_binding_rev(&binding).unwrap());

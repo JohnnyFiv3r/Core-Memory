@@ -337,6 +337,16 @@ fn is_listen_address(value: &str) -> bool {
     })
 }
 
+/// Whether a provider writes a reply's fields in the order of the schema,
+/// as its adapter says.
+fn follows_schema_order(provider: &str) -> bool {
+    if provider == core_memory_model_anthropic::PROVIDER {
+        return core_memory_model_anthropic::FOLLOWS_SCHEMA_ORDER;
+    }
+    core_memory_model_openai::Dialect::for_provider(provider)
+        .is_some_and(core_memory_model_openai::Dialect::follows_schema_order)
+}
+
 /// A loaded config with paths resolved against the config file's folder.
 #[derive(Debug)]
 pub struct Loaded {
@@ -354,6 +364,7 @@ impl Loaded {
         // carry over to it. The provider says which; a config cannot.
         for binding in &mut config.bindings {
             binding.signed_in = binding.provider == core_memory_model_chatgpt::PROVIDER;
+            binding.follows_schema_order = follows_schema_order(&binding.provider);
         }
         let base = path
             .parent()
@@ -561,6 +572,35 @@ mod tests {
         let loaded = load("").unwrap();
         assert_eq!(loaded.config.store.pool_size, 4);
         assert!(loaded.config.http.is_none());
+    }
+
+    /// What a config cannot say of a binding is set from its provider.
+    #[test]
+    fn a_binding_is_marked_with_what_its_provider_does() {
+        let with = |provider: &str, more: &str| {
+            load(&format!(
+                "[[binding]]\nid = \"b\"\nprovider = \"{provider}\"\n\
+                 endpoint = \"https://api.example.com\"\nmodel = \"m\"\n\
+                 max_output_tokens = 100\n{more}"
+            ))
+        };
+        for (provider, signed_in, follows_schema_order) in [
+            ("anthropic", false, true),
+            ("openai", false, false),
+            ("openai-compatible", false, true),
+            ("openai-chatgpt", true, false),
+        ] {
+            let loaded = with(provider, "").unwrap();
+            let binding = &loaded.config.bindings[0];
+            assert_eq!(binding.signed_in, signed_in, "{provider}");
+            assert_eq!(
+                binding.follows_schema_order, follows_schema_order,
+                "{provider}"
+            );
+            for set in ["signed_in = true\n", "follows_schema_order = true\n"] {
+                assert!(with(provider, set).is_err(), "{provider}: {set}");
+            }
+        }
     }
 
     #[test]
