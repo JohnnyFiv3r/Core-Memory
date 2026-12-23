@@ -72,15 +72,24 @@ naming the later statement where one was replaced. Tell the user that
 The first line says what happened:
 
 - `Nothing in memory matches the query`, or `No rows` from `select`: memory
-  was read, and no stored statement holds the words. Say that nothing was
-  found. That does not show it was never said: only captured sessions are
-  stored, and an empty memory answers the same. The query
+  was read, and nothing in it fits. Say that nothing was found. That does
+  not show it was never said: only captured sessions are stored, and an
+  empty memory answers the same. The query
   `SELECT count(*) FROM statements` says how many statements there are.
 - `Nothing was searched`: the query had only common words, or a line below
   names a search that was left out. Ask again with a name or a rarer word.
 
-A command that fails prints no answer, ends with an exit status other than
-0, and says why in a line that starts with `core-memory:`. Memory was not
+Read the lines below the first before you say that nothing was found. One
+of them may say that a search ran out of time, could not be made or had
+`no word to look for`. Then memory was searched in part, or not at all: ask
+again with a name or a rarer word, and if a line still says so, tell the
+user what was not searched.
+
+A command that fails prints no answer and ends with an exit status other
+than 0. A line that starts with `core-memory:` says why. When it finds
+fault with what you wrote, such as a column that does not exist, a query
+that is refused or a value that is not allowed, memory is not the trouble:
+correct the command and run it again. For any other reason memory was not
 read. Tell the user that, with the reason, and never that nothing was
 found:
 

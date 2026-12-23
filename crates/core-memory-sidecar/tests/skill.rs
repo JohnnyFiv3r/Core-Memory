@@ -8,6 +8,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use core_memory_contract::{RecallAnswer, SelectAnswer};
+use core_memory_core::AnswerForm;
+use serde_json::json;
+
 fn skill() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../plugins/claude-code/skills/recall/SKILL.md");
@@ -175,12 +179,68 @@ fn a_memory_that_is_not_set_up_or_cannot_be_reached_is_not_an_empty_one() {
     );
 }
 
+/// The section as one line, so that a phrase is found wherever it wraps.
+fn unwrapped() -> String {
+    let section = when_nothing_comes_back();
+    section.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// An answer with nothing in it may come from a search that was not made
+/// or not finished. A line below the first says so, and the skill sends the
+/// agent to that line before it says that nothing was found.
+#[test]
+fn an_answer_with_nothing_in_it_says_what_was_not_searched() {
+    let recalled = |found: &str, words: &str, meaning: &str| {
+        let answer: RecallAnswer = serde_json::from_value(json!({
+            "found": found, "beads": [], "arrows": [], "linked_omitted": 0,
+            "words": words, "meaning": meaning,
+        }))
+        .unwrap();
+        AnswerForm::Text.write(&answer).unwrap()
+    };
+    let selected = |found: &str, words: &str, meaning: &str| {
+        let answer: SelectAnswer = serde_json::from_value(json!({
+            "columns": ["text"], "rows": [],
+            "searches": [{"found": found, "hits": 0, "words": words, "meaning": meaning}],
+        }))
+        .unwrap();
+        AnswerForm::Text.write_rows(&answer).unwrap()
+    };
+    let skill = unwrapped();
+    let first = "Read the lines below the first before you say that nothing was found.";
+    assert!(skill.contains(first));
+    for (text, start, says, told) in [
+        (
+            recalled("no_match", "used", "unavailable"),
+            "Nothing in memory matches the query",
+            "The search by meaning could not be made in time",
+            "could not be made",
+        ),
+        (
+            recalled("not_searched", "unavailable", "not_configured"),
+            "Nothing was searched",
+            "The search by words ran out of time",
+            "ran out of time",
+        ),
+        (
+            selected("no_terms", "no_terms", "not_asked"),
+            "No rows",
+            "it has no word to look for",
+            "`no word to look for`",
+        ),
+    ] {
+        let (line, below) = text.split_once('\n').unwrap();
+        assert!(line.starts_with(start), "{text}");
+        assert!(below.contains(says), "{text}");
+        assert!(skill.contains(told), "{told}");
+    }
+}
+
 #[cfg(feature = "postgres-tests")]
 mod with_a_store {
     use super::*;
 
     use core_memory_store_postgres::testing::TestDb;
-    use serde_json::json;
 
     const CAPPED: &str = "Cap the page size of the nightly export at 500.";
     const ELSEWHERE: &str = "The nightly export of the other project has no page size.";
@@ -303,6 +363,14 @@ mod with_a_store {
         let nowhere = ["recall", "--text", "--scope", "nowhere", "--", "export"];
         assert_not_read(&setup.run(Some(&db.url), &nowhere), 1, "is not enrolled");
 
+        // What a search could not do is said below the first line.
+        let common = select(
+            "SELECT s.text FROM memory_search('the of and') AS m \
+             JOIN statements AS s USING (statement_id)",
+        );
+        assert!(common.starts_with("No rows"), "{common}");
+        assert!(common.contains("no word to look for"), "{common}");
+
         // Whatever else the section quotes has a test of its own above, or
         // names a command.
         seen.extend([
@@ -310,6 +378,7 @@ mod with_a_store {
             "the store is unavailable",
             "must hold the PostgreSQL URL",
             "core-memory.toml: No such file",
+            "no word to look for",
             "core-memory:",
             "core-memory",
             "select",
@@ -317,5 +386,53 @@ mod with_a_store {
         for quote in quoted() {
             assert!(seen.contains(&quote.as_str()), "{quote}");
         }
+    }
+
+    /// A mistake in the command fails as a memory that cannot be read does:
+    /// the same status, and a line that starts the same way. The skill has
+    /// the agent correct it, and the corrected command is answered.
+    #[test]
+    fn a_mistake_in_the_command_is_not_a_memory_that_could_not_be_read() {
+        let setup = Setup::new();
+        let db = enrolled(&setup, &["claude-code"]);
+        capture(&setup, &db, "claude-code", CAPPED);
+        let run = |args: &[&str]| setup.run(Some(&db.url), args);
+        let select = |sql: &str| run(&["select", "--text", "--scope", "claude-code", sql]);
+
+        for (output, fault) in [
+            (select("SELECT txt FROM statements"), "does not exist"),
+            (select("DELETE FROM statements"), "only a SELECT is run"),
+            (
+                run(&[
+                    "recall",
+                    "--text",
+                    "--limit",
+                    "500",
+                    "--scope",
+                    "claude-code",
+                    "--",
+                    "export",
+                ]),
+                "limit must be between",
+            ),
+        ] {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(output.stdout.is_empty(), "it printed an answer");
+            assert!(
+                stderr
+                    .lines()
+                    .any(|line| line.starts_with("core-memory:") && line.contains(fault)),
+                "{stderr}"
+            );
+        }
+        assert!(answer(&select("SELECT text FROM statements")).contains(CAPPED));
+
+        let skill = unwrapped();
+        let correct = skill.find("correct the command and run it again").unwrap();
+        let tell = skill
+            .find("For any other reason memory was not read.")
+            .unwrap();
+        assert!(correct < tell);
     }
 }
